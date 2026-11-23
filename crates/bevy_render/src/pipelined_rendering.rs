@@ -3,7 +3,7 @@ use async_channel::{Receiver, Sender};
 use bevy_app::{App, AppExit, AppLabel, Plugin, SubApp};
 use bevy_ecs::{
     resource::Resource,
-    schedule::MainThreadExecutor,
+    schedule::{MainThreadExecutor, PreferSingleThreadedExecutor},
     world::{Mut, World},
 };
 use bevy_tasks::ComputeTaskPool;
@@ -17,30 +17,41 @@ use crate::RenderApp;
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, AppLabel)]
 pub struct RenderExtractApp;
 
+/// Render the next extracted frame on the main thread rather than the pipeline worker.
+/// The same value is available to schedules in the render world.
+#[derive(Resource, Default, Debug, PartialEq, Eq)]
+pub struct RenderOnMainThread(pub bool);
+
 /// Channels used by the main app to send and receive the render app.
 #[derive(Resource)]
 pub struct RenderAppChannels {
-    app_to_render_sender: Sender<SubApp>,
+    // None parks the render worker without running other compute-pool tasks.
+    app_to_render_sender: Sender<Option<SubApp>>,
     render_to_app_receiver: Receiver<SubApp>,
     render_app_in_render_thread: bool,
+    // SubApp is Send but not Sync. Only renderer_extract accesses the slot.
+    inline_app: std::sync::Mutex<Option<SubApp>>,
 }
 
 impl RenderAppChannels {
     /// Create a `RenderAppChannels` from a [`async_channel::Receiver`] and [`async_channel::Sender`]
     pub fn new(
-        app_to_render_sender: Sender<SubApp>,
+        app_to_render_sender: Sender<Option<SubApp>>,
         render_to_app_receiver: Receiver<SubApp>,
     ) -> Self {
         Self {
             app_to_render_sender,
             render_to_app_receiver,
             render_app_in_render_thread: false,
+            inline_app: std::sync::Mutex::new(None),
         }
     }
 
     /// Send the `render_app` to the rendering thread.
     pub fn send_blocking(&mut self, render_app: SubApp) {
-        self.app_to_render_sender.send_blocking(render_app).unwrap();
+        self.app_to_render_sender
+            .send_blocking(Some(render_app))
+            .unwrap();
         self.render_app_in_render_thread = true;
     }
 
@@ -128,7 +139,7 @@ impl Plugin for PipelinedRenderingPlugin {
             return;
         }
 
-        let (app_to_render_sender, app_to_render_receiver) = async_channel::bounded::<SubApp>(1);
+        let (app_to_render_sender, app_to_render_receiver) = async_channel::bounded(1);
         let (render_to_app_sender, render_to_app_receiver) = async_channel::bounded::<SubApp>(1);
 
         let mut render_app = app
@@ -158,8 +169,15 @@ impl Plugin for PipelinedRenderingPlugin {
                         s.spawn(async { app_to_render_receiver.recv().await });
                     })
                     .pop();
-                let Some(Ok(mut render_app)) = sent_app else {
-                    break;
+                let mut render_app = match sent_app {
+                    Some(Ok(Some(render_app))) => render_app,
+                    Some(Ok(None)) => match app_to_render_receiver.recv_blocking() {
+                        Ok(Some(render_app)) => render_app,
+                        Err(_) => break,
+                        Ok(None) => panic!("render worker was already parked"),
+                    },
+                    Some(Err(_)) => break,
+                    None => unreachable!("render worker always spawns one receive"),
                 };
 
                 {
@@ -182,24 +200,161 @@ impl Plugin for PipelinedRenderingPlugin {
 // This function waits for the rendering world to be received,
 // runs extract, and then sends the rendering world back to the render thread.
 fn renderer_extract(app_world: &mut World, _world: &mut World) {
+    let inline = app_world
+        .get_resource::<RenderOnMainThread>()
+        .is_some_and(|mode| mode.0);
+    let inline_single = inline
+        && app_world
+            .get_resource::<PreferSingleThreadedExecutor>()
+            .is_some_and(|mode| mode.0);
     app_world.resource_scope(|world, main_thread_executor: Mut<MainThreadExecutor>| {
         world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
+            let parked_app = render_channels.inline_app.get_mut().unwrap().take();
+            let was_inline = parked_app.is_some();
             // we use a scope here to run any main thread tasks that the render world still needs to run
             // while we wait for the render world to be received.
-            if let Some(mut render_app) = ComputeTaskPool::get()
-                .scope_with_executor(true, Some(&*main_thread_executor.0), |s| {
-                    s.spawn(async { render_channels.recv().await });
-                })
-                .pop()
-                .unwrap()
+            let mut render_app = match parked_app {
+                Some(render_app) => render_app,
+                None => {
+                    let Some(render_app) = ComputeTaskPool::get()
+                        .scope_with_executor(true, Some(&*main_thread_executor.0), |s| {
+                            s.spawn(async { render_channels.recv().await });
+                        })
+                        .pop()
+                        .unwrap()
+                    else {
+                        world.write_message(AppExit::error());
+                        return;
+                    };
+                    render_app
+                }
+            };
+            if inline != was_inline {
+                if inline {
+                    render_channels
+                        .app_to_render_sender
+                        .send_blocking(None)
+                        .unwrap();
+                }
+                render_app
+                    .world_mut()
+                    .insert_resource(RenderOnMainThread(inline));
+            }
+            // Never run a single-threaded render schedule on the worker: its
+            // world can have non-send resources owned by the main thread.
+            let render_world = render_app.world_mut();
+            if let Some(mut mode) = render_world.get_resource_mut::<PreferSingleThreadedExecutor>()
             {
-                render_app.extract(world);
-
-                render_channels.send_blocking(render_app);
+                if mode.0 != inline_single {
+                    mode.0 = inline_single;
+                }
+            } else if inline_single {
+                render_world.insert_resource(PreferSingleThreadedExecutor(true));
+            }
+            render_app.extract(world);
+            if inline {
+                render_app.update();
+                *render_channels.inline_app.get_mut().unwrap() = Some(render_app);
             } else {
-                // Renderer thread panicked
-                world.write_message(AppExit::error());
+                render_channels.send_blocking(render_app);
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_app::Update;
+    use bevy_ecs::schedule::ScheduleLabel;
+    use bevy_tasks::TaskPoolBuilder;
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        sync::{Arc, Mutex},
+        thread,
+    };
+
+    #[derive(Resource, Default)]
+    struct Frame(u32);
+
+    struct RenderLocal(Rc<Cell<bool>>);
+
+    impl Drop for RenderLocal {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    #[test]
+    fn pipeline_switch_preserves_render_world_and_thread_affinity() {
+        ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(1).build());
+        let main_thread = thread::current().id();
+        let rendered = Arc::new(Mutex::new(Vec::new()));
+        let dropped = Rc::new(Cell::new(false));
+        let mut render_app = SubApp::new();
+        render_app.update_schedule = Some(Update.intern());
+        render_app
+            .world_mut()
+            .insert_non_send_resource(RenderLocal(dropped.clone()));
+        render_app.init_resource::<Frame>();
+        render_app.set_extract(|_, render_world| render_world.resource_mut::<Frame>().0 += 1);
+        render_app.add_systems(Update, {
+            let rendered = rendered.clone();
+            move |world: &mut World| {
+                let inline = world
+                    .get_resource::<RenderOnMainThread>()
+                    .is_some_and(|mode| mode.0);
+                assert_eq!(
+                    world
+                        .get_resource::<PreferSingleThreadedExecutor>()
+                        .is_some_and(|mode| mode.0),
+                    inline
+                );
+                if inline {
+                    assert!(!world.non_send_resource::<RenderLocal>().0.get());
+                }
+                rendered.lock().unwrap().push((
+                    world.resource::<Frame>().0,
+                    inline,
+                    thread::current().id(),
+                ));
+            }
+        });
+
+        let mut app = App::new();
+        app.insert_sub_app(RenderApp, render_app);
+        app.add_plugins(PipelinedRenderingPlugin);
+        app.finish();
+        app.cleanup();
+        for mode in [false, true, true, false, true, false] {
+            app.insert_resource(RenderOnMainThread(mode));
+            // Keep requesting single-threaded execution: the pipeline must not
+            // forward that request to a render world running off the main thread.
+            app.insert_resource(PreferSingleThreadedExecutor(true));
+            app.update();
+        }
+
+        // The final update is handed to the worker. Dropping the app receives the
+        // outstanding world and drops its non-send resource on this thread.
+        drop(app);
+        assert!(dropped.get());
+        let frames = rendered.lock().unwrap();
+        assert_eq!(
+            frames
+                .iter()
+                .map(|&(frame, inline, id)| (frame, inline, id == main_thread))
+                .collect::<Vec<_>>(),
+            [
+                (1, false, false),
+                (2, true, true),
+                (3, true, true),
+                (4, false, false),
+                (5, true, true),
+                (6, false, false),
+            ]
+        );
+        assert_eq!(frames[0].2, frames[3].2);
+        assert_eq!(frames[0].2, frames[5].2);
+    }
 }

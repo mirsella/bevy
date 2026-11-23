@@ -24,7 +24,14 @@ use crate::{
 #[cfg(feature = "hotpatching")]
 use crate::{prelude::DetectChanges, HotPatchChanges};
 
-use super::__rust_begin_short_backtrace;
+use super::{__rust_begin_short_backtrace, SingleThreadedExecutor};
+
+/// Selects the single-threaded execution path for this world's [`MultiThreadedExecutor`]s.
+///
+/// Change this at a frame boundary on the thread that owns the world's non-send
+/// resources. Explicitly installed custom executors are not replaced.
+#[derive(Resource, Default, Debug, PartialEq, Eq)]
+pub struct PreferSingleThreadedExecutor(pub bool);
 
 /// Borrowed data used by the [`MultiThreadedExecutor`].
 struct Environment<'env, 'sys> {
@@ -88,6 +95,7 @@ struct SystemResult {
 
 /// Runs the schedule using a thread pool. Non-conflicting systems can run in parallel.
 pub struct MultiThreadedExecutor {
+    single_threaded: Option<Box<SingleThreadedExecutor>>,
     /// The running state, protected by a mutex so that a reference to the executor can be shared across tasks.
     state: Mutex<ExecutorState>,
     /// Queue of system completion events.
@@ -151,6 +159,9 @@ impl Default for MultiThreadedExecutor {
 
 impl SystemExecutor for MultiThreadedExecutor {
     fn init(&mut self, schedule: &SystemSchedule) {
+        if let Some(single) = &mut self.single_threaded {
+            single.init(schedule);
+        }
         let state = self.state.get_mut().unwrap();
         // pre-allocate space
         let sys_count = schedule.system_ids.len();
@@ -240,6 +251,19 @@ impl SystemExecutor for MultiThreadedExecutor {
         _skip_systems: Option<&FixedBitSet>,
         error_handler: ErrorHandler,
     ) {
+        if world
+            .get_resource::<PreferSingleThreadedExecutor>()
+            .is_some_and(|mode| mode.0)
+        {
+            let single = self.single_threaded.get_or_insert_with(|| {
+                let mut single = Box::new(SingleThreadedExecutor::new());
+                single.set_apply_final_deferred(self.apply_final_deferred);
+                single.init(schedule);
+                single
+            });
+            single.run(schedule, world, _skip_systems, error_handler);
+            return;
+        }
         let state = self.state.get_mut().unwrap();
         // reset counts
         if schedule.systems.is_empty() {
@@ -320,6 +344,9 @@ impl SystemExecutor for MultiThreadedExecutor {
 
     fn set_apply_final_deferred(&mut self, value: bool) {
         self.apply_final_deferred = value;
+        if let Some(single) = &mut self.single_threaded {
+            single.set_apply_final_deferred(value);
+        }
     }
 }
 
@@ -389,6 +416,7 @@ impl MultiThreadedExecutor {
     /// [`Schedule`]: crate::schedule::Schedule
     pub fn new() -> Self {
         Self {
+            single_threaded: None,
             state: Mutex::new(ExecutorState::new()),
             system_completion: ConcurrentQueue::unbounded(),
             starting_systems: FixedBitSet::new(),
@@ -873,6 +901,34 @@ mod tests {
 
     #[derive(Resource)]
     struct R;
+
+    #[test]
+    fn single_thread_preference_preserves_final_deferred_policy() {
+        use super::PreferSingleThreadedExecutor;
+        use crate::prelude::*;
+
+        let caller = std::thread::current().id();
+        let mut world = World::new();
+        let mut schedule = Schedule::default();
+        schedule.set_executor(MultiThreadedExecutor::new());
+        schedule.set_apply_final_deferred(false);
+        schedule.add_systems(
+            move |mut commands: Commands, preference: Res<PreferSingleThreadedExecutor>| {
+                if preference.0 {
+                    assert_eq!(std::thread::current().id(), caller);
+                }
+                commands.insert_resource(R);
+            },
+        );
+
+        for single in [false, true, false, true] {
+            world.insert_resource(PreferSingleThreadedExecutor(single));
+            schedule.run(&mut world);
+            assert!(!world.contains_resource::<R>());
+            schedule.apply_deferred(&mut world);
+            assert!(world.remove_resource::<R>().is_some());
+        }
+    }
 
     #[test]
     fn skipped_systems_notify_dependents() {
