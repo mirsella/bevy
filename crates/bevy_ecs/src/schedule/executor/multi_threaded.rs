@@ -351,23 +351,12 @@ impl SystemExecutor for MultiThreadedExecutor {
 }
 
 impl<'scope, 'env: 'scope, 'sys> Context<'scope, 'env, 'sys> {
-    fn system_completed(
-        &self,
-        system_index: usize,
-        res: Result<(), Box<dyn Any + Send>>,
-        system: &ScheduleSystem,
-    ) {
-        // tell the executor that the system finished
-        self.environment
-            .executor
-            .system_completion
-            .push(SystemResult { system_index })
-            .unwrap_or_else(|error| unreachable!("{}", error));
+    fn record_system_result(&self, res: Result<(), Box<dyn Any + Send>>, _system: &ScheduleSystem) {
         if let Err(payload) = res {
             #[cfg(feature = "std")]
             #[expect(clippy::print_stderr, reason = "Allowed behind `std` feature gate.")]
             {
-                eprintln!("Encountered a panic in system `{}`!", system.name());
+                eprintln!("Encountered a panic in system `{}`!", _system.name());
             }
             // set the payload to propagate the error
             {
@@ -375,6 +364,16 @@ impl<'scope, 'env: 'scope, 'sys> Context<'scope, 'env, 'sys> {
                 *panic_payload = Some(payload);
             }
         }
+    }
+
+    fn system_completed(&self, system_index: usize) {
+        // Publishing completion allows another task to mutably borrow this system to
+        // apply deferred buffers. The caller must have finished all accesses first.
+        self.environment
+            .executor
+            .system_completion
+            .push(SystemResult { system_index })
+            .unwrap_or_else(|error| unreachable!("{}", error));
         self.tick_executor();
     }
 
@@ -709,7 +708,8 @@ impl ExecutorState {
                     }
                 };
             }));
-            context.system_completed(system_index, res, system);
+            context.record_system_result(res, system);
+            context.system_completed(system_index);
         };
 
         if system_meta.is_send {
@@ -737,7 +737,8 @@ impl ExecutorState {
                 // that no other systems currently have access to the world.
                 let world = unsafe { context.environment.world_cell.world_mut() };
                 let res = apply_deferred(&unapplied_systems, context.environment.systems, world);
-                context.system_completed(system_index, res, system);
+                context.record_system_result(res, system);
+                context.system_completed(system_index);
             };
 
             context.scope.spawn_on_scope(task);
@@ -759,7 +760,8 @@ impl ExecutorState {
                         );
                     }
                 }));
-                context.system_completed(system_index, res, system);
+                context.record_system_result(res, system);
+                context.system_completed(system_index);
             };
 
             context.scope.spawn_on_scope(task);
