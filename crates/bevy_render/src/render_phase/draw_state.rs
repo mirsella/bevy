@@ -145,6 +145,8 @@ impl DrawState {
 pub struct TrackedRenderPass<'a> {
     pass: RenderPass<'a>,
     state: DrawState,
+    #[cfg(target_os = "ios")]
+    direct_draws: Option<usize>,
 }
 
 impl<'a> TrackedRenderPass<'a> {
@@ -160,7 +162,21 @@ impl<'a> TrackedRenderPass<'a> {
                 ..default()
             },
             pass,
+            #[cfg(target_os = "ios")]
+            direct_draws: None,
         }
+    }
+
+    /// Count nonempty direct draws recorded through this wrapper.
+    #[cfg(target_os = "ios")]
+    pub fn count_direct_draws(&mut self) {
+        self.direct_draws = Some(0);
+    }
+
+    /// Number of nonempty direct draws since counting was enabled.
+    #[cfg(target_os = "ios")]
+    pub fn direct_draws(&self) -> usize {
+        self.direct_draws.unwrap_or(0)
     }
 
     /// Returns the wgpu [`RenderPass`].
@@ -288,6 +304,13 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
         #[cfg(feature = "detailed_trace")]
         trace!("draw: {:?} {:?}", vertices, instances);
+        #[cfg(target_os = "ios")]
+        if let Some(count) = &mut self.direct_draws
+            && !vertices.is_empty()
+            && !instances.is_empty()
+        {
+            *count += 1;
+        }
         self.pass.draw(vertices, instances);
     }
 
@@ -303,6 +326,13 @@ impl<'a> TrackedRenderPass<'a> {
             base_vertex,
             instances
         );
+        #[cfg(target_os = "ios")]
+        if let Some(count) = &mut self.direct_draws
+            && !indices.is_empty()
+            && !instances.is_empty()
+        {
+            *count += 1;
+        }
         self.pass.draw_indexed(indices, base_vertex, instances);
     }
 

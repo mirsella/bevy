@@ -4,6 +4,8 @@ use crate::ComputedTextureSlices;
 use bevy_asset::{load_embedded_asset, AssetEvent, AssetId, AssetServer, Assets, Handle};
 use bevy_camera::{visibility::ViewVisibility, Camera, Camera2d};
 use bevy_color::{ColorToComponents, LinearRgba};
+#[cfg(target_os = "ios")]
+use bevy_core_pipeline::retained_image_view::RetainedImageViews;
 use bevy_core_pipeline::{
     tonemapping::{
         get_lut_bind_group_layout_entries, get_lut_bindings, Tonemapping, TonemappingLuts,
@@ -1152,6 +1154,7 @@ pub fn srgb_sprite_pass(
     #[cfg(target_os = "ios")] composite: Query<(&ViewTarget, &SrgbCompositePipelineId)>,
     #[cfg(target_os = "ios")] pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
+    #[cfg(target_os = "ios")] retained: Option<Res<RetainedImageViews>>,
 ) {
     let view_entity = view.entity();
     let (srgb_texture, view) = view.into_inner();
@@ -1186,7 +1189,13 @@ pub fn srgb_sprite_pass(
         multiview_mask: None,
     });
 
-    if let Err(err) = phase.render(&mut render_pass, world, view_entity) {
+    #[cfg(target_os = "ios")]
+    let recorded = retained.as_deref().is_some_and(|retained| {
+        record_retained_geometry(retained, phase, &mut render_pass, world, view_entity)
+    });
+    #[cfg(not(target_os = "ios"))]
+    let recorded = false;
+    if !recorded && let Err(err) = phase.render(&mut render_pass, world, view_entity) {
         tracing::error!("Error rendering sRGB sprite phase: {err:?}");
     }
 
@@ -1195,8 +1204,62 @@ pub fn srgb_sprite_pass(
         && let Ok((target, pipeline_id)) = composite.get(view_entity)
     {
         drop(render_pass);
-        draw_srgb_composite(target, srgb_texture, pipeline_id, &pipeline_cache, &mut ctx);
+        if draw_srgb_composite(target, srgb_texture, pipeline_id, &pipeline_cache, &mut ctx)
+            && let Some(retained) = retained
+        {
+            retained.record_composite(view_entity);
+        }
     }
+}
+
+#[cfg(target_os = "ios")]
+fn record_retained_geometry<'w>(
+    retained: &RetainedImageViews,
+    phase: &bevy_render::render_phase::SortedRenderPhase<SrgbTransparent2d>,
+    render_pass: &mut TrackedRenderPass<'w>,
+    world: &'w World,
+    view: Entity,
+) -> bool {
+    let Some(draws) = retained.expected_draws(view) else {
+        return false;
+    };
+    if phase.items.len() != draws.len()
+        || !phase
+            .items
+            .values()
+            .all(|item| item.batch_range().len() == 1)
+        || !draws.iter().all(|entity| {
+            phase
+                .items
+                .values()
+                .filter(|item| item.main_entity().id() == *entity)
+                .count()
+                == 1
+        })
+    {
+        return false;
+    }
+    render_pass.count_direct_draws();
+    let mut complete = true;
+    let mut functions = world.resource::<DrawFunctions<SrgbTransparent2d>>().write();
+    functions.prepare(world);
+    for item in phase.items.values() {
+        let before = render_pass.direct_draws();
+        if let Err(err) =
+            functions
+                .get_mut(item.draw_function())
+                .unwrap()
+                .draw(world, render_pass, view, item)
+        {
+            tracing::error!("Error rendering sRGB sprite phase: {err:?}");
+            return true;
+        }
+        complete &= render_pass.direct_draws() == before + 1;
+    }
+    if complete {
+        retained.record_geometry(view);
+    }
+    true
 }
 
 pub fn srgb_composite_pass(
@@ -1209,12 +1272,15 @@ pub fn srgb_composite_pass(
     srgb_phases: Res<ViewSortedRenderPhases<SrgbTransparent2d>>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
+    #[cfg(target_os = "ios")] retained: Option<Res<RetainedImageViews>>,
 ) {
     #[cfg(target_os = "ios")]
     if bevy_render::pipelined_rendering::metal_srgb_pass_batching() {
         return;
     }
 
+    #[cfg(target_os = "ios")]
+    let view_entity = view.entity();
     let (view_target, srgb_texture, composite_pipeline_id, view) = view.into_inner();
 
     let Some(phase) = srgb_phases.get(&view.retained_view_entity) else {
@@ -1224,13 +1290,17 @@ pub fn srgb_composite_pass(
         return;
     }
 
-    draw_srgb_composite(
+    let _composited = draw_srgb_composite(
         view_target,
         srgb_texture,
         composite_pipeline_id,
         &pipeline_cache,
         &mut ctx,
     );
+    #[cfg(target_os = "ios")]
+    if _composited && let Some(retained) = retained {
+        retained.record_composite(view_entity);
+    }
 }
 
 fn draw_srgb_composite(
@@ -1239,19 +1309,19 @@ fn draw_srgb_composite(
     composite_pipeline_id: &SrgbCompositePipelineId,
     pipeline_cache: &PipelineCache,
     ctx: &mut RenderContext,
-) {
+) -> bool {
     let pipeline = match pipeline_cache.get_render_pipeline_state(composite_pipeline_id.0) {
-        CachedPipelineState::Queued | CachedPipelineState::Creating(_) => return,
+        CachedPipelineState::Queued | CachedPipelineState::Creating(_) => return false,
         CachedPipelineState::Err(err) => {
             tracing::error!("Skipping sRGB sprite composite pass: pipeline creation failed: {err}");
-            return;
+            return false;
         }
         CachedPipelineState::Ok(Pipeline::RenderPipeline(pipeline)) => pipeline,
         CachedPipelineState::Ok(Pipeline::ComputePipeline(_)) => {
             tracing::error!(
                 "Skipping sRGB sprite composite pass: cached pipeline is not a render pipeline"
             );
-            return;
+            return false;
         }
     };
 
@@ -1269,6 +1339,7 @@ fn draw_srgb_composite(
     render_pass.set_render_pipeline(pipeline);
     render_pass.set_bind_group(0, &srgb_texture.composite_bind_group, &[]);
     render_pass.draw(0..3, 0..1);
+    true
 }
 
 /// [`RenderCommand`] for sprite rendering.

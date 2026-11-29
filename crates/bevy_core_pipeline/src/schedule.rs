@@ -11,6 +11,8 @@
 //! sub-schedule or sub-graph of the root render graph schedule.
 use core::fmt::{self, Display, Formatter};
 
+#[cfg(target_os = "ios")]
+use crate::retained_image_view::RetainedImageViews;
 use bevy_camera::{ClearColor, NormalizedRenderTarget};
 use bevy_ecs::{
     entity::EntityHashSet,
@@ -191,6 +193,12 @@ pub fn camera_driver(world: &mut World) {
         }
 
         if run_schedule {
+            #[cfg(target_os = "ios")]
+            let retained = RetainedImageViews::begin(world, view_entity);
+            #[cfg(target_os = "ios")]
+            if retained == Some(true) {
+                continue;
+            }
             world.insert_resource(CurrentView(view_entity));
 
             #[cfg(feature = "trace")]
@@ -198,6 +206,10 @@ pub fn camera_driver(world: &mut World) {
                 bevy_log::info_span!("camera_schedule", camera = root_view.to_string()).entered();
 
             world.run_schedule(schedule);
+            #[cfg(target_os = "ios")]
+            if retained == Some(false) {
+                world.resource_mut::<RetainedImageViews>().finish();
+            }
         }
     }
     world.remove_resource::<CurrentView>();
@@ -231,11 +243,16 @@ pub(crate) fn submit_pending_command_buffers(world: &mut World) {
     let buffer_count = pending.len();
     let buffers = pending.take();
 
-    if !buffers.is_empty() {
+    let submitted = !buffers.is_empty();
+    if submitted {
         #[cfg(feature = "trace")]
         let _span = info_span!("queue_submit", count = buffer_count).entered();
         let queue = world.resource::<RenderQueue>();
         queue.submit(buffers);
+    }
+    #[cfg(target_os = "ios")]
+    if let Some(mut retained) = world.get_resource_mut::<RetainedImageViews>() {
+        retained.finish_frame(submitted);
     }
 }
 

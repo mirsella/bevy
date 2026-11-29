@@ -1,6 +1,7 @@
 use alloc::sync::Arc;
 use bevy_app::AppExit;
 use bevy_ecs::{
+    event::Event,
     resource::Resource,
     world::{Mut, World},
 };
@@ -50,6 +51,9 @@ pub struct RenderErrorHandler(
 
 impl RenderErrorHandler {
     fn handle(&self, error: &RenderError, main_world: &mut World, render_world: &mut World) {
+        if render_world.event_key::<RenderErrorDetected>().is_some() {
+            render_world.trigger(RenderErrorDetected);
+        }
         match self.0(error, main_world, render_world) {
             RenderErrorPolicy::Ignore => {
                 // Pretend that didn't happen.
@@ -63,6 +67,53 @@ impl RenderErrorHandler {
                 render_world.insert_resource(RenderState::Reinitializing);
             }
         }
+    }
+}
+
+/// Triggered in the render world before the error policy is applied.
+#[derive(Event)]
+pub struct RenderErrorDetected;
+
+#[cfg(test)]
+mod tests {
+    use bevy_ecs::{observer::On, system::ResMut};
+
+    use super::*;
+
+    #[test]
+    fn render_error_notification_requires_registration_and_precedes_policy() {
+        #[derive(Resource, Default)]
+        struct Notified(bool);
+
+        let error = RenderError {
+            ty: ErrorType::Validation,
+            description: String::new(),
+            source: None,
+        };
+        let mut main = World::new();
+        let mut render = World::new();
+        RenderErrorHandler(|_, _, _| RenderErrorPolicy::StopRendering).handle(
+            &error,
+            &mut main,
+            &mut render,
+        );
+        assert!(render.event_key::<RenderErrorDetected>().is_none());
+
+        render.init_resource::<Notified>();
+        render.add_observer(
+            |_: On<RenderErrorDetected>, mut notified: ResMut<Notified>| {
+                notified.0 = true;
+            },
+        );
+        RenderErrorHandler(|_, _, render| {
+            assert!(render.resource::<Notified>().0);
+            RenderErrorPolicy::Ignore
+        })
+        .handle(&error, &mut main, &mut render);
+        assert!(matches!(
+            render.resource::<RenderState>(),
+            RenderState::Ready
+        ));
     }
 }
 
