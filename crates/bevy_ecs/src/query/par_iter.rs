@@ -9,6 +9,41 @@ use super::{IterQueryData, QueryFilter, QueryItem, QueryState, ReadOnlyQueryData
 
 use alloc::vec::Vec;
 
+/// Use serial iteration for nested parallel queries in single-threaded schedules.
+#[cfg(target_os = "ios")]
+#[derive(crate::prelude::Resource, Debug, Default, PartialEq, Eq)]
+pub struct SerialQueryIteration(pub bool);
+
+#[cfg(target_os = "ios")]
+std::thread_local! {
+    static SERIAL_QUERIES: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[cfg(target_os = "ios")]
+impl SerialQueryIteration {
+    pub(crate) fn enter() -> impl Drop {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SERIAL_QUERIES.set(self.0);
+            }
+        }
+        Restore(SERIAL_QUERIES.replace(true))
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+fn use_serial_iteration(thread_count: usize) -> bool {
+    if thread_count <= 1 {
+        return true;
+    }
+    #[cfg(target_os = "ios")]
+    if SERIAL_QUERIES.get() {
+        return true;
+    }
+    false
+}
+
 /// A parallel iterator over query results of a [`Query`](crate::system::Query).
 ///
 /// This struct is created by the [`Query::par_iter`](crate::system::Query::par_iter) and
@@ -102,7 +137,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
         #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
         {
             let thread_count = bevy_tasks::ComputeTaskPool::get().thread_num();
-            if thread_count <= 1 {
+            if use_serial_iteration(thread_count) {
                 let init = init();
                 // SAFETY: See the safety comment above.
                 unsafe {
@@ -273,7 +308,7 @@ impl<'w, 's, D: ReadOnlyQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
         #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
         {
             let thread_count = bevy_tasks::ComputeTaskPool::get().thread_num();
-            if thread_count <= 1 {
+            if use_serial_iteration(thread_count) {
                 let init = init();
                 // SAFETY: See the safety comment above.
                 unsafe {
@@ -433,7 +468,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
         #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
         {
             let thread_count = bevy_tasks::ComputeTaskPool::get().thread_num();
-            if thread_count <= 1 {
+            if use_serial_iteration(thread_count) {
                 let init = init();
                 // SAFETY: See the safety comment above.
                 unsafe {

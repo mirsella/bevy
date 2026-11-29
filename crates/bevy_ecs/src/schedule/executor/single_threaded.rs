@@ -94,6 +94,12 @@ impl SystemExecutor for SingleThreadedExecutor {
         _skip_systems: Option<&FixedBitSet>,
         error_handler: ErrorHandler,
     ) {
+        #[cfg(target_os = "ios")]
+        let _serial_query_scope = world
+            .get_resource::<crate::query::SerialQueryIteration>()
+            .filter(|mode| mode.0)
+            .map(|_| crate::query::SerialQueryIteration::enter());
+
         // If stepping is enabled, make sure we skip those systems that should
         // not be run.
         #[cfg(feature = "bevy_debug_stepping")]

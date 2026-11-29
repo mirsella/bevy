@@ -1149,6 +1149,8 @@ pub fn srgb_sprite_pass(
     world: &World,
     view: ViewQuery<(&SrgbSpriteTexture, &ExtractedView)>,
     srgb_phases: Res<ViewSortedRenderPhases<SrgbTransparent2d>>,
+    #[cfg(target_os = "ios")] composite: Query<(&ViewTarget, &SrgbCompositePipelineId)>,
+    #[cfg(target_os = "ios")] pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
@@ -1187,6 +1189,14 @@ pub fn srgb_sprite_pass(
     if let Err(err) = phase.render(&mut render_pass, world, view_entity) {
         tracing::error!("Error rendering sRGB sprite phase: {err:?}");
     }
+
+    #[cfg(target_os = "ios")]
+    if bevy_render::pipelined_rendering::metal_srgb_pass_batching()
+        && let Ok((target, pipeline_id)) = composite.get(view_entity)
+    {
+        drop(render_pass);
+        draw_srgb_composite(target, srgb_texture, pipeline_id, &pipeline_cache, &mut ctx);
+    }
 }
 
 pub fn srgb_composite_pass(
@@ -1200,6 +1210,11 @@ pub fn srgb_composite_pass(
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
+    #[cfg(target_os = "ios")]
+    if bevy_render::pipelined_rendering::metal_srgb_pass_batching() {
+        return;
+    }
+
     let (view_target, srgb_texture, composite_pipeline_id, view) = view.into_inner();
 
     let Some(phase) = srgb_phases.get(&view.retained_view_entity) else {
@@ -1209,6 +1224,22 @@ pub fn srgb_composite_pass(
         return;
     }
 
+    draw_srgb_composite(
+        view_target,
+        srgb_texture,
+        composite_pipeline_id,
+        &pipeline_cache,
+        &mut ctx,
+    );
+}
+
+fn draw_srgb_composite(
+    view_target: &ViewTarget,
+    srgb_texture: &SrgbSpriteTexture,
+    composite_pipeline_id: &SrgbCompositePipelineId,
+    pipeline_cache: &PipelineCache,
+    ctx: &mut RenderContext,
+) {
     let pipeline = match pipeline_cache.get_render_pipeline_state(composite_pipeline_id.0) {
         CachedPipelineState::Queued | CachedPipelineState::Creating(_) => return,
         CachedPipelineState::Err(err) => {

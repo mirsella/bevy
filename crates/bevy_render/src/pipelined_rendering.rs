@@ -10,6 +10,18 @@ use bevy_tasks::ComputeTaskPool;
 
 use crate::RenderApp;
 
+/// Omit empty Metal pre-passes and batch adjacent sRGB draw/composite passes
+/// during an inline serial render update.
+#[cfg(target_os = "ios")]
+#[derive(Resource, Default, Debug, PartialEq, Eq)]
+pub struct BatchMetalSrgbPasses(pub bool);
+
+/// Whether sRGB draw and composite should use the same render encoder.
+#[cfg(target_os = "ios")]
+pub fn metal_srgb_pass_batching() -> bool {
+    wgpu::wgc::command::metal_srgb_pass_batching()
+}
+
 /// A Label for the sub app that runs the parts of pipelined rendering that need to run on the main thread.
 ///
 /// The Main schedule of this app can be used to run logic after the render schedule starts, but
@@ -197,8 +209,6 @@ impl Plugin for PipelinedRenderingPlugin {
     }
 }
 
-// This function waits for the rendering world to be received,
-// runs extract, and then sends the rendering world back to the render thread.
 fn renderer_extract(app_world: &mut World, _world: &mut World) {
     let inline = app_world
         .get_resource::<RenderOnMainThread>()
@@ -251,8 +261,27 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
             } else if inline_single {
                 render_world.insert_resource(PreferSingleThreadedExecutor(true));
             }
+            #[cfg(target_os = "ios")]
+            {
+                use bevy_ecs::query::SerialQueryIteration;
+                if let Some(mode) = world.get_resource::<SerialQueryIteration>() {
+                    let serial_queries = inline_single && mode.0;
+                    if let Some(mut render_mode) =
+                        render_world.get_resource_mut::<SerialQueryIteration>()
+                    {
+                        if render_mode.0 != serial_queries {
+                            render_mode.0 = serial_queries;
+                        }
+                    } else if serial_queries {
+                        render_world.insert_resource(SerialQueryIteration(true));
+                    }
+                }
+            }
             render_app.extract(world);
             if inline {
+                #[cfg(target_os = "ios")]
+                update_inline_ios(world, &mut render_app, inline_single);
+                #[cfg(not(target_os = "ios"))]
                 render_app.update();
                 *render_channels.inline_app.get_mut().unwrap() = Some(render_app);
             } else {
@@ -260,6 +289,23 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
             }
         });
     });
+}
+
+#[cfg(target_os = "ios")]
+fn update_inline_ios(world: &World, render_app: &mut SubApp, inline_single: bool) {
+    let batch = inline_single
+        && world
+            .get_resource::<BatchMetalSrgbPasses>()
+            .is_some_and(|mode| mode.0)
+        && render_app
+            .world()
+            .get_resource::<crate::renderer::RenderAdapterInfo>()
+            .is_some_and(|adapter| adapter.backend == wgpu::Backend::Metal);
+    if batch {
+        wgpu::wgc::command::with_metal_srgb_pass_batching(|| render_app.update());
+    } else {
+        render_app.update();
+    }
 }
 
 #[cfg(test)]

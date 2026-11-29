@@ -29,8 +29,19 @@ pub fn ui_pass(
     view: ViewQuery<(&UiCameraView, &ExtractedCamera), With<ViewTarget>>,
     ui_view_query: Query<(&ExtractedView, Option<&SrgbUiTexture>), With<UiViewTarget>>,
     transparent_render_phases: Res<ViewSortedRenderPhases<TransparentUi>>,
+    #[cfg(target_os = "ios")] targets: Query<&ViewTarget>,
+    #[cfg(target_os = "ios")] composite: Query<
+        (
+            Option<&SrgbUiCompositeBindGroup>,
+            Option<&SrgbUiCompositePipelineId>,
+        ),
+        With<UiViewTarget>,
+    >,
+    #[cfg(target_os = "ios")] pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
+    #[cfg(target_os = "ios")]
+    let view_entity = view.entity();
     let (ui_camera_view, camera) = view.into_inner();
     let ui_view_entity = ui_camera_view.0;
 
@@ -48,11 +59,50 @@ pub fn ui_pass(
         return;
     }
 
-    let Some(srgb_texture) = srgb_texture else {
+    if let Some(srgb_texture) = srgb_texture {
+        draw_ui(
+            world,
+            camera,
+            ui_view_entity,
+            extracted_view,
+            srgb_texture,
+            transparent_phase,
+            &mut ctx,
+        );
+    } else {
         warn!("Skipping UI pass for {ui_view_entity:?}: missing sRGB UI texture");
-        return;
-    };
+    }
 
+    #[cfg(target_os = "ios")]
+    if bevy_render::pipelined_rendering::metal_srgb_pass_batching() {
+        let target = targets
+            .get(view_entity)
+            .expect("UI view was selected with ViewTarget");
+        let (bind_group, pipeline_id) = composite
+            .get(ui_view_entity)
+            .expect("UI camera was selected with UiViewTarget");
+        draw_ui_composite(
+            target,
+            camera,
+            ui_view_entity,
+            extracted_view,
+            bind_group,
+            pipeline_id,
+            &pipeline_cache,
+            &mut ctx,
+        );
+    }
+}
+
+fn draw_ui(
+    world: &World,
+    camera: &ExtractedCamera,
+    ui_view_entity: Entity,
+    extracted_view: &ExtractedView,
+    srgb_texture: &SrgbUiTexture,
+    transparent_phase: &SortedRenderPhase<TransparentUi>,
+    ctx: &mut RenderContext,
+) {
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
@@ -111,6 +161,11 @@ pub fn srgb_ui_composite_pass(
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
+    #[cfg(target_os = "ios")]
+    if bevy_render::pipelined_rendering::metal_srgb_pass_batching() {
+        return;
+    }
+
     let (ui_camera_view, target, camera) = view.into_inner();
     let ui_view_entity = ui_camera_view.0;
 
@@ -128,6 +183,28 @@ pub fn srgb_ui_composite_pass(
         return;
     }
 
+    draw_ui_composite(
+        target,
+        camera,
+        ui_view_entity,
+        extracted_view,
+        composite_bind_group,
+        pipeline_id,
+        &pipeline_cache,
+        &mut ctx,
+    );
+}
+
+fn draw_ui_composite(
+    target: &ViewTarget,
+    camera: &ExtractedCamera,
+    ui_view_entity: Entity,
+    extracted_view: &ExtractedView,
+    composite_bind_group: Option<&SrgbUiCompositeBindGroup>,
+    pipeline_id: Option<&SrgbUiCompositePipelineId>,
+    pipeline_cache: &PipelineCache,
+    ctx: &mut RenderContext,
+) {
     let Some(composite_bind_group) = composite_bind_group else {
         warn!(
             "Skipping sRGB UI composite pass for {ui_view_entity:?}: missing composite bind group"
