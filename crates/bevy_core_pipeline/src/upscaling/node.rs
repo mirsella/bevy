@@ -1,4 +1,3 @@
-#[cfg(target_os = "ios")]
 use crate::retained_image_view::RetainedImageViews;
 use crate::{blit::BlitPipeline, upscaling::ViewUpscalingPipeline};
 use bevy_camera::{CameraOutputMode, ClearColor, ClearColorConfig};
@@ -27,9 +26,8 @@ pub fn upscaling(
     clear_color_global: Res<ClearColor>,
     mut cache: Local<UpscalingBindGroupCache>,
     mut ctx: RenderContext,
-    #[cfg(target_os = "ios")] retained: Option<Res<RetainedImageViews>>,
+    retained: Option<Res<RetainedImageViews>>,
 ) {
-    #[cfg(target_os = "ios")]
     let view_entity = view.entity();
     let (target, upscaling_target, camera) = view.into_inner();
 
@@ -107,7 +105,6 @@ pub fn upscaling(
     }
 
     time_span.end(ctx.command_encoder());
-    #[cfg(target_os = "ios")]
     if let Some(retained) = retained
         && let Some(output) = target.out_texture()
     {

@@ -261,7 +261,6 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
             } else if inline_single {
                 render_world.insert_resource(PreferSingleThreadedExecutor(true));
             }
-            #[cfg(target_os = "ios")]
             {
                 use bevy_ecs::query::SerialQueryIteration;
                 if let Some(mode) = world.get_resource::<SerialQueryIteration>() {

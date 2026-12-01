@@ -94,7 +94,7 @@ impl SystemExecutor for SingleThreadedExecutor {
         _skip_systems: Option<&FixedBitSet>,
         error_handler: ErrorHandler,
     ) {
-        #[cfg(target_os = "ios")]
+        #[cfg(feature = "std")]
         let _serial_query_scope = world
             .get_resource::<crate::query::SerialQueryIteration>()
             .filter(|mode| mode.0)

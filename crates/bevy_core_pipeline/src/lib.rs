@@ -14,7 +14,6 @@ pub mod fullscreen_material;
 pub mod mip_generation;
 pub mod oit;
 pub mod prepass;
-#[cfg(any(target_os = "ios", test))]
 pub mod retained_image_view;
 pub mod schedule;
 pub mod skybox;

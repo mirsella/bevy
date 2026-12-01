@@ -17,7 +17,6 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 
 /// Skip extraction scopes whose asset-event reader is already caught up.
-#[cfg(target_os = "ios")]
 #[derive(Resource, Debug, Default, PartialEq, Eq)]
 pub struct SkipIdleAssetExtraction(pub bool);
 
@@ -287,7 +286,7 @@ pub(crate) fn extract_render_asset<A: RenderAsset>(
     mut extracted_assets: ResMut<ExtractedAssets<A>>,
     mut main_world: ResMut<MainWorld>,
     mut needs_extracting: Local<HashSet<AssetId<A::SourceAsset>>>,
-    #[cfg(target_os = "ios")] mut consumed_events: Local<Option<usize>>,
+    mut consumed_events: Local<Option<usize>>,
 ) {
     extracted_assets.extracted.clear();
     extracted_assets.removed.clear();
@@ -300,7 +299,6 @@ pub(crate) fn extract_render_asset<A: RenderAsset>(
         .map(|r| core::mem::take(&mut r.ids))
         .filter(|ids| !ids.is_empty());
 
-    #[cfg(target_os = "ios")]
     let published_events = main_world
         .get_resource::<SkipIdleAssetExtraction>()
         .is_some_and(|mode| mode.0)
@@ -309,7 +307,6 @@ pub(crate) fn extract_render_asset<A: RenderAsset>(
                 main_world.resource::<bevy_ecs::message::Messages<AssetEvent<A::SourceAsset>>>();
             events.oldest_message_count() + events.len()
         });
-    #[cfg(target_os = "ios")]
     if published_events.is_some() && published_events == *consumed_events && reextract_ids.is_none()
     {
         return;
@@ -379,10 +376,7 @@ pub(crate) fn extract_render_asset<A: RenderAsset>(
             cached_state.state.apply(world);
         },
     );
-    #[cfg(target_os = "ios")]
-    {
-        *consumed_events = published_events;
-    }
+    *consumed_events = published_events;
 }
 
 // TODO: consider storing inside system?

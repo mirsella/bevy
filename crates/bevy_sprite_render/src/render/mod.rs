@@ -4,7 +4,6 @@ use crate::ComputedTextureSlices;
 use bevy_asset::{load_embedded_asset, AssetEvent, AssetId, AssetServer, Assets, Handle};
 use bevy_camera::{visibility::ViewVisibility, Camera, Camera2d};
 use bevy_color::{ColorToComponents, LinearRgba};
-#[cfg(target_os = "ios")]
 use bevy_core_pipeline::retained_image_view::RetainedImageViews;
 use bevy_core_pipeline::{
     tonemapping::{
@@ -1154,7 +1153,7 @@ pub fn srgb_sprite_pass(
     #[cfg(target_os = "ios")] composite: Query<(&ViewTarget, &SrgbCompositePipelineId)>,
     #[cfg(target_os = "ios")] pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
-    #[cfg(target_os = "ios")] retained: Option<Res<RetainedImageViews>>,
+    retained: Option<Res<RetainedImageViews>>,
 ) {
     let view_entity = view.entity();
     let (srgb_texture, view) = view.into_inner();
@@ -1189,12 +1188,9 @@ pub fn srgb_sprite_pass(
         multiview_mask: None,
     });
 
-    #[cfg(target_os = "ios")]
     let recorded = retained.as_deref().is_some_and(|retained| {
         record_retained_geometry(retained, phase, &mut render_pass, world, view_entity)
     });
-    #[cfg(not(target_os = "ios"))]
-    let recorded = false;
     if !recorded && let Err(err) = phase.render(&mut render_pass, world, view_entity) {
         tracing::error!("Error rendering sRGB sprite phase: {err:?}");
     }
@@ -1212,7 +1208,6 @@ pub fn srgb_sprite_pass(
     }
 }
 
-#[cfg(target_os = "ios")]
 fn record_retained_geometry<'w>(
     retained: &RetainedImageViews,
     phase: &bevy_render::render_phase::SortedRenderPhase<SrgbTransparent2d>,
@@ -1272,14 +1267,13 @@ pub fn srgb_composite_pass(
     srgb_phases: Res<ViewSortedRenderPhases<SrgbTransparent2d>>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
-    #[cfg(target_os = "ios")] retained: Option<Res<RetainedImageViews>>,
+    retained: Option<Res<RetainedImageViews>>,
 ) {
     #[cfg(target_os = "ios")]
     if bevy_render::pipelined_rendering::metal_srgb_pass_batching() {
         return;
     }
 
-    #[cfg(target_os = "ios")]
     let view_entity = view.entity();
     let (view_target, srgb_texture, composite_pipeline_id, view) = view.into_inner();
 
@@ -1297,7 +1291,6 @@ pub fn srgb_composite_pass(
         &pipeline_cache,
         &mut ctx,
     );
-    #[cfg(target_os = "ios")]
     if _composited && let Some(retained) = retained {
         retained.record_composite(view_entity);
     }

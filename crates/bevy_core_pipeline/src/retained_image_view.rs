@@ -18,18 +18,13 @@ use std::sync::{
     Arc,
 };
 
-#[cfg(target_os = "ios")]
 use bevy_app::{App, Plugin};
-#[cfg(any(target_os = "ios", test))]
 use bevy_render::error_handler::RenderErrorDetected;
-#[cfg(target_os = "ios")]
 use bevy_render::{extract_component::ExtractComponentPlugin, RenderApp};
 
-/// Enables retention for private image views on iOS.
-#[cfg(target_os = "ios")]
+/// Enables retention for private image views.
 pub struct RetainedImageViewPlugin;
 
-#[cfg(target_os = "ios")]
 impl Plugin for RetainedImageViewPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(ExtractComponentPlugin::<RetainedImageView>::default());
@@ -42,7 +37,6 @@ impl Plugin for RetainedImageViewPlugin {
     }
 }
 
-#[cfg(any(target_os = "ios", test))]
 fn invalidate_on_render_error(_: On<RenderErrorDetected>, mut views: ResMut<RetainedImageViews>) {
     views.submitted.clear();
     views.next.clear();
@@ -51,7 +45,7 @@ fn invalidate_on_render_error(_: On<RenderErrorDetected>, mut views: ResMut<Reta
 }
 
 /// Opt-in for a private, static Core2d image view consisting solely of the
-/// specified direct sRGB draws. Install `RetainedImageViewPlugin` on iOS.
+/// specified direct sRGB draws. Install [`RetainedImageViewPlugin`].
 /// Remove this component or change `revision` before extracting any
 /// frame whose pixels could differ, including changes to source assets or draw
 /// state. The image must not have any other writer.

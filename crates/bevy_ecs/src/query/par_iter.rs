@@ -10,16 +10,16 @@ use super::{IterQueryData, QueryFilter, QueryItem, QueryState, ReadOnlyQueryData
 use alloc::vec::Vec;
 
 /// Use serial iteration for nested parallel queries in single-threaded schedules.
-#[cfg(target_os = "ios")]
+#[cfg(feature = "std")]
 #[derive(crate::prelude::Resource, Debug, Default, PartialEq, Eq)]
 pub struct SerialQueryIteration(pub bool);
 
-#[cfg(target_os = "ios")]
+#[cfg(feature = "std")]
 std::thread_local! {
     static SERIAL_QUERIES: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(feature = "std")]
 impl SerialQueryIteration {
     pub(crate) fn enter() -> impl Drop {
         struct Restore(bool);
@@ -37,7 +37,7 @@ fn use_serial_iteration(thread_count: usize) -> bool {
     if thread_count <= 1 {
         return true;
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(feature = "std")]
     if SERIAL_QUERIES.get() {
         return true;
     }
