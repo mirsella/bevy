@@ -35,15 +35,29 @@ impl Measurements {
             self.worst_overrun_us
                 .fetch_max(micros(processing.saturating_sub(budget)), Relaxed);
         }
+        self.rendered(sequence);
+    }
+
+    fn rendered(&self, sequence: u32) {
         self.sequence.store(sequence, Relaxed);
     }
 
     fn take(&self) -> AudioCallbackTimings {
         AudioCallbackTimings {
             sequence: self.sequence.load(Relaxed),
-            longest_gap_us: self.longest_gap_us.swap(0, Relaxed),
-            worst_overrun_us: self.worst_overrun_us.swap(0, Relaxed),
+            longest_gap_us: take_peak(&self.longest_gap_us),
+            worst_overrun_us: take_peak(&self.worst_overrun_us),
         }
+    }
+}
+
+fn take_peak(peak: &AtomicU32) -> u32 {
+    // Keep the normal game-thread sample read-only. An anomaly arriving after
+    // a zero load remains available for the next sample.
+    if peak.load(Relaxed) == 0 {
+        0
+    } else {
+        peak.swap(0, Relaxed)
     }
 }
 
@@ -71,10 +85,11 @@ mod platform {
         _stream: cpal::Stream,
         pub(crate) mixer: Mixer,
         measurements: Arc<Measurements>,
+        measure_callbacks: bool,
     }
 
     impl IosStream {
-        pub(crate) fn open() -> Result<Self, DeviceSinkError> {
+        pub(crate) fn open(measure_callbacks: bool) -> Result<Self, DeviceSinkError> {
             // CPAL's iOS backend exposes one default RemoteIO device with f32
             // samples. Use the same format and buffer preference as Rodio's
             // default sink; build the callback here to time the whole mix.
@@ -98,35 +113,47 @@ mod platform {
             });
             let channels = NonZero::new(config.channels).expect("CPAL output has channels");
             let sample_rate = NonZero::new(config.sample_rate).expect("CPAL output has a rate");
+            let samples_per_second = u64::from(sample_rate.get()) * u64::from(channels.get());
             let (mixer, mut samples) = mixer(channels, sample_rate);
             let measurements = Arc::new(Measurements::default());
             let callback = Arc::clone(&measurements);
             let mut sequence = 0u32;
             let mut last_end = None;
-            let mut last_budget = Duration::ZERO;
+            let mut buffer_samples = 0;
+            let mut budget = Duration::ZERO;
             let stream = device
                 .build_output_stream(
                     &config,
                     move |data: &mut [f32], _| {
-                        let start = Instant::now();
-                        let frames = data.len() / usize::from(channels.get());
-                        let budget = Duration::from_nanos(
-                            frames as u64 * 1_000_000_000 / u64::from(sample_rate.get()),
-                        );
-                        sequence = sequence.wrapping_add(1);
-                        callback.started(
-                            sequence,
-                            last_end.map_or(Duration::ZERO, |end| start - end),
-                            budget.max(last_budget),
-                        );
+                        let start = if measure_callbacks {
+                            let start = Instant::now();
+                            let previous_budget = budget;
+                            if buffer_samples != data.len() {
+                                buffer_samples = data.len();
+                                budget = Duration::from_nanos(
+                                    buffer_samples as u64 * 1_000_000_000 / samples_per_second,
+                                );
+                            }
+                            callback.started(
+                                sequence.wrapping_add(1),
+                                last_end.map_or(Duration::ZERO, |end| start - end),
+                                budget.max(previous_budget),
+                            );
+                            Some(start)
+                        } else {
+                            None
+                        };
                         for sample in data {
                             *sample = samples.next().unwrap_or(0.0);
                         }
-                        let end = Instant::now();
-                        sequence = sequence.wrapping_add(1);
-                        callback.finished(sequence, end - start, budget);
-                        last_end = Some(end);
-                        last_budget = budget;
+                        sequence = sequence.wrapping_add(2);
+                        if let Some(start) = start {
+                            let end = Instant::now();
+                            callback.finished(sequence, end - start, budget);
+                            last_end = Some(end);
+                        } else {
+                            callback.rendered(sequence);
+                        }
                     },
                     |error| tracing::error!(target: "rodio::stream", "audio stream error: {error}"),
                     None,
@@ -137,6 +164,7 @@ mod platform {
                 _stream: stream,
                 mixer,
                 measurements,
+                measure_callbacks,
             })
         }
 
@@ -144,8 +172,8 @@ mod platform {
             self.measurements.sequence.load(Relaxed) / 2
         }
 
-        pub(crate) fn take_timings(&self) -> AudioCallbackTimings {
-            self.measurements.take()
+        pub(crate) fn take_timings(&self) -> Option<AudioCallbackTimings> {
+            self.measure_callbacks.then(|| self.measurements.take())
         }
     }
 }

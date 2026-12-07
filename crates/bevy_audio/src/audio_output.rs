@@ -51,9 +51,10 @@ impl AudioOutput {
     }
 
     /// Open an output stream if closed. An unsuccessful attempt leaves it closed.
-    pub fn open(&mut self) -> Result<(), rodio::DeviceSinkError> {
+    /// Leave callback timing off when the caller only needs render progress.
+    pub fn open(&mut self, measure_callbacks: bool) -> Result<(), rodio::DeviceSinkError> {
         if self.ios_stream.is_none() && !matches!(self.stream, Some(Some(_))) {
-            self.ios_stream = Some(IosStream::open()?);
+            self.ios_stream = Some(IosStream::open(measure_callbacks)?);
         }
         Ok(())
     }
@@ -63,9 +64,9 @@ impl AudioOutput {
         self.ios_stream.as_ref().map(IosStream::render_progress)
     }
 
-    /// Read callback progress and drain the worst anomalies since the last read.
+    /// Read callback progress and drain anomalies, if timing is enabled.
     pub fn take_callback_timings(&self) -> Option<AudioCallbackTimings> {
-        self.ios_stream.as_ref().map(IosStream::take_timings)
+        self.ios_stream.as_ref().and_then(IosStream::take_timings)
     }
 
     /// Close the device. Existing sink components still refer to the old mixer
