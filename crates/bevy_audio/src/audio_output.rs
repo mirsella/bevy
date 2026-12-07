@@ -2,12 +2,17 @@ use crate::{
     AudioPlayer, Decodable, DefaultSpatialScale, GlobalVolume, PlaybackMode, PlaybackSettings,
     SpatialAudioSink, SpatialListener,
 };
+use alloc::sync::Arc;
 use bevy_asset::{Asset, Assets};
 use bevy_ecs::{prelude::*, system::SystemParam};
 use bevy_math::Vec3;
 use bevy_transform::prelude::GlobalTransform;
-use rodio::{mixer::Mixer, DeviceSinkBuilder, MixerDeviceSink, Player, Source, SpatialPlayer};
-use tracing::warn;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rodio::{
+    cpal::StreamError, mixer::Mixer, DeviceSinkBuilder, MixerDeviceSink, Player, Source,
+    SpatialPlayer,
+};
+use tracing::{error, warn};
 
 #[cfg(target_os = "ios")]
 use crate::ios_output::{AudioCallbackTimings, IosStream};
@@ -20,23 +25,46 @@ pub struct AudioOutput {
     /// `None` until opened. The web opens it for the first sound the browser cannot play, since
     /// an open stream mixes on the main thread even while silent.
     stream: Option<Option<MixerDeviceSink>>,
+    /// Set by `stream`'s error callback when its device disappears.
+    device_lost: Arc<AtomicBool>,
     #[cfg(target_os = "ios")]
     ios_stream: Option<IosStream>,
 }
 
 impl Default for AudioOutput {
     fn default() -> Self {
+        let device_lost = Arc::default();
         #[cfg(target_arch = "wasm32")]
         {
             crate::web::init();
-            Self { stream: None }
+            Self {
+                stream: None,
+                device_lost,
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         Self {
-            stream: Some(open_stream()),
+            stream: Some(open_stream(&device_lost)),
+            device_lost,
             #[cfg(target_os = "ios")]
             ios_stream: None,
         }
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+impl AudioOutput {
+    /// Whether the output device disappeared, for example when headphones were unplugged.
+    /// The stream stays silent until [`Self::reopen`].
+    pub fn device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Relaxed)
+    }
+
+    /// Drop the stream; the next sound opens the current default device. Existing sink
+    /// components still refer to the old mixer and must be removed to play again.
+    pub fn reopen(&mut self) {
+        self.stream = None;
+        self.device_lost.store(false, Ordering::Relaxed);
     }
 }
 
@@ -46,6 +74,7 @@ impl AudioOutput {
     pub fn closed() -> Self {
         Self {
             stream: Some(None),
+            device_lost: Arc::default(),
             ios_stream: None,
         }
     }
@@ -83,23 +112,42 @@ impl AudioOutput {
         if let Some(stream) = &self.ios_stream {
             return Some(&stream.mixer);
         }
+        let device_lost = &self.device_lost;
         self.stream
-            .get_or_insert_with(open_stream)
+            .get_or_insert_with(|| open_stream(device_lost))
             .as_ref()
             .map(MixerDeviceSink::mixer)
     }
 }
 
-fn open_stream() -> Option<MixerDeviceSink> {
-    try_open_stream()
+fn open_stream(device_lost: &Arc<AtomicBool>) -> Option<MixerDeviceSink> {
+    try_open_stream(device_lost)
         .inspect_err(|_err| {
             warn!("No audio device found.");
         })
         .ok()
 }
 
-fn try_open_stream() -> Result<MixerDeviceSink, rodio::DeviceSinkError> {
-    let mut stream = DeviceSinkBuilder::open_default_sink()?;
+fn try_open_stream(
+    device_lost: &Arc<AtomicBool>,
+) -> Result<MixerDeviceSink, rodio::DeviceSinkError> {
+    let device_lost = device_lost.clone();
+    let on_error = move |err: StreamError| match err {
+        StreamError::DeviceNotAvailable | StreamError::StreamInvalidated => {
+            if !device_lost.swap(true, Ordering::Relaxed) {
+                warn!("audio output device lost: {err}");
+            }
+        }
+        err => error!("audio stream error: {err}"),
+    };
+    // Prefer the default device so its loss is observable; other devices remain a fallback.
+    let mut stream = DeviceSinkBuilder::from_default_device()
+        .and_then(|builder| {
+            builder
+                .with_error_callback(on_error)
+                .open_sink_or_fallback()
+        })
+        .or_else(|_| DeviceSinkBuilder::open_default_sink())?;
     stream.log_on_drop(false);
     Ok(stream)
 }
