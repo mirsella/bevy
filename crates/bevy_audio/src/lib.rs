@@ -50,6 +50,8 @@ pub mod prelude {
 }
 
 pub use audio::*;
+#[cfg(target_os = "ios")]
+pub use audio_output::AudioOutput;
 pub use audio_source::*;
 pub use pitch::*;
 pub use volume::*;

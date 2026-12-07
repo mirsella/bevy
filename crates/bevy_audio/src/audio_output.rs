@@ -9,14 +9,25 @@ use bevy_transform::prelude::GlobalTransform;
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source, SpatialPlayer};
 use tracing::warn;
 
+#[cfg(target_os = "ios")]
+use std::{
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
 use crate::{AudioSink, AudioSinkPlayback};
 
-/// Used internally to play audio on the current "audio device"
+/// Output device for the audio playback systems.
 #[derive(Resource)]
-pub(crate) struct AudioOutput {
+pub struct AudioOutput {
     /// `None` until opened. The web opens it for the first sound the browser cannot play, since
     /// an open stream mixes on the main thread even while silent.
     stream: Option<Option<MixerDeviceSink>>,
+    #[cfg(target_os = "ios")]
+    render_progress: Option<Arc<AtomicU32>>,
 }
 
 impl Default for AudioOutput {
@@ -29,7 +40,55 @@ impl Default for AudioOutput {
         #[cfg(not(target_arch = "wasm32"))]
         Self {
             stream: Some(open_stream()),
+            #[cfg(target_os = "ios")]
+            render_progress: None,
         }
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl AudioOutput {
+    /// Insert before [`crate::AudioPlugin`] to manage iOS output activation yourself.
+    pub fn closed() -> Self {
+        Self {
+            stream: Some(None),
+            render_progress: None,
+        }
+    }
+
+    /// Open an output stream if closed. An unsuccessful attempt leaves it closed.
+    pub fn open(&mut self) -> Result<(), rodio::DeviceSinkError> {
+        if matches!(self.stream, Some(Some(_))) {
+            return Ok(());
+        }
+        let stream = try_open_stream()?;
+        let progress = Arc::new(AtomicU32::new(0));
+        let render_progress = Arc::clone(&progress);
+        let config = stream.config();
+        // CPAL 0.17 doesn't report iOS callbacks stopping. Count rendering even
+        // with no players, in the device format so this source isn't resampled.
+        let probe = rodio::source::Zero::new(config.channel_count(), config.sample_rate())
+            .periodic_access(Duration::from_millis(100), move |_| {
+                render_progress.fetch_add(1, Ordering::Relaxed);
+            });
+        stream.mixer().add(probe);
+        self.render_progress = Some(progress);
+        self.stream = Some(Some(stream));
+        Ok(())
+    }
+
+    /// A counter that advances when an explicitly opened output renders, even when silent.
+    pub fn render_progress(&self) -> Option<u32> {
+        self.render_progress
+            .as_ref()
+            .map(|progress| progress.load(Ordering::Relaxed))
+    }
+
+    /// Close the device. Existing sink components still refer to the old mixer
+    /// and must be removed before playing through the new device.
+    pub fn close(&mut self) {
+        self.stream = Some(None);
+        self.render_progress = None;
     }
 }
 
@@ -40,15 +99,17 @@ impl AudioOutput {
 }
 
 fn open_stream() -> Option<MixerDeviceSink> {
-    DeviceSinkBuilder::open_default_sink()
+    try_open_stream()
         .inspect_err(|_err| {
             warn!("No audio device found.");
         })
-        .map(|mut s| {
-            s.log_on_drop(false);
-            s
-        })
         .ok()
+}
+
+fn try_open_stream() -> Result<MixerDeviceSink, rodio::DeviceSinkError> {
+    let mut stream = DeviceSinkBuilder::open_default_sink()?;
+    stream.log_on_drop(false);
+    Ok(stream)
 }
 
 /// Marker for internal use, to despawn entities when playback finishes.
