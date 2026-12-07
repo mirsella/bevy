@@ -6,17 +6,11 @@ use bevy_asset::{Asset, Assets};
 use bevy_ecs::{prelude::*, system::SystemParam};
 use bevy_math::Vec3;
 use bevy_transform::prelude::GlobalTransform;
-use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source, SpatialPlayer};
+use rodio::{mixer::Mixer, DeviceSinkBuilder, MixerDeviceSink, Player, Source, SpatialPlayer};
 use tracing::warn;
 
 #[cfg(target_os = "ios")]
-use std::{
-    sync::{
-        atomic::{AtomicU32, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use crate::ios_output::{AudioCallbackTimings, IosStream};
 
 use crate::{AudioSink, AudioSinkPlayback};
 
@@ -27,7 +21,7 @@ pub struct AudioOutput {
     /// an open stream mixes on the main thread even while silent.
     stream: Option<Option<MixerDeviceSink>>,
     #[cfg(target_os = "ios")]
-    render_progress: Option<Arc<AtomicU32>>,
+    ios_stream: Option<IosStream>,
 }
 
 impl Default for AudioOutput {
@@ -41,7 +35,7 @@ impl Default for AudioOutput {
         Self {
             stream: Some(open_stream()),
             #[cfg(target_os = "ios")]
-            render_progress: None,
+            ios_stream: None,
         }
     }
 }
@@ -52,49 +46,46 @@ impl AudioOutput {
     pub fn closed() -> Self {
         Self {
             stream: Some(None),
-            render_progress: None,
+            ios_stream: None,
         }
     }
 
     /// Open an output stream if closed. An unsuccessful attempt leaves it closed.
     pub fn open(&mut self) -> Result<(), rodio::DeviceSinkError> {
-        if matches!(self.stream, Some(Some(_))) {
-            return Ok(());
+        if self.ios_stream.is_none() && !matches!(self.stream, Some(Some(_))) {
+            self.ios_stream = Some(IosStream::open()?);
         }
-        let stream = try_open_stream()?;
-        let progress = Arc::new(AtomicU32::new(0));
-        let render_progress = Arc::clone(&progress);
-        let config = stream.config();
-        // CPAL 0.17 doesn't report iOS callbacks stopping. Count rendering even
-        // with no players, in the device format so this source isn't resampled.
-        let probe = rodio::source::Zero::new(config.channel_count(), config.sample_rate())
-            .periodic_access(Duration::from_millis(100), move |_| {
-                render_progress.fetch_add(1, Ordering::Relaxed);
-            });
-        stream.mixer().add(probe);
-        self.render_progress = Some(progress);
-        self.stream = Some(Some(stream));
         Ok(())
     }
 
     /// A counter that advances when an explicitly opened output renders, even when silent.
     pub fn render_progress(&self) -> Option<u32> {
-        self.render_progress
-            .as_ref()
-            .map(|progress| progress.load(Ordering::Relaxed))
+        self.ios_stream.as_ref().map(IosStream::render_progress)
+    }
+
+    /// Read callback progress and drain the worst anomalies since the last read.
+    pub fn take_callback_timings(&self) -> Option<AudioCallbackTimings> {
+        self.ios_stream.as_ref().map(IosStream::take_timings)
     }
 
     /// Close the device. Existing sink components still refer to the old mixer
     /// and must be removed before playing through the new device.
     pub fn close(&mut self) {
         self.stream = Some(None);
-        self.render_progress = None;
+        self.ios_stream = None;
     }
 }
 
 impl AudioOutput {
-    fn stream(&mut self) -> Option<&MixerDeviceSink> {
-        self.stream.get_or_insert_with(open_stream).as_ref()
+    fn mixer(&mut self) -> Option<&Mixer> {
+        #[cfg(target_os = "ios")]
+        if let Some(stream) = &self.ios_stream {
+            return Some(&stream.mixer);
+        }
+        self.stream
+            .get_or_insert_with(open_stream)
+            .as_ref()
+            .map(MixerDeviceSink::mixer)
     }
 }
 
@@ -206,12 +197,12 @@ pub(crate) fn play_queued_audio_system<Source: Asset + Decodable>(
                 Vec3::ZERO.into()
             };
 
-            let Some(stream) = audio_output.stream() else {
+            let Some(mixer) = audio_output.mixer() else {
                 // audio output unavailable; cannot play sound
                 continue;
             };
             let sink = SpatialPlayer::connect_new(
-                stream.mixer(),
+                mixer,
                 emitter_translation,
                 (left_ear * scale).into(),
                 (right_ear * scale).into(),
@@ -291,11 +282,11 @@ pub(crate) fn play_queued_audio_system<Source: Asset + Decodable>(
                 insert_sink(&mut commands, entity, sink, settings, &global_volume);
                 continue;
             }
-            let Some(stream) = audio_output.stream() else {
+            let Some(mixer) = audio_output.mixer() else {
                 // audio output unavailable; cannot play sound
                 continue;
             };
-            let sink = Player::connect_new(stream.mixer());
+            let sink = Player::connect_new(mixer);
             let decoder = audio_source.decoder();
 
             match settings.mode {
@@ -435,6 +426,10 @@ pub(crate) fn cleanup_finished_audio<T: Decodable + Asset>(
 
 /// Run Condition to only play audio if the audio output is available
 pub(crate) fn audio_output_available(audio_output: Res<AudioOutput>) -> bool {
+    #[cfg(target_os = "ios")]
+    if audio_output.ios_stream.is_some() {
+        return true;
+    }
     // The browser plays most web audio without the stream.
     cfg!(target_arch = "wasm32") || !matches!(audio_output.stream, Some(None))
 }

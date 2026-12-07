@@ -32,6 +32,8 @@ extern crate alloc;
 mod audio;
 mod audio_output;
 mod audio_source;
+#[cfg(any(target_os = "ios", test))]
+mod ios_output;
 mod pitch;
 mod sinks;
 mod volume;
@@ -53,6 +55,8 @@ pub use audio::*;
 #[cfg(target_os = "ios")]
 pub use audio_output::AudioOutput;
 pub use audio_source::*;
+#[cfg(target_os = "ios")]
+pub use ios_output::AudioCallbackTimings;
 pub use pitch::*;
 pub use volume::*;
 
