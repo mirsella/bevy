@@ -60,11 +60,11 @@ impl AudioOutput {
         self.device_lost.load(Ordering::Relaxed)
     }
 
-    /// Drop the stream; the next sound opens the current default device. Existing sink
-    /// components still refer to the old mixer and must be removed to play again.
+    /// Drop the stream; the next sound opens the current default device. The device stays
+    /// lost until an open succeeds, so callers can retry. Existing sink components still
+    /// refer to the old mixer and must be removed to play again.
     pub fn reopen(&mut self) {
         self.stream = None;
-        self.device_lost.store(false, Ordering::Relaxed);
     }
 }
 
@@ -131,10 +131,10 @@ fn open_stream(device_lost: &Arc<AtomicBool>) -> Option<MixerDeviceSink> {
 fn try_open_stream(
     device_lost: &Arc<AtomicBool>,
 ) -> Result<MixerDeviceSink, rodio::DeviceSinkError> {
-    let device_lost = device_lost.clone();
+    let lost = device_lost.clone();
     let on_error = move |err: StreamError| match err {
         StreamError::DeviceNotAvailable | StreamError::StreamInvalidated => {
-            if !device_lost.swap(true, Ordering::Relaxed) {
+            if !lost.swap(true, Ordering::Relaxed) {
                 warn!("audio output device lost: {err}");
             }
         }
@@ -149,6 +149,7 @@ fn try_open_stream(
         })
         .or_else(|_| DeviceSinkBuilder::open_default_sink())?;
     stream.log_on_drop(false);
+    device_lost.store(false, Ordering::Relaxed);
     Ok(stream)
 }
 
