@@ -737,6 +737,11 @@ impl WinitAppRunnerState {
                             event_loop.set_control_flow(ControlFlow::WaitUntil(next));
                             self.scheduled_tick_start = Some(next);
                         }
+                    } else {
+                        // An unbounded wait never elapses: only events update the app. Replace
+                        // any `Poll` or `WaitUntil` left by the previous mode.
+                        event_loop.set_control_flow(ControlFlow::Wait);
+                        self.scheduled_tick_start = None;
                     }
                 }
             }
