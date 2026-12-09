@@ -41,7 +41,7 @@ use bytemuck::{Pod, Zeroable};
 use core::ops::Range;
 
 pub(crate) mod cache;
-mod gradient;
+pub(crate) mod gradient;
 use gradient::GradientExtractor;
 
 #[cfg(test)]

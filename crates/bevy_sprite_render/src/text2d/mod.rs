@@ -136,6 +136,7 @@ pub fn extract_text2d_sprite(
                 &text_layout_info,
                 computed_block.entities(),
                 &group_styles,
+                |_| &[],
                 effects,
             ) {
                 let index = extracted_slices.slices.len();

@@ -102,6 +102,39 @@ pub struct TextGroupEffects {
     pub tint_color_glyphs: bool,
 }
 
+/// One stop interval of a resolved text gradient fill, in local text coordinates.
+/// Glyphs inside the interval mix its end colors along the gradient line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextGradientSpan {
+    /// Start of the gradient line.
+    pub start: Vec2,
+    /// Unit direction of the gradient line.
+    pub direction: Vec2,
+    /// Distances along the line covered by this interval. The intervals before
+    /// the first stop and after the last are unbounded.
+    pub distances: [f32; 2],
+    /// Interval end colors in the gradient's interpolation space.
+    pub colors: [[f32; 4]; 2],
+    /// Fraction of the interval at which the colors mix equally.
+    pub hint: f32,
+    /// Interpolation space, as numbered by `to_linear` in `bevy_render::color_operations`.
+    pub color_space: u32,
+}
+
+impl TextGradientSpan {
+    /// Distance along the gradient line from its start.
+    pub fn distance(&self, point: Vec2) -> f32 {
+        (point - self.start).dot(self.direction)
+    }
+
+    /// Whether any part of `bounds` lies within this interval.
+    pub fn overlaps(&self, bounds: Rect) -> bool {
+        let center = self.distance(bounds.center());
+        let extent = (bounds.half_size() * self.direction.abs()).element_sum();
+        center - extent < self.distances[1] && self.distances[0] < center + extent
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct TextGroupTile {
     pub image: AssetId<Image>,
@@ -221,6 +254,8 @@ impl Atlas {
 struct Group {
     layout_tick: Option<Tick>,
     styles: Vec<TextGroupStyle>,
+    /// Each section's gradient fill, aligned with `styles`; empty for solid fills.
+    gradients: Vec<Vec<TextGradientSpan>>,
     effects: TextGroupEffects,
     quads: Vec<Quad>,
     tiles: Vec<Tile>,
@@ -295,18 +330,21 @@ impl TextGroupCache {
         }
     }
 
-    pub fn extract(
+    /// `gradients` gives each section's gradient fill, empty for a solid fill.
+    pub fn extract<'g>(
         &mut self,
         entity: Entity,
         images: &Assets<Image>,
         layout: &Ref<TextLayoutInfo>,
         sections: &[TextEntity],
         styles: &Query<TextGroupStyleQuery>,
+        gradients: impl Fn(usize) -> &'g [TextGradientSpan],
         effects: TextGroupEffects,
     ) -> impl Iterator<Item = TextGroupTile> + '_ {
         let group = self.groups.entry(entity).or_insert_with(|| Group {
             layout_tick: None,
             styles: Vec::new(),
+            gradients: Vec::new(),
             effects,
             quads: Vec::new(),
             tiles: Vec::new(),
@@ -338,15 +376,32 @@ impl TextGroupCache {
             } else {
                 group.styles.push(paint);
             }
+            let spans = gradients(index);
+            if let Some(previous) = group.gradients.get_mut(index) {
+                if previous.as_slice() != spans {
+                    changed = true;
+                    previous.clear();
+                    previous.extend_from_slice(spans);
+                }
+            } else {
+                group.gradients.push(spans.to_vec());
+            }
         }
         group.styles.truncate(sections.len());
+        group.gradients.truncate(sections.len());
         if let Some((start, elapsed)) = style_timer {
             *elapsed += start.elapsed();
         }
         if group.used && changed {
             group.layout_tick = Some(layout.last_changed());
             group.effects = effects;
-            build_quads(&mut group.quads, layout, &group.styles, effects);
+            build_quads(
+                &mut group.quads,
+                layout,
+                &group.styles,
+                &group.gradients,
+                effects,
+            );
             let format = if group
                 .quads
                 .iter()
@@ -443,14 +498,20 @@ struct Quad {
     image: AssetId<Image>,
     rect: Rect,
     color: LinearRgba,
-    // Matches the coverage modes in the group shader: color, alpha, outline, union, solid.
+    // Matches the coverage modes in the group shader: color, alpha, outline, union, solid,
+    // gradient.
     coverage: u32,
+    /// The gradient interval painted by a gradient-coverage quad.
+    gradient: Option<TextGradientSpan>,
 }
+
+const GRADIENT_COVERAGE: u32 = 5;
 
 fn build_quads(
     quads: &mut Vec<Quad>,
     layout: &TextLayoutInfo,
     styles: &[TextGroupStyle],
+    gradients: &[Vec<TextGradientSpan>],
     effects: TextGroupEffects,
 ) {
     quads.clear();
@@ -475,6 +536,7 @@ fn build_quads(
         image: AssetId::default(),
         rect: Rect::default(),
         coverage: 4,
+        gradient: None,
     };
     for run in &layout.run_geometry {
         if let Some(color) = styles[run.section_index].background {
@@ -536,21 +598,51 @@ fn build_quads(
                 } else {
                     atlas.rect
                 };
+                let selected = || {
+                    (!placeholder)
+                        .then_some(effects.selected_color)
+                        .flatten()
+                        .filter(|_| {
+                            let bounds = Rect::from_center_size(glyph.position, atlas.rect.size());
+                            layout
+                                .selection_rects
+                                .iter()
+                                .any(|r| r.contains(bounds.min) && r.contains(bounds.max))
+                        })
+                };
+                let bounds = Rect::from_center_size(glyph.position + offset, rect.size());
+                let spans = gradients
+                    .get(glyph.section_index)
+                    .map_or(&[][..], Vec::as_slice);
+                if paint.is_none()
+                    && atlas.is_alpha_mask
+                    && !placeholder
+                    && !spans.is_empty()
+                    && selected().is_none()
+                {
+                    quads.extend(
+                        spans
+                            .iter()
+                            .filter(|span| span.overlaps(bounds))
+                            .map(|&span| Quad {
+                                bounds,
+                                image: atlas.texture,
+                                rect,
+                                color: LinearRgba::WHITE,
+                                coverage: GRADIENT_COVERAGE,
+                                gradient: Some(span),
+                            }),
+                    );
+                    continue;
+                }
                 let color = paint.unwrap_or_else(|| {
                     let mut color = if placeholder {
                         effects.placeholder_color.unwrap_or(styles[0].color)
                     } else {
                         styles[glyph.section_index].color
                     };
-                    if !placeholder && let Some(selected) = effects.selected_color {
-                        let bounds = Rect::from_center_size(glyph.position, atlas.rect.size());
-                        if layout
-                            .selection_rects
-                            .iter()
-                            .any(|r| r.contains(bounds.min) && r.contains(bounds.max))
-                        {
-                            color = selected;
-                        }
+                    if let Some(selected) = selected() {
+                        color = selected;
                     }
                     if !atlas.is_alpha_mask && !effects.tint_color_glyphs {
                         color = LinearRgba::WHITE.with_alpha(color.alpha);
@@ -567,11 +659,12 @@ fn build_quads(
                     TextEffectLayer::Fill => 0,
                 };
                 quads.push(Quad {
-                    bounds: Rect::from_center_size(glyph.position + offset, rect.size()),
+                    bounds,
                     image: atlas.texture,
                     rect,
                     color,
                     coverage,
+                    gradient: None,
                 });
             }
         }
@@ -591,7 +684,17 @@ struct GroupInstance {
     uv: [f32; 4],
     color: [f32; 4],
     coverage: [u32; 4],
+    /// Gradient coverage only: the interval's end color.
+    color_end: [f32; 4],
+    /// Gradient coverage only: distance along the gradient line at the quad's minimum
+    /// corner, then its change across the quad's width and height.
+    line: [f32; 4],
+    /// Gradient coverage only: the interval's distances, hint and color space.
+    band: [f32; 4],
 }
+
+/// Stands in for the open ends of the outer gradient intervals, whose colors are constant.
+const UNBOUNDED: f32 = 1e30;
 
 struct Batch {
     image: AssetId<Image>,
@@ -646,6 +749,9 @@ fn init_pipeline(mut commands: Commands, assets: Res<AssetServer>, cache: Res<Pi
                     VertexFormat::Float32x4,
                     VertexFormat::Float32x4,
                     VertexFormat::Uint32x4,
+                    VertexFormat::Float32x4,
+                    VertexFormat::Float32x4,
+                    VertexFormat::Float32x4,
                 ],
             )],
             ..Default::default()
@@ -884,6 +990,14 @@ fn prepare_groups(
                         };
                         data.uv = [uv.min.x, uv.min.y, uv.width(), uv.height()];
                     }
+                    if let Some(span) = quad.gradient {
+                        let [from, to] = span.distances.map(|d| d.clamp(-UNBOUNDED, UNBOUNDED));
+                        let across = bounds.size() * span.direction;
+                        data.color = span.colors[0];
+                        data.color_end = span.colors[1];
+                        data.line = [span.distance(bounds.min), across.x, across.y, 0.];
+                        data.band = [from, to, span.hint, span.color_space as f32];
+                    }
                     instances.push(data);
                     if let Some(batch) = batches[batch_start..]
                         .last_mut()
@@ -930,6 +1044,9 @@ fn instance(bounds: Rect, color: LinearRgba, coverage: u32, page_size: u32) -> G
             color.alpha,
         ],
         coverage: [coverage, 0, 0, 0],
+        color_end: [0.; 4],
+        line: [0.; 4],
+        band: [0.; 4],
     }
 }
 
@@ -1027,6 +1144,7 @@ mod tests {
                 &mut quads,
                 &layout,
                 &[style],
+                &[],
                 TextGroupEffects {
                     shadow: Some((LinearRgba::BLACK, Vec2::ONE)),
                     outline: Some((LinearRgba::BLACK, 0.5)),
@@ -1059,6 +1177,7 @@ mod tests {
                     font_smoothing: FontSmoothing::AntiAliased,
                 }],
                 &styles,
+                |_| &[],
                 TextGroupEffects::default(),
             )
             .count()
@@ -1142,6 +1261,7 @@ mod tests {
             &mut quads,
             &layout,
             &[style],
+            &[],
             TextGroupEffects {
                 shadow: Some((LinearRgba::BLACK, Vec2::ONE)),
                 outline: Some((LinearRgba::BLACK, 1.)),
@@ -1190,6 +1310,7 @@ mod tests {
                 underline: None,
                 strikethrough: None,
             }],
+            &[],
             TextGroupEffects {
                 shadow: Some((LinearRgba::BLACK, Vec2::ZERO)),
                 outline: Some((LinearRgba::BLACK, 1.0)),
@@ -1204,6 +1325,58 @@ mod tests {
     }
 
     #[test]
+    fn gradient_fills_split_across_their_intervals_and_leave_effects_solid() {
+        let mut layout = glyph_layout(true);
+        let style = TextGroupStyle {
+            color: LinearRgba::RED,
+            background: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let span = |distances| TextGradientSpan {
+            start: Vec2::ZERO,
+            direction: Vec2::X,
+            distances,
+            colors: [[1.; 4]; 2],
+            hint: 0.5,
+            color_space: 0,
+        };
+        // The glyph covers x 0..8.
+        let gradients = [vec![
+            span([f32::NEG_INFINITY, 2.]),
+            span([2., 6.]),
+            span([6., 10.]),
+            span([10., f32::INFINITY]),
+        ]];
+        let effects = TextGroupEffects {
+            outline: Some((LinearRgba::BLACK, 1.)),
+            selected_color: Some(LinearRgba::BLUE),
+            ..Default::default()
+        };
+        let mut quads = Vec::new();
+        build_quads(&mut quads, &layout, &[style], &gradients, effects);
+        let painted: Vec<_> = quads.iter().map(|q| (q.coverage, q.gradient)).collect();
+        assert_eq!(
+            painted,
+            [
+                (2, None),
+                (GRADIENT_COVERAGE, Some(gradients[0][0])),
+                (GRADIENT_COVERAGE, Some(gradients[0][1])),
+                (GRADIENT_COVERAGE, Some(gradients[0][2])),
+            ]
+        );
+
+        // Selection takes precedence over the gradient.
+        layout.selection_rects = vec![Rect::from_corners(Vec2::ZERO, Vec2::splat(8.))];
+        build_quads(&mut quads, &layout, &[style], &gradients, effects);
+        assert_eq!(quads.len(), 2);
+        assert_eq!(
+            (quads[1].color, quads[1].gradient),
+            (LinearRgba::BLUE, None)
+        );
+    }
+
+    #[test]
     fn removed_sections_do_not_render_stale_glyphs() {
         let layout = glyph_layout(true);
         let mut quads = Vec::new();
@@ -1213,9 +1386,15 @@ mod tests {
             underline: None,
             strikethrough: None,
         };
-        build_quads(&mut quads, &layout, &[style], TextGroupEffects::default());
+        build_quads(
+            &mut quads,
+            &layout,
+            &[style],
+            &[],
+            TextGroupEffects::default(),
+        );
         assert_eq!(quads.len(), 1);
-        build_quads(&mut quads, &layout, &[], TextGroupEffects::default());
+        build_quads(&mut quads, &layout, &[], &[], TextGroupEffects::default());
         assert!(quads.is_empty());
     }
 
@@ -1234,6 +1413,7 @@ mod tests {
                 &mut quads,
                 &layout,
                 &[style],
+                &[],
                 TextGroupEffects {
                     shadow: Some((LinearRgba::BLACK, Vec2::ONE)),
                     outline: Some((LinearRgba::BLACK, 1.)),

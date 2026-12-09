@@ -4,7 +4,7 @@ use bevy_math::{
     ops::{cos, sin},
     FloatOrd, Vec2,
 };
-use bevy_ui::{ComputedUiRenderTargetInfo, Gradient, InterpolationColorSpace};
+use bevy_ui::{ComputedUiRenderTargetInfo, Gradient, InterpolationColorSpace, LinearGradient};
 use bytemuck::{Pod, Zeroable};
 use core::f32::consts::{FRAC_PI_2, TAU};
 
@@ -30,18 +30,19 @@ pub(super) fn relativize_stops(texels: &mut [[u32; 4]], count: u32, base: u32) {
     }
 }
 
+/// A color stop in its gradient's interpolation space, positioned in pixels.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GpuColorStop {
-    color: [f32; 4],
-    point: f32,
-    hint: f32,
+pub(crate) struct GpuColorStop {
+    pub color: [f32; 4],
+    pub point: f32,
+    pub hint: f32,
     padding: [f32; 2],
 }
 
 // Reuse per-layer scratch space. Only final, texture-addressed records survive extraction.
 #[derive(Default)]
-pub(super) struct GradientExtractor {
+pub(crate) struct GradientExtractor {
     gradients: Vec<GpuGradient>,
     stops: Vec<GpuColorStop>,
     explicit: Vec<GpuColorStop>,
@@ -62,22 +63,9 @@ impl GradientExtractor {
             let mut gradient = GpuGradient::default();
             let space = match layer {
                 Gradient::Linear(layer) => {
-                    let direction = Vec2::new(sin(layer.angle), -cos(layer.angle));
-                    let corner = ((layer.angle - FRAC_PI_2).rem_euclid(TAU) / FRAC_PI_2) as usize;
-                    gradient.start = (crate::QUAD_VERTEX_POSITIONS[corner] * size).into();
+                    let (start, direction) = self.resolve_linear(layer, size, target);
+                    gradient.start = start.into();
                     gradient.direction = direction.into();
-                    let length = direction.abs().dot(size);
-                    self.resolve_stops(
-                        layer.stops.iter().map(|stop| {
-                            (
-                                stop.color,
-                                stop.point.resolve(scale, length, viewport).ok(),
-                                stop.hint,
-                            )
-                        }),
-                        length,
-                        layer.color_space,
-                    );
                     layer.color_space
                 }
                 Gradient::Radial(layer) => {
@@ -127,18 +115,7 @@ impl GradientExtractor {
             if self.stops.is_empty() {
                 continue;
             }
-            // These IDs are shared with gradient.wgsl.
-            gradient.color_space = match space {
-                InterpolationColorSpace::LinearRgba => 0,
-                InterpolationColorSpace::Srgba => 1,
-                InterpolationColorSpace::Oklaba => 2,
-                InterpolationColorSpace::Oklcha => 3,
-                InterpolationColorSpace::OklchaLong => 4,
-                InterpolationColorSpace::Hsla => 5,
-                InterpolationColorSpace::HslaLong => 6,
-                InterpolationColorSpace::Hsva => 7,
-                InterpolationColorSpace::HsvaLong => 8,
-            };
+            gradient.color_space = color_space_id(space);
             gradient.stops_start = append_paint(texels, &self.stops);
             gradient.stops_count = self.stops.len() as u32;
             self.gradients.push(gradient);
@@ -147,6 +124,38 @@ impl GradientExtractor {
             append_paint(texels, &self.gradients),
             self.gradients.len() as u32,
         ]
+    }
+
+    /// Resolves `layer` for a `size` box into [`Self::stops`], returning the
+    /// gradient line's start, relative to the box center, and unit direction. A point's distance along the
+    /// line, `(point - start).dot(direction)`, is in the stops' units.
+    pub fn resolve_linear(
+        &mut self,
+        layer: &LinearGradient,
+        size: Vec2,
+        target: &ComputedUiRenderTargetInfo,
+    ) -> (Vec2, Vec2) {
+        let direction = Vec2::new(sin(layer.angle), -cos(layer.angle));
+        let corner = ((layer.angle - FRAC_PI_2).rem_euclid(TAU) / FRAC_PI_2) as usize;
+        let length = direction.abs().dot(size);
+        let (scale, viewport) = (target.scale_factor(), target.physical_size().as_vec2());
+        self.resolve_stops(
+            layer.stops.iter().map(|stop| {
+                (
+                    stop.color,
+                    stop.point.resolve(scale, length, viewport).ok(),
+                    stop.hint,
+                )
+            }),
+            length,
+            layer.color_space,
+        );
+        (crate::QUAD_VERTEX_POSITIONS[corner] * size, direction)
+    }
+
+    /// Stops resolved by the last call, empty when every stop is transparent.
+    pub fn stops(&self) -> &[GpuColorStop] {
+        &self.stops
     }
 
     fn resolve_stops(
@@ -207,6 +216,21 @@ impl GradientExtractor {
             }
             start = end;
         }
+    }
+}
+
+/// These IDs are shared with gradient.wgsl.
+pub(crate) fn color_space_id(space: InterpolationColorSpace) -> u32 {
+    match space {
+        InterpolationColorSpace::LinearRgba => 0,
+        InterpolationColorSpace::Srgba => 1,
+        InterpolationColorSpace::Oklaba => 2,
+        InterpolationColorSpace::Oklcha => 3,
+        InterpolationColorSpace::OklchaLong => 4,
+        InterpolationColorSpace::Hsla => 5,
+        InterpolationColorSpace::HslaLong => 6,
+        InterpolationColorSpace::Hsva => 7,
+        InterpolationColorSpace::HsvaLong => 8,
     }
 }
 

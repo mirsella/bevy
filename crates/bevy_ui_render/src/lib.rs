@@ -29,7 +29,7 @@ use bevy_reflect::Reflect;
 use bevy_render::camera::{extract_cameras, CameraMainPassTextureFormats};
 use bevy_shader::{load_shader_library, Shader};
 use bevy_sprite_render::text_group::{
-    TextGroupCache, TextGroupEffects, TextGroupPlugin, TextGroupStyleQuery,
+    TextGradientSpan, TextGroupCache, TextGroupEffects, TextGroupPlugin, TextGroupStyleQuery,
 };
 use bevy_sprite_render::SpriteAssetEvents;
 use bevy_text::{InheritedTextOpacity, TextOpacity};
@@ -37,8 +37,9 @@ use bevy_ui::widget::{
     ImageNode, ImageNodeSize, NodeImageMode, TextOutline, TextScroll, TextShadow, ViewportNode,
 };
 use bevy_ui::{
-    CalculatedClip, ComputedNode, ComputedStackIndex, ComputedUiTargetCamera, Display, Node,
-    OuterColor, Outline, ResolvedBorderRadius, UiGlobalTransform, VisualBox,
+    CalculatedClip, ComputedNode, ComputedStackIndex, ComputedUiRenderTargetInfo,
+    ComputedUiTargetCamera, Display, Node, OuterColor, Outline, ResolvedBorderRadius, TextGradient,
+    UiGlobalTransform, VisualBox,
 };
 
 use bevy_app::prelude::*;
@@ -50,7 +51,7 @@ use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::IntoScheduleConfigs;
 use bevy_ecs::system::SystemParam;
 use bevy_image::{prelude::*, TRANSPARENT_IMAGE_HANDLE};
-use bevy_math::{Affine2, FloatOrd, Mat4, Rect, UVec4, Vec2};
+use bevy_math::{Affine2, FloatOrd, Mat4, Rect, UVec4, Vec2, Vec3};
 use bevy_render::{
     render_asset::RenderAssets,
     render_phase::{
@@ -68,6 +69,7 @@ use bevy_sprite::BorderRect;
 #[cfg(feature = "bevy_ui_debug")]
 pub use debug_overlay::{GlobalUiDebugOptions, UiDebugOptions};
 
+use surface::gradient::{color_space_id, GpuColorStop, GradientExtractor};
 use surface::SurfacePlugin;
 
 use bevy_platform::collections::{HashMap, HashSet};
@@ -81,13 +83,14 @@ use bevy_transform::components::GlobalTransform;
 use box_shadow::BoxShadowPlugin;
 use bytemuck::{Pod, Zeroable};
 use core::ops::Range;
+use smallvec::SmallVec;
 
 pub use pipeline::*;
 pub use render_pass::*;
 pub use ui_material_pipeline::*;
 use ui_texture_slice_pipeline::UiTextureSlicerPlugin;
 
-use crate::clipping::{clip_polygon, rect_without_hole, rounded_inner_rect};
+use crate::clipping::{clip_polygon, clip_polygon_to_band, rect_without_hole, rounded_inner_rect};
 use crate::text::{calculate_text_scroll_clip, extract_preedit_underlines, extract_text_cursor};
 use crate::ui_mesh::UiMesh;
 
@@ -472,18 +475,23 @@ pub struct ExtractedGlyph {
     pub rect: Rect,
     /// Text mask and effect selection; color is the paint for this layer.
     pub flags: u32,
+    /// Index into [`ExtractedUiNodes::glyph_gradients`] for the part of a
+    /// gradient fill this glyph draws. Its color is then ignored.
+    pub gradient: Option<u32>,
 }
 
 #[derive(Resource, Default)]
 pub struct ExtractedUiNodes {
     pub uinodes: Vec<ExtractedUiNode>,
     pub glyphs: Vec<ExtractedGlyph>,
+    pub glyph_gradients: Vec<TextGradientSpan>,
 }
 
 impl ExtractedUiNodes {
     pub fn clear(&mut self) {
         self.uinodes.clear();
         self.glyphs.clear();
+        self.glyph_gradients.clear();
     }
 }
 
@@ -1005,11 +1013,13 @@ pub fn extract_text_sections(
             Option<&TextScroll>,
             Option<&TextCursorStyle>,
             Option<&EditableTextPlaceholderColor>,
-            (Has<EditableText>, &TextFont),
+            (Has<EditableText>, &TextFont, &ComputedUiRenderTargetInfo),
         )>,
     >,
     text_styles: Extract<Query<&TextColor>>,
+    text_gradients: Extract<Query<&TextGradient>>,
     camera_map: Extract<UiCameraMap>,
+    mut gradient_scratch: Local<TextGradientScratch>,
 ) {
     let mut camera_mapper = camera_map.get_mapper();
     for (
@@ -1027,7 +1037,7 @@ pub fn extract_text_sections(
         text_scroll,
         cursor_style,
         placeholder_color,
-        (editable, text_font),
+        (editable, text_font, target),
     ) in &uinode_query
     {
         // Skip if not visible or if size is set to zero (e.g. when a parent is set to `Display::None`)
@@ -1048,13 +1058,9 @@ pub fn extract_text_sections(
         let paint_order =
             maybe_outline.map_or(TextPaintOrder::default(), |outline| outline.paint_order);
 
-        let mut color = text_color.0.to_linear();
-
         let selected_text_color = cursor_style
             .and_then(|cursor_style| cursor_style.selected_text_color)
             .map(|selected_text_color| selected_text_color.to_linear());
-
-        let mut current_section_index = 0;
 
         let outline = maybe_outline
             .filter(|outline| !outline.color.is_fully_transparent())
@@ -1078,6 +1084,18 @@ pub fn extract_text_sections(
                 )
                 .map(|offset| (shadow.color.to_linear(), offset))
             });
+        // EditableText owns its layout and does not populate ComputedTextBlock's spans.
+        let root_section = TextEntity {
+            entity,
+            depth: 0,
+            font_smoothing: text_font.font_smoothing,
+        };
+        let sections = if editable {
+            core::slice::from_ref(&root_section)
+        } else {
+            computed_block.entities()
+        };
+        gradient_scratch.extract(sections, &text_layout_info, &text_gradients, target);
         if let Some(opacity) = opacity {
             let alpha = opacity.get() * inherited_opacity.map_or(1., |inherited| inherited.get());
             if alpha == 0. {
@@ -1092,23 +1110,13 @@ pub fn extract_text_sections(
                 placeholder_color: placeholder_color.map(|c| c.0.to_linear()),
                 tint_color_glyphs: false,
             };
-            // EditableText owns its layout and does not populate ComputedTextBlock's spans.
-            let root_section = TextEntity {
-                entity,
-                depth: 0,
-                font_smoothing: text_font.font_smoothing,
-            };
-            let sections = if editable {
-                core::slice::from_ref(&root_section)
-            } else {
-                computed_block.entities()
-            };
             for tile in groups.extract(
                 entity,
                 &images,
                 &text_layout_info,
                 sections,
                 &group_styles,
+                |index| gradient_scratch.section(index),
                 effects,
             ) {
                 let start = extracted_uinodes.glyphs.len();
@@ -1117,6 +1125,7 @@ pub fn extract_text_sections(
                     translation: tile.bounds.center(),
                     rect: tile.rect,
                     flags: shader_flags::TEXTURED | shader_flags::TEXT_GROUP,
+                    gradient: None,
                 });
                 push_glyph_batch(
                     &mut commands,
@@ -1132,6 +1141,19 @@ pub fn extract_text_sections(
             }
             continue;
         }
+        let first_span = extracted_uinodes.glyph_gradients.len() as u32;
+        extracted_uinodes
+            .glyph_gradients
+            .extend_from_slice(&gradient_scratch.spans);
+        let section_fill =
+            |index: usize, color: &TextColor| match gradient_scratch.section_spans.get(index) {
+                Some(spans) if !spans.is_empty() => {
+                    GlyphFill::Gradient(first_span + spans.start..first_span + spans.end)
+                }
+                _ => GlyphFill::Color(color.0.to_linear()),
+            };
+        let mut fill = section_fill(0, text_color);
+        let mut current_section_index = 0;
         extract_glyphs(
             &mut commands,
             &mut extracted_uinodes,
@@ -1161,7 +1183,7 @@ pub fn extract_text_sections(
                         return None;
                     };
 
-                    color = LinearRgba::from(text_color.0);
+                    fill = section_fill(*section_index, text_color);
                     current_section_index = *section_index;
                 }
 
@@ -1176,9 +1198,9 @@ pub fn extract_text_sections(
                                 && selection_rect.contains(glyph_rect.max)
                         })
                 {
-                    Some(selected_text_color)
+                    Some(GlyphFill::Color(selected_text_color))
                 } else {
-                    Some(color)
+                    Some(fill.clone())
                 }
             },
             shadow,
@@ -1201,7 +1223,7 @@ pub fn extract_text_sections(
                 &mut commands,
                 &mut extracted_uinodes,
                 text_layout_info.placeholder_glyphs.iter(),
-                |_| Some(placeholder_color),
+                |_| Some(GlyphFill::Color(placeholder_color)),
                 shadow,
                 outline,
                 paint_order,
@@ -1215,11 +1237,94 @@ pub fn extract_text_sections(
     }
 }
 
+/// The fill paint of a text section's glyphs.
+#[derive(Clone)]
+enum GlyphFill {
+    Color(LinearRgba),
+    /// Indices of the section's stop intervals in [`ExtractedUiNodes::glyph_gradients`].
+    Gradient(Range<u32>),
+}
+
+/// Reused buffers for resolving [`TextGradient`]s in [`extract_text_sections`].
+#[derive(Default)]
+pub struct TextGradientScratch {
+    resolver: GradientExtractor,
+    /// The current text's stop intervals.
+    spans: Vec<TextGradientSpan>,
+    /// Each section's range of `spans`, empty for a solid fill.
+    section_spans: Vec<Range<u32>>,
+}
+
+impl TextGradientScratch {
+    /// Resolves each section's [`TextGradient`] against the union of its runs.
+    fn extract(
+        &mut self,
+        sections: &[TextEntity],
+        layout: &TextLayoutInfo,
+        gradients: &Query<&TextGradient>,
+        target: &ComputedUiRenderTargetInfo,
+    ) {
+        let Self {
+            resolver,
+            spans,
+            section_spans,
+        } = self;
+        spans.clear();
+        section_spans.clear();
+        for (index, section) in sections.iter().enumerate() {
+            let Ok(TextGradient(gradient)) = gradients.get(section.entity) else {
+                continue;
+            };
+            let Some(bounds) = layout
+                .run_geometry
+                .iter()
+                .filter(|run| run.section_index == index)
+                .map(|run| run.bounds)
+                .reduce(|a, b| a.union(b))
+            else {
+                continue;
+            };
+            let (start, direction) = resolver.resolve_linear(gradient, bounds.size(), target);
+            let begin = spans.len() as u32;
+            let stops = resolver.stops();
+            if let (Some(first), Some(last)) = (stops.first(), stops.last()) {
+                let span = |from: &GpuColorStop, to: &GpuColorStop, distances| TextGradientSpan {
+                    start: bounds.center() + start,
+                    direction,
+                    distances,
+                    colors: [from.color, to.color],
+                    hint: from.hint,
+                    color_space: color_space_id(gradient.color_space),
+                };
+                // Match `sample_gradient`: clamp outside the stops, and give
+                // coincident stops' boundary to the later interval.
+                spans.push(span(first, first, [f32::NEG_INFINITY, first.point]));
+                spans.extend(
+                    stops
+                        .windows(2)
+                        .filter(|pair| pair[0].point < pair[1].point)
+                        .map(|pair| span(&pair[0], &pair[1], [pair[0].point, pair[1].point])),
+                );
+                spans.push(span(last, last, [last.point, f32::INFINITY]));
+            }
+            section_spans.resize(index, begin..begin);
+            section_spans.push(begin..spans.len() as u32);
+        }
+    }
+
+    /// A section's stop intervals, empty for a solid fill.
+    fn section(&self, index: usize) -> &[TextGradientSpan] {
+        self.section_spans.get(index).map_or(&[], |range| {
+            &self.spans[range.start as usize..range.end as usize]
+        })
+    }
+}
+
 fn extract_glyphs<'a>(
     commands: &mut Commands,
     extracted_uinodes: &mut ExtractedUiNodes,
     glyphs: impl Iterator<Item = &'a PositionedGlyph> + Clone,
-    mut color: impl FnMut(&'a PositionedGlyph) -> Option<LinearRgba>,
+    mut fill: impl FnMut(&'a PositionedGlyph) -> Option<GlyphFill>,
     shadow: Option<(LinearRgba, Vec2)>,
     outline: Option<(LinearRgba, f32)>,
     paint_order: TextPaintOrder,
@@ -1257,7 +1362,7 @@ fn extract_glyphs<'a>(
             if layer == TextEffectLayer::Outline && !glyph.atlas_info.is_alpha_mask {
                 continue;
             }
-            let Some(color) = color(glyph) else {
+            let Some(fill) = fill(glyph) else {
                 continue;
             };
 
@@ -1288,22 +1393,47 @@ fn extract_glyphs<'a>(
             } else {
                 atlas_info.rect
             };
-
-            extracted_uinodes.glyphs.push(ExtractedGlyph {
-                color: paint.unwrap_or(if atlas_info.is_alpha_mask {
-                    color
+            let translation = glyph.position + offset;
+            let flags = shader_flags::TEXTURED
+                | layer_flags
+                | if atlas_info.is_alpha_mask {
+                    mask_flags
                 } else {
-                    LinearRgba::WHITE
-                }),
-                translation: glyph.position + offset,
+                    0
+                };
+            let color = match (paint, fill) {
+                (Some(paint), _) => paint,
+                // Color glyphs keep their own colors.
+                (None, _) if !atlas_info.is_alpha_mask => LinearRgba::WHITE,
+                (None, GlyphFill::Color(color)) => color,
+                (None, GlyphFill::Gradient(intervals)) => {
+                    let bounds = Rect::from_center_size(translation, rect.size());
+                    let ExtractedUiNodes {
+                        glyphs,
+                        glyph_gradients,
+                        ..
+                    } = &mut *extracted_uinodes;
+                    // Each interval draws the glyph clipped to its band.
+                    glyphs.extend(
+                        intervals
+                            .filter(|&index| glyph_gradients[index as usize].overlaps(bounds))
+                            .map(|index| ExtractedGlyph {
+                                color: LinearRgba::WHITE,
+                                translation,
+                                rect,
+                                flags: flags | shader_flags::TEXT_GRADIENT,
+                                gradient: Some(index),
+                            }),
+                    );
+                    continue;
+                }
+            };
+            extracted_uinodes.glyphs.push(ExtractedGlyph {
+                color,
+                translation,
                 rect,
-                flags: shader_flags::TEXTURED
-                    | layer_flags
-                    | if atlas_info.is_alpha_mask {
-                        mask_flags
-                    } else {
-                        0
-                    },
+                flags,
+                gradient: None,
             });
         }
 
@@ -1746,6 +1876,7 @@ pub mod shader_flags {
     pub const TEXT_EFFECT_OUTLINE: u32 = 32768;
     pub const TEXT_EFFECT_SHADOW: u32 = 65536;
     pub const TEXT_GROUP: u32 = 131072;
+    pub const TEXT_GRADIENT: u32 = 262144;
 }
 
 fn node_flags(image: AssetId<Image>, node_type: NodeType) -> u32 {
@@ -2098,53 +2229,62 @@ pub fn prepare_uinodes(
                         let atlas_extent = image.size_2d().as_vec2();
 
                         for glyph in &extracted_uinodes.glyphs[range.clone()] {
-                            let color = glyph.color.to_f32_array();
                             let glyph_rect = glyph.rect;
                             let rect_size = glyph_rect.size();
-                            let flags = glyph.flags;
-
-                            // Specify the corners of the glyph
-                            let positions = QUAD_VERTEX_POSITIONS.map(|pos| {
-                                extracted_uinode
-                                    .transform
-                                    .transform_point2(glyph.translation + pos * glyph_rect.size())
+                            // Text-space corners with their atlas uv and gradient position.
+                            let corners = QUAD_VERTEX_POSITIONS.map(|pos| {
+                                let uv = (glyph_rect.center() + pos * rect_size) / atlas_extent;
+                                (glyph.translation + pos * rect_size, uv.extend(0.))
                             });
-
-                            let vertices = clip_polygon(
-                                extracted_uinode.clip.as_ref(),
-                                &[
+                            let (mut corners, color, border, radius) = match glyph.gradient {
+                                None => (
+                                    SmallVec::from_slice(&corners),
+                                    glyph.color.to_f32_array(),
+                                    [0.0; 4],
+                                    [0.0; 4],
+                                ),
+                                Some(index) => {
+                                    let interval =
+                                        &extracted_uinodes.glyph_gradients[index as usize];
+                                    let origin = interval.start.dot(interval.direction);
+                                    let [from, to] = interval.distances.map(|d| d + origin);
+                                    let span = to - from;
+                                    let corners = corners.map(|(point, uv)| {
+                                        // Unbounded intervals are a single color.
+                                        let position = if span.is_finite() {
+                                            (point.dot(interval.direction) - from) / span
+                                        } else {
+                                            0.0
+                                        };
+                                        (point, uv.with_z(position))
+                                    });
                                     (
-                                        positions[0],
-                                        Vec2::new(glyph.rect.min.x, glyph.rect.min.y)
-                                            / atlas_extent,
-                                    ),
-                                    (
-                                        positions[1],
-                                        Vec2::new(glyph.rect.max.x, glyph.rect.min.y)
-                                            / atlas_extent,
-                                    ),
-                                    (
-                                        positions[2],
-                                        Vec2::new(glyph.rect.max.x, glyph.rect.max.y)
-                                            / atlas_extent,
-                                    ),
-                                    (
-                                        positions[3],
-                                        Vec2::new(glyph.rect.min.x, glyph.rect.max.y)
-                                            / atlas_extent,
-                                    ),
-                                ],
-                                Vec2::lerp,
-                            );
+                                        clip_polygon_to_band(
+                                            &corners,
+                                            interval.direction,
+                                            [from, to],
+                                            Vec3::lerp,
+                                        ),
+                                        interval.colors[0],
+                                        interval.colors[1],
+                                        [interval.hint, interval.color_space as f32, 0.0, 0.0],
+                                    )
+                                }
+                            };
+                            for (point, _) in &mut corners {
+                                *point = extracted_uinode.transform.transform_point2(*point);
+                            }
+                            let vertices =
+                                clip_polygon(extracted_uinode.clip.as_ref(), &corners, Vec3::lerp);
                             ui_meta.push_triangle_fan(vertices.iter().map(|vertex| UiVertex {
                                 position: vertex.0.extend(0.).into(),
-                                uv: vertex.1.into(),
+                                uv: vertex.1.truncate().into(),
                                 color,
-                                flags,
-                                radius: [0.0; 4],
-                                border: [0.0; 4],
+                                flags: glyph.flags,
+                                radius,
+                                border,
                                 size: rect_size.into(),
-                                point: [0.0; 2],
+                                point: [vertex.1.z, 0.0],
                             }));
                         }
                     }

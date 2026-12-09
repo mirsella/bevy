@@ -555,6 +555,28 @@ impl<T: Into<Gradient>> From<T> for BorderGradient {
     }
 }
 
+/// Paints a text section's glyph fills with a linear gradient instead of its
+/// [`TextColor`](bevy_text::TextColor).
+///
+/// Add it to a text root or span. The gradient box is the union of the
+/// section's line runs, so stops resolve against the section's own text rather
+/// than its node. Outlines, shadows, selections and color glyphs keep their
+/// solid colors. Text faded with `TextOpacity` keeps the gradient.
+#[derive(Component, Clone, PartialEq, Debug, Default, Reflect)]
+#[reflect(Component, Default, PartialEq, Debug, Clone)]
+#[cfg_attr(
+    feature = "serialize",
+    derive(serde::Serialize, serde::Deserialize),
+    reflect(Serialize, Deserialize)
+)]
+pub struct TextGradient(pub LinearGradient);
+
+impl From<LinearGradient> for TextGradient {
+    fn from(value: LinearGradient) -> Self {
+        Self(value)
+    }
+}
+
 #[derive(Default, Copy, Clone, PartialEq, Debug, Reflect)]
 #[reflect(PartialEq, Default)]
 #[cfg_attr(

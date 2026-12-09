@@ -167,6 +167,35 @@ pub fn clip_polygon<T: Copy>(
     visible_region
 }
 
+/// Clips a convex polygon to the band where `min <= point · direction <= max`.
+/// Infinite bounds leave that side open.
+pub(crate) fn clip_polygon_to_band<T: Copy>(
+    vertices: &[(Vec2, T)],
+    direction: Vec2,
+    [min, max]: [f32; 2],
+    interpolate: impl Fn(T, T, f32) -> T + Copy,
+) -> SmallVec<[(Vec2, T); INLINE_CAPACITY]> {
+    let mut visible_region = SmallVec::from_slice(vertices);
+    let mut scratch = SmallVec::new();
+    for (edge, distance_normal) in [(-min, direction), (max, -direction)] {
+        if edge.is_finite() {
+            edge_clip(
+                &visible_region,
+                &mut scratch,
+                Affine2::IDENTITY,
+                edge,
+                distance_normal,
+                interpolate,
+            );
+            core::mem::swap(&mut visible_region, &mut scratch);
+        }
+    }
+    if visible_region.len() < 3 {
+        visible_region.clear();
+    }
+    visible_region
+}
+
 fn edge_clip<T: Copy>(
     input: &[(Vec2, T)],
     output: &mut SmallVec<[(Vec2, T); INLINE_CAPACITY]>,
@@ -377,6 +406,24 @@ mod tests {
 
         assert!(!vertices.is_empty());
         assert!(vertices.iter().all(|(v, _)| -0.75 <= v.x && v.x <= 0.75));
+    }
+
+    #[test]
+    fn band_clip_keeps_only_the_band_and_opens_infinite_sides() {
+        let direction = vec2(1., 1.).normalize();
+        let band = clip_polygon_to_band(&quad(), direction, [-0.2, 0.3], Vec2::lerp);
+        // Both diagonal cuts keep two corners of the square.
+        assert_eq!(band.len(), 6);
+        for &(point, uv) in &band {
+            let distance = point.dot(direction);
+            assert!((-0.2 - 0.0001..=0.3 + 0.0001).contains(&distance));
+            assert!((point - uv).abs().max_element() < 0.0001);
+        }
+
+        let open = clip_polygon_to_band(&quad(), Vec2::X, [f32::NEG_INFINITY, 0.], Vec2::lerp);
+        assert!(open.iter().all(|(point, _)| point.x <= 0.));
+        assert!(open.iter().any(|(point, _)| point.x == -1.));
+        assert!(clip_polygon_to_band(&quad(), Vec2::X, [1.5, 2.], Vec2::lerp).is_empty());
     }
 
     #[test]

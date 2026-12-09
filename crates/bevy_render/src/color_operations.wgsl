@@ -327,3 +327,37 @@ fn rgb_to_hsv(rgb: vec3<f32>) -> vec3<f32> {
     return vec3(h, s, x_max);
 }
 
+// Color space IDs match `color_space_id` in bevy_ui_render's surface/gradient.rs.
+fn to_linear(color: vec4<f32>, space: u32) -> vec4<f32> {
+    var rgb = color.rgb;
+    switch space {
+        case 1u: { rgb = srgb_to_linear(rgb); }
+        case 2u: { rgb = oklab_to_linear_rgb(rgb); }
+        case 3u, 4u: { rgb = oklch_to_linear_rgb(rgb); }
+        case 5u, 6u: { rgb = hsl_to_linear_rgb(rgb); }
+        case 7u, 8u: { rgb = hsv_to_linear_rgb(rgb); }
+        default: {}
+    }
+    return vec4(rgb, color.a);
+}
+
+fn mix_colors(a: vec3<f32>, b: vec3<f32>, t: f32, space: u32) -> vec3<f32> {
+    switch space {
+        case 3u: { return mix_oklch(a, b, t); }
+        case 4u: { return mix_oklch_long(a, b, t); }
+        case 5u: { return mix_hsl(a, b, t); }
+        case 6u: { return mix_hsl_long(a, b, t); }
+        case 7u: { return mix_hsv(a, b, t); }
+        case 8u: { return mix_hsv_long(a, b, t); }
+        default: { return mix(a, b, t); }
+    }
+}
+
+// Mixes two adjacent gradient stops at `position` (0 at `a`, 1 at `b`).
+// `hint` is the position where the colors mix equally. Returns linear RGBA.
+fn mix_stops(a: vec4<f32>, b: vec4<f32>, position: f32, hint: f32, space: u32) -> vec4<f32> {
+    var t = position;
+    if t < hint { t = 0.5 * t / hint; }
+    else { t = 0.5 * (1.0 + (t - hint) / (1.0 - hint)); }
+    return to_linear(vec4(mix_colors(a.rgb, b.rgb, t, space), mix(a.a, b.a, t)), space);
+}

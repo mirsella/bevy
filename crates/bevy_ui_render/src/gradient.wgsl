@@ -1,10 +1,6 @@
 #define_import_path bevy_ui::gradient
 
-#import bevy_render::color_operations::{
-    mix_oklch, mix_oklch_long, mix_hsv, mix_hsv_long, mix_hsl, mix_hsl_long,
-    oklch_to_linear_rgb, hsv_to_linear_rgb, hsl_to_linear_rgb, oklab_to_linear_rgb,
-    srgb_to_linear,
-}
+#import bevy_render::color_operations::{mix_stops, to_linear}
 #import bevy_render::maths::PI
 #import bevy_ui::paint::read_paint
 
@@ -35,31 +31,6 @@ fn load_stop(address: u32, index: u32) -> ColorStop {
     return ColorStop(color, position.x, position.y);
 }
 
-fn to_linear(color: vec4<f32>, space: u32) -> vec4<f32> {
-    var rgb = color.rgb;
-    switch space {
-        case 1u: { rgb = srgb_to_linear(rgb); }
-        case 2u: { rgb = oklab_to_linear_rgb(rgb); }
-        case 3u, 4u: { rgb = oklch_to_linear_rgb(rgb); }
-        case 5u, 6u: { rgb = hsl_to_linear_rgb(rgb); }
-        case 7u, 8u: { rgb = hsv_to_linear_rgb(rgb); }
-        default: {}
-    }
-    return vec4(rgb, color.a);
-}
-
-fn mix_colors(a: vec3<f32>, b: vec3<f32>, t: f32, space: u32) -> vec3<f32> {
-    switch space {
-        case 3u: { return mix_oklch(a, b, t); }
-        case 4u: { return mix_oklch_long(a, b, t); }
-        case 5u: { return mix_hsl(a, b, t); }
-        case 6u: { return mix_hsl_long(a, b, t); }
-        case 7u: { return mix_hsv(a, b, t); }
-        case 8u: { return mix_hsv_long(a, b, t); }
-        default: { return mix(a, b, t); }
-    }
-}
-
 fn sample_gradient(index: u32, point: vec2<f32>) -> vec4<f32> {
     let gradient = load_gradient(index);
     let offset = point - gradient.start;
@@ -88,8 +59,6 @@ fn sample_gradient(index: u32, point: vec2<f32>) -> vec4<f32> {
         if stop.point <= distance { low = mid; a = stop; }
         else { high = mid; b = stop; }
     }
-    var t = (distance - a.point) / (b.point - a.point);
-    if t < a.hint { t = 0.5 * t / a.hint; }
-    else { t = 0.5 * (1.0 + (t - a.hint) / (1.0 - a.hint)); }
-    return to_linear(vec4(mix_colors(a.color.rgb, b.color.rgb, t, gradient.color_space), mix(a.color.a, b.color.a, t)), gradient.color_space);
+    let t = (distance - a.point) / (b.point - a.point);
+    return mix_stops(a.color, b.color, t, a.hint, gradient.color_space);
 }

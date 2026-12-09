@@ -1,6 +1,7 @@
 #define_import_path bevy_ui::ui_node
 
 #import bevy_render::view::View
+#import bevy_render::color_operations::mix_stops
 
 const TEXTURED = 1u;
 // Must match shader_flags in lib.rs.
@@ -11,6 +12,7 @@ const TEXT_GLYPH: u32 = 16384u;
 const TEXT_EFFECT_OUTLINE: u32 = 32768u;
 const TEXT_EFFECT_SHADOW: u32 = 65536u;
 const TEXT_GROUP: u32 = 131072u;
+const TEXT_GRADIENT: u32 = 262144u;
 
 fn enabled(flags: u32, mask: u32) -> bool {
     return (flags & mask) != 0u;
@@ -62,7 +64,9 @@ fn vertex(
     out.color = vertex_color;
     // Solid nodes and text layers have one paint color across each quad.
     // Convert it once per vertex instead of for every covered pixel.
-    if !enabled(flags, TEXTURED) || enabled(flags, TEXT_GLYPH) || enabled(flags, TEXT_EFFECT_SHADOW) {
+    // Gradient glyphs carry stop colors in their interpolation space instead.
+    if (!enabled(flags, TEXTURED) || enabled(flags, TEXT_GLYPH) || enabled(flags, TEXT_EFFECT_SHADOW))
+        && !enabled(flags, TEXT_GRADIENT) {
         out.color = vec4(manual_srgb(vertex_color.rgb), vertex_color.a);
     }
     out.flags = flags;
@@ -274,6 +278,12 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     if enabled(in.flags, TEXT_GLYPH) {
         if enabled(in.flags, TEXT_EFFECT_OUTLINE) {
             return vec4(in.color.rgb, in.color.a * base_sample.r);
+        }
+        if enabled(in.flags, TEXT_GRADIENT) {
+            // Stop interval colors: `color` to `border`; `point.x` is the position
+            // within the interval and `radius.xy` holds its hint and color space.
+            let fill = mix_stops(in.color, in.border, saturate(in.point.x), in.radius.x, u32(in.radius.y));
+            return vec4(manual_srgb(fill.rgb), fill.a * base_sample.a);
         }
         return vec4(in.color.rgb, in.color.a * base_sample.a);
     }
