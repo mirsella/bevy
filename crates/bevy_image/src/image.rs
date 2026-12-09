@@ -1204,8 +1204,7 @@ impl Image {
                 pixel.len() <= byte_len,
                 "Fill data must fit within pixel buffer (expected {byte_len}B).",
             );
-            let data = pixel.iter().copied().cycle().take(byte_len).collect();
-            image.data = Some(data);
+            image.data = Some(fill_bytes(pixel, byte_len));
         }
         image
     }
@@ -2309,6 +2308,24 @@ impl<'a> ImageType<'a> {
     }
 }
 
+/// Repeats `pixel` over `byte_len` bytes, truncating the last repetition.
+///
+/// Font atlases and placeholder textures fill megabytes this way, often on the
+/// frame they're needed: a uniform fill is a single `memset` (or a zeroed
+/// allocation) and any other pattern doubles by `memcpy`, rather than copying
+/// byte by byte.
+fn fill_bytes(pixel: &[u8], byte_len: usize) -> Vec<u8> {
+    match pixel {
+        [] => Vec::new(),
+        [first, rest @ ..] if rest.iter().all(|byte| byte == first) => vec![*first; byte_len],
+        _ => {
+            let mut data = pixel.repeat(byte_len / pixel.len());
+            data.extend_from_slice(&pixel[..byte_len % pixel.len()]);
+            data
+        }
+    }
+}
+
 /// Calculates the total number of pixels in the item.
 fn pixel_count(item: Extent3d) -> usize {
     (item.width * item.height * item.depth_or_array_layers) as usize
@@ -2442,6 +2459,15 @@ pub struct CompressedImageFormatSupport(pub CompressedImageFormats);
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn fill_bytes_repeats_the_pixel_over_the_buffer() {
+        assert_eq!(fill_bytes(&[], 4), Vec::<u8>::new());
+        assert_eq!(fill_bytes(&[0; 4], 8), vec![0; 8]);
+        assert_eq!(fill_bytes(&[1, 2, 3, 4], 8), [1, 2, 3, 4, 1, 2, 3, 4]);
+        // A multi-pixel pattern that doesn't divide the buffer is truncated.
+        assert_eq!(fill_bytes(&[1, 2, 3, 4, 5, 6], 8), [1, 2, 3, 4, 5, 6, 1, 2]);
+    }
 
     #[test]
     fn image_size() {
