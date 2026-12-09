@@ -1,4 +1,6 @@
-use crate::{Image, TextureAccessError, TextureAtlasLayout, TextureFormatPixelInfo as _};
+use crate::{
+    Image, TextureAccessError, TextureAtlasLayout, TextureFormatPixelInfo as _, ToExtents as _,
+};
 use bevy_asset::RenderAssetUsages;
 use bevy_math::{URect, UVec2};
 use guillotiere::{size2, Allocation, AtlasAllocator};
@@ -91,6 +93,31 @@ impl DynamicTextureAtlasBuilder {
         }
     }
 
+    /// Grows the atlas to `new_size`, keeping every texture already added at
+    /// its place in `atlas_layout` and `atlas_texture`.
+    ///
+    /// This lets an atlas start small and only take the memory its textures
+    /// need. The new area of `atlas_texture` is transparent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `new_size` is smaller than the atlas in either dimension.
+    pub fn grow(
+        &mut self,
+        new_size: UVec2,
+        atlas_layout: &mut TextureAtlasLayout,
+        atlas_texture: &mut Image,
+    ) {
+        assert!(
+            new_size.cmpge(atlas_layout.size).all(),
+            "an atlas can only grow, from {} to {new_size}",
+            atlas_layout.size
+        );
+        self.atlas_allocator.grow(to_size2(new_size - self.padding));
+        atlas_layout.size = new_size;
+        atlas_texture.resize_in_place(new_size.to_extents());
+    }
+
     fn place_texture(
         &mut self,
         atlas_texture: &mut Image,
@@ -168,6 +195,42 @@ mod tests {
             }
         }
         true
+    }
+
+    #[test]
+    fn growing_keeps_placed_textures_and_makes_room() {
+        let size = UVec2::splat(16);
+        let mut atlas_texture = make_filled_image(size, [0, 0, 0, 0]);
+        let mut layout = TextureAtlasLayout::new_empty(size);
+        let mut builder = DynamicTextureAtlasBuilder::new(size, 2);
+        let red = [255, 0, 0, 255];
+        let first = builder
+            .add_texture(
+                &mut layout,
+                &make_filled_image(UVec2::splat(10), red),
+                &mut atlas_texture,
+            )
+            .unwrap();
+        let first_rect = layout.textures[first];
+        let blue = [0, 0, 255, 255];
+        let blue_square = make_filled_image(UVec2::splat(10), blue);
+        assert!(builder
+            .add_texture(&mut layout, &blue_square, &mut atlas_texture)
+            .is_err());
+
+        builder.grow(UVec2::splat(32), &mut layout, &mut atlas_texture);
+        assert_eq!(layout.size, UVec2::splat(32));
+        assert_eq!(atlas_texture.size(), UVec2::splat(32));
+        assert_eq!(layout.textures[first], first_rect);
+        assert!(rect_contains_value(&atlas_texture, first_rect, red));
+
+        let second = builder
+            .add_texture(&mut layout, &blue_square, &mut atlas_texture)
+            .unwrap();
+        let second_rect = layout.textures[second];
+        assert!(second_rect.max.cmple(UVec2::splat(32 - 2)).all());
+        assert!(rect_contains_value(&atlas_texture, second_rect, blue));
+        assert!(rect_contains_value(&atlas_texture, first_rect, red));
     }
 
     #[test]

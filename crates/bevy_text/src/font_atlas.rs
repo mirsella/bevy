@@ -1,7 +1,7 @@
 use bevy_asset::{Assets, Handle, RenderAssetUsages};
 use bevy_color::Srgba;
 use bevy_ecs::entity::Entity;
-use bevy_image::{prelude::*, ImageSampler, ToExtents};
+use bevy_image::{prelude::*, DynamicTextureAtlasBuilderError, ImageSampler, ToExtents};
 use bevy_math::{UVec2, Vec2};
 use bevy_platform::collections::HashMap;
 use swash::scale::Scaler;
@@ -82,6 +82,15 @@ pub struct GlyphCacheKey {
     pub glyph_id: u16,
 }
 
+/// A new [`FontAtlas`] texture starts at this size. Most font sizes only ever
+/// rasterize a few dozen glyphs, so a fixed large texture would sit mostly empty.
+const INITIAL_ATLAS_SIZE: u32 = 128;
+/// A [`FontAtlas`] doubles in place, keeping its glyphs where they are, until it
+/// reaches this size; further glyphs then start a new atlas.
+const MAX_GROWN_ATLAS_SIZE: u32 = 512;
+/// Gap between glyphs, and between glyphs and the atlas edge.
+const GLYPH_GAP: u32 = 2;
+
 /// Rasterized glyphs are cached, stored in, and retrieved from, a `FontAtlas`.
 ///
 /// A `FontAtlas` contains one or more textures, each of which contains one or more glyphs packed into them.
@@ -127,9 +136,16 @@ impl FontAtlas {
         Self {
             texture_atlas: TextureAtlasLayout::new_empty(size),
             glyph_to_atlas_index: HashMap::default(),
-            dynamic_texture_atlas_builder: DynamicTextureAtlasBuilder::new(size, 2),
+            dynamic_texture_atlas_builder: DynamicTextureAtlasBuilder::new(size, GLYPH_GAP),
             texture,
         }
+    }
+
+    /// Whether this atlas may grow to fit a glyph of `glyph_size` it has no room
+    /// for: it is below its grown size and the glyph fits an atlas of that size.
+    fn can_grow_for(&self, glyph_size: UVec2) -> bool {
+        self.texture_atlas.size.max_element() < MAX_GROWN_ATLAS_SIZE
+            && glyph_size.max_element() + 2 * GLYPH_GAP <= MAX_GROWN_ATLAS_SIZE
     }
 
     /// Get the [`GlyphAtlasLocation`] for a subpixel-offset glyph.
@@ -151,8 +167,8 @@ impl FontAtlas {
     /// # Returns
     ///
     /// Returns `()` if the glyph is successfully added, or [`TextError::FailedToAddGlyph`] otherwise.
-    /// In that case, neither the atlas texture nor the atlas layout are
-    /// modified.
+    /// In that case no glyph is added, though the atlas may have grown to its
+    /// largest size, which keeps the room for later glyphs.
     pub fn add_glyph(
         &mut self,
         textures: &mut Assets<Image>,
@@ -166,11 +182,27 @@ impl FontAtlas {
             .get_mut(&self.texture)
             .ok_or(TextError::MissingAtlasTexture)?;
 
-        if let Ok(glyph_index) = self.dynamic_texture_atlas_builder.add_texture(
-            &mut self.texture_atlas,
-            texture,
-            &mut atlas_texture,
-        ) {
+        let added = loop {
+            match self.dynamic_texture_atlas_builder.add_texture(
+                &mut self.texture_atlas,
+                texture,
+                &mut atlas_texture,
+            ) {
+                Err(DynamicTextureAtlasBuilderError::FailedToAllocateSpace)
+                    if self.can_grow_for(texture.size()) =>
+                {
+                    let size =
+                        (self.texture_atlas.size * 2).min(UVec2::splat(MAX_GROWN_ATLAS_SIZE));
+                    self.dynamic_texture_atlas_builder.grow(
+                        size,
+                        &mut self.texture_atlas,
+                        &mut atlas_texture,
+                    );
+                }
+                added => break added,
+            }
+        };
+        if let Ok(glyph_index) = added {
             if padding != 0 {
                 let glyph_rect = self
                     .texture_atlas
@@ -246,8 +278,9 @@ pub fn add_glyph_to_atlas(
             .size
             .height
             .max(glyph_texture.width());
-        // Pick the higher of 512 or the smallest power of 2 greater than glyph_max_size
-        let containing = (1u32 << (32 - glyph_max_size.leading_zeros())).max(512);
+        // Pick the smallest power of 2 greater than glyph_max_size, at least the
+        // initial atlas size; the atlas grows as more glyphs need room.
+        let containing = (1u32 << (32 - glyph_max_size.leading_zeros())).max(INITIAL_ATLAS_SIZE);
 
         let mut new_atlas = FontAtlas::new(textures, UVec2::splat(containing), font_smoothing);
 
@@ -564,6 +597,57 @@ mod tests {
             {
                 assert_eq!(pixel[0], 0, "stroke touches the atlas border");
                 assert_eq!(pixel[3], 0, "fill touches the atlas border");
+            }
+        }
+    }
+
+    #[test]
+    fn an_atlas_grows_in_place_until_its_glyphs_need_another() {
+        let mut textures = Assets::default();
+        let mut atlas = FontAtlas::new(
+            &mut textures,
+            UVec2::splat(INITIAL_ATLAS_SIZE),
+            FontSmoothing::AntiAliased,
+        );
+        let white = [255; 4];
+        let glyph = Image::new_fill(
+            UVec2::splat(60).to_extents(),
+            TextureDimension::D2,
+            &white,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::MAIN_WORLD,
+        );
+        let mut glyph_id = 0;
+        while atlas
+            .add_glyph(
+                &mut textures,
+                GlyphCacheKey { glyph_id },
+                &glyph,
+                Vec2::ZERO,
+                true,
+                0,
+            )
+            .is_ok()
+        {
+            glyph_id += 1;
+        }
+
+        // A 128 px atlas holds four of these glyphs; this one grew to hold more.
+        assert!(glyph_id > 4);
+        assert_eq!(atlas.glyph_to_atlas_index.len(), usize::from(glyph_id));
+        let size = UVec2::splat(MAX_GROWN_ATLAS_SIZE);
+        assert_eq!(atlas.texture_atlas.size, size);
+        let texture = textures.get(&atlas.texture).unwrap();
+        assert_eq!(texture.size(), size);
+        let data = texture.data.as_ref().unwrap();
+        for rect in &atlas.texture_atlas.textures {
+            assert_eq!(rect.size(), UVec2::splat(60));
+            for y in rect.min.y..rect.max.y {
+                let row = ((y * size.x + rect.min.x) * 4) as usize;
+                assert!(
+                    data[row..row + 60 * 4].iter().all(|&byte| byte == 255),
+                    "a glyph placed before the atlas grew moved"
+                );
             }
         }
     }
