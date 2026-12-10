@@ -653,6 +653,33 @@ mod tests {
     }
 
     #[test]
+    fn a_glyph_just_under_the_grown_size_limit_still_fits() {
+        // `add_glyph_to_atlas` sizes this glyph's atlas at 256 px, which only
+        // fits it with its gap once grown.
+        let mut textures = Assets::default();
+        let mut atlas =
+            FontAtlas::new(&mut textures, UVec2::splat(256), FontSmoothing::AntiAliased);
+        let glyph = Image::new_fill(
+            UVec2::splat(254).to_extents(),
+            TextureDimension::D2,
+            &[255; 4],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::MAIN_WORLD,
+        );
+        atlas
+            .add_glyph(
+                &mut textures,
+                GlyphCacheKey { glyph_id: 0 },
+                &glyph,
+                Vec2::ZERO,
+                true,
+                0,
+            )
+            .unwrap();
+        assert_eq!(atlas.texture_atlas.size, UVec2::splat(MAX_GROWN_ATLAS_SIZE));
+    }
+
+    #[test]
     fn curved_stroke_bounds_determine_atlas_padding() {
         let font = swash::FontRef::from_index(include_bytes!("FiraMono-subset.ttf"), 0).unwrap();
         let mut context = swash::scale::ScaleContext::new();

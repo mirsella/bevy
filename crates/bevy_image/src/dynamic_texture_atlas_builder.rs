@@ -234,6 +234,24 @@ mod tests {
     }
 
     #[test]
+    fn a_grown_empty_atlas_fits_textures_larger_than_it_was() {
+        // 254 + 2 px of padding crosses the allocator's 256 px size bucket.
+        let size = UVec2::splat(256);
+        let mut atlas_texture = make_filled_image(size, [0, 0, 0, 0]);
+        let mut layout = TextureAtlasLayout::new_empty(size);
+        let mut builder = DynamicTextureAtlasBuilder::new(size, 2);
+        let large = make_filled_image(UVec2::splat(254), [255, 0, 0, 255]);
+        assert!(builder
+            .add_texture(&mut layout, &large, &mut atlas_texture)
+            .is_err());
+
+        builder.grow(UVec2::splat(512), &mut layout, &mut atlas_texture);
+        assert!(builder
+            .add_texture(&mut layout, &large, &mut atlas_texture)
+            .is_ok());
+    }
+
+    #[test]
     fn allocate_textures() {
         let size = UVec2::new(30, 30);
 
