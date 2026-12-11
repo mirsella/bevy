@@ -146,6 +146,25 @@ impl<N: GraphNodeId, S: BuildHasher> Dag<N, S> {
         Ok(DagAnalysis::new(graph, toposort))
     }
 
+    /// Like [`Dag::analyze`], but leaves [`DagAnalysis::connected`] and
+    /// [`DagAnalysis::disconnected`] empty.
+    ///
+    /// Listing every pair of nodes is quadratic in the node count and only
+    /// ambiguity detection reads the pairs, so schedules that ignore
+    /// ambiguities skip it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiGraphToposortError`] if the DAG is dirty and cannot be
+    /// topologically sorted.
+    pub fn analyze_without_pairs(&mut self) -> Result<DagAnalysis<N, S>, DiGraphToposortError<N>>
+    where
+        S: Default,
+    {
+        let (toposort, graph) = self.toposort_and_graph()?;
+        Ok(DagAnalysis::build(graph, toposort, false))
+    }
+
     /// Replaces the current graph with its transitive reduction based on the
     /// provided analysis.
     ///
@@ -281,6 +300,13 @@ impl<N: GraphNodeId, S: BuildHasher> DagAnalysis<N, S> {
     where
         S: Default,
     {
+        Self::build(graph, topological_order, true)
+    }
+
+    fn build(graph: &DiGraph<N, S>, topological_order: &[N], list_pairs: bool) -> Self
+    where
+        S: Default,
+    {
         if graph.node_count() == 0 {
             return DagAnalysis::default();
         }
@@ -351,7 +377,7 @@ impl<N: GraphNodeId, S: BuildHasher> DagAnalysis<N, S> {
         }
 
         // partition pairs of nodes into "connected by path" and "not connected by path"
-        for i in 0..(n - 1) {
+        for i in (0..(n - 1)).filter(|_| list_pairs) {
             // reachable is upper triangular because the nodes were topsorted
             for index in index(i, i + 1, n)..=index(i, n - 1, n) {
                 let (a, b) = row_col(index, n);

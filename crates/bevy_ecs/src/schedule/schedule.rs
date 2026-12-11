@@ -783,6 +783,8 @@ impl ScheduleGraph {
     ///
     /// If the `Vec<ComponentId>` is empty, the systems conflict on [`World`] access.
     /// Must be called after [`ScheduleGraph::build_schedule`] to be non-empty.
+    /// Stays empty when [`ScheduleBuildSettings::record_conflicting_systems`] is `false` and
+    /// [`ScheduleBuildSettings::ambiguity_detection`] is [`LogLevel::Ignore`].
     pub fn conflicting_systems(&self) -> &ConflictingSystems {
         &self.conflicting_systems
     }
@@ -1231,9 +1233,15 @@ impl ScheduleGraph {
 
         // Check system ordering dependencies for cycles after collapsing sets
         // and applying build passes.
-        let flat_dependency_analysis = flat_dependency
-            .analyze()
-            .map_err(ScheduleBuildError::FlatDependencySort)?;
+        // Only the conflict search reads the pairs of unordered systems.
+        let find_conflicts = self.settings.ambiguity_detection != LogLevel::Ignore
+            || self.settings.record_conflicting_systems;
+        let flat_dependency_analysis = if find_conflicts {
+            flat_dependency.analyze()
+        } else {
+            flat_dependency.analyze_without_pairs()
+        }
+        .map_err(ScheduleBuildError::FlatDependencySort)?;
         flat_dependency.remove_redundant_edges(&flat_dependency_analysis);
 
         // Flatten accepted system ordering ambiguities by collapsing system sets.
@@ -1243,12 +1251,17 @@ impl ScheduleGraph {
         let flat_ambiguous_with = self.set_systems.flatten_undirected(&self.ambiguous_with);
 
         // Find all system ordering ambiguities, ignoring those that are accepted.
-        self.conflicting_systems = self.systems.get_conflicting_systems(
-            &flat_dependency_analysis,
-            &flat_ambiguous_with,
-            &self.ambiguous_with_all,
-            ignored_ambiguities,
-        );
+        // Schedules that neither detect nor record conflicts skip the search.
+        self.conflicting_systems = if find_conflicts {
+            self.systems.get_conflicting_systems(
+                &flat_dependency_analysis,
+                &flat_ambiguous_with,
+                &self.ambiguous_with_all,
+                ignored_ambiguities,
+            )
+        } else {
+            ConflictingSystems::default()
+        };
         // If there are any ambiguities, log warnings or return errors as configured.
         if self.settings.ambiguity_detection != LogLevel::Ignore
             && let Err(e) = self.conflicting_systems.check_if_not_empty()
@@ -1611,6 +1624,16 @@ pub struct ScheduleBuildSettings {
     ///
     /// Defaults to `true`.
     pub report_sets: bool,
+    /// If set to true, the build records every pair of systems with conflicting access and no
+    /// ordering between them, so [`ScheduleGraph::conflicting_systems`] can report them even
+    /// while [`ambiguity_detection`](Self::ambiguity_detection) is [`LogLevel::Ignore`].
+    ///
+    /// The search lists every pair of unordered systems, which is quadratic in the system count.
+    /// Apps that never read the conflicts can set this to `false` while ambiguity detection is
+    /// ignored, and the build skips the search.
+    ///
+    /// Defaults to `true`.
+    pub record_conflicting_systems: bool,
 }
 
 impl Default for ScheduleBuildSettings {
@@ -1629,6 +1652,7 @@ impl ScheduleBuildSettings {
             auto_insert_apply_deferred: true,
             use_shortnames: true,
             report_sets: true,
+            record_conflicting_systems: true,
         }
     }
 }
@@ -1665,7 +1689,7 @@ pub struct ScheduleNotInitialized;
 
 #[cfg(test)]
 mod tests {
-    use alloc::{vec, vec::Vec};
+    use alloc::{format, vec, vec::Vec};
     use core::any::TypeId;
 
     use bevy_ecs_macros::ScheduleLabel;
@@ -1675,8 +1699,8 @@ mod tests {
         prelude::{ApplyDeferred, IntoSystemSet, Res, Resource},
         schedule::{
             passes::AutoInsertApplyDeferredPass, tests::ResMut, FlattenedDependencies,
-            IntoScheduleConfigs, Schedule, ScheduleBuildPass, ScheduleBuildSettings,
-            ScheduleCleanupPolicy, SystemSet,
+            IntoScheduleConfigs, LogLevel, Schedule, ScheduleBuildError, ScheduleBuildPass,
+            ScheduleBuildSettings, ScheduleBuildWarning, ScheduleCleanupPolicy, SystemSet,
         },
         system::Commands,
         world::World,
@@ -2653,6 +2677,64 @@ mod tests {
         assert!(result.is_ok());
         let conflicts = schedule.graph().conflicting_systems();
         assert!(conflicts.is_empty());
+    }
+
+    #[test]
+    fn schedules_that_skip_the_conflict_search_run_systems_in_the_same_order() {
+        #[derive(Resource)]
+        struct A;
+
+        fn first() {}
+        fn write_a(_: ResMut<A>) {}
+        fn read_a(_: Res<A>) {}
+        fn last() {}
+
+        let build = |record_conflicting_systems| {
+            let mut schedule = Schedule::default();
+            schedule.set_build_settings(ScheduleBuildSettings {
+                record_conflicting_systems,
+                ..Default::default()
+            });
+            schedule.add_systems((first, (write_a, read_a), last).chain());
+            let mut world = World::new();
+            schedule.initialize(&mut world).unwrap();
+            let order: Vec<_> = schedule
+                .systems()
+                .unwrap()
+                .map(|(_, system)| format!("{:?}", system.name()))
+                .collect();
+            (order, schedule.graph().conflicting_systems().len())
+        };
+
+        let (recorded_order, recorded) = build(true);
+        let (skipped_order, skipped) = build(false);
+        assert_eq!(recorded, 1);
+        assert_eq!(skipped, 0);
+        assert_eq!(skipped_order, recorded_order);
+    }
+
+    #[test]
+    fn ambiguity_detection_searches_for_conflicts_it_does_not_record() {
+        #[derive(Resource)]
+        struct A;
+
+        fn write_a(_: ResMut<A>) {}
+        fn read_a(_: Res<A>) {}
+
+        let mut schedule = Schedule::default();
+        schedule.set_build_settings(ScheduleBuildSettings {
+            ambiguity_detection: LogLevel::Error,
+            record_conflicting_systems: false,
+            ..Default::default()
+        });
+        schedule.add_systems((write_a, read_a));
+        let result = schedule.initialize(&mut World::new());
+        assert!(matches!(
+            result,
+            Err(ScheduleBuildError::Elevated(
+                ScheduleBuildWarning::Ambiguity(_)
+            ))
+        ));
     }
 
     #[test]
