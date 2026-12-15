@@ -687,11 +687,14 @@ impl<'w> UnsafeWorldCell<'w> {
         })
     }
 
-    // Shorthand helper function for getting the data and change ticks for a resource.
+    /// Gets the data and change ticks of the resource with the id [`ComponentId`], if it exists.
+    ///
     /// # Safety
     /// It is the caller's responsibility to ensure that
-    /// - the [`UnsafeWorldCell`] has permission to access the resource mutably
-    /// - no mutable references to the resource exist at the same time
+    /// - to read the value or its ticks, the [`UnsafeWorldCell`] has permission to read the
+    ///   resource and no mutable reference to it exists while they are read;
+    /// - to write the value or its ticks, the [`UnsafeWorldCell`] has permission to access the
+    ///   resource mutably and no other reference to it exists while they are written.
     #[inline]
     pub(crate) unsafe fn get_resource_with_ticks(
         self,
@@ -699,8 +702,15 @@ impl<'w> UnsafeWorldCell<'w> {
     ) -> Option<(Ptr<'w>, ComponentTickCells<'w>)> {
         // SAFETY: We have permission to access the resource of `component_id`.
         let entity = unsafe { self.resource_entities() }.get(component_id)?;
-        let storage_type = self.components().get_info(component_id)?.storage_type();
         let location = self.get_entity(entity).ok()?.location();
+        // `Storages::prepare_component` creates a sparse set only for a component whose descriptor
+        // stores it in sparse sets, so finding one tells where the value lives without reading the
+        // descriptor. Resources are stored in sparse sets unless registered otherwise.
+        // SAFETY: The caller ensures the access and the absence of conflicting borrows above.
+        if let Some(sparse_set) = unsafe { self.fetch_sparse_set(component_id) } {
+            return sparse_set.get_with_ticks(entity);
+        }
+        let storage_type = self.components().get_info(component_id)?.storage_type();
         // SAFETY:
         // - caller ensures there is no `&mut World`
         // - caller ensures there are no mutable borrows of this resource

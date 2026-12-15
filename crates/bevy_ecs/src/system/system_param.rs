@@ -765,18 +765,17 @@ unsafe impl<'a, T: Resource<Mutability = Mutable>> SystemParam for ResMut<'a, T>
         world: UnsafeWorldCell<'w>,
         change_tick: Tick,
     ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
-        let value = world.get_resource_mut_by_id(component_id).ok_or_else(|| {
+        world.assert_allows_mutable_access();
+        // `T` is mutable, and so is any non-send registration of its type, so the mutability check
+        // `get_resource_mut_by_id` makes would always pass.
+        // SAFETY: `init_access` registered write access to this resource, so this system is the only
+        // one reading or writing its value and ticks while it runs.
+        let (value, ticks) = world.get_resource_with_ticks(component_id).ok_or_else(|| {
             SystemParamValidationError::invalid::<Self>("Resource does not exist")
         })?;
         Ok(ResMut {
-            value: value.value.deref_mut::<T>(),
-            ticks: ComponentTicksMut {
-                added: value.ticks.added,
-                changed: value.ticks.changed,
-                changed_by: value.ticks.changed_by,
-                last_run: system_meta.last_run,
-                this_run: change_tick,
-            },
+            value: value.assert_unique().deref_mut::<T>(),
+            ticks: ComponentTicksMut::from_tick_cells(ticks, system_meta.last_run, change_tick),
         })
     }
 }
@@ -2744,11 +2743,84 @@ impl Display for SystemParamValidationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::change_detection::DetectChanges;
     use crate::query::Without;
     use crate::resource::IsResource;
-    use crate::system::assert_is_system;
+    use crate::system::{assert_is_system, RunSystemOnce};
     use crate::world::EntityMut;
     use core::cell::RefCell;
+
+    #[derive(Resource)]
+    struct Counter(u32);
+
+    fn counter_through_params(world: &mut World) -> (Option<u32>, Option<u32>) {
+        let read = world
+            .run_system_once(|counter: Res<Counter>| counter.0)
+            .ok();
+        let written = world
+            .run_system_once(|mut counter: ResMut<Counter>| {
+                counter.0 += 1;
+                counter.0
+            })
+            .ok();
+        (read, written)
+    }
+
+    #[test]
+    fn resource_params_read_a_resource_whose_type_was_registered_non_send_first() {
+        use bevy_ptr::OwningPtr;
+
+        // A type registered as non-send first keeps that registration, which stores it in a table
+        // rather than in the sparse set `Counter` declares. Marking an entity holding that
+        // component as a resource makes it the resource `Res<Counter>` reads.
+        let mut world = World::new();
+        let id = world
+            .components_registrator()
+            .register_non_send::<Counter>();
+        assert_eq!(
+            world.components().get_info(id).unwrap().storage_type(),
+            crate::component::StorageType::Table
+        );
+        let mut entity = world.spawn_empty();
+        OwningPtr::make(Counter(7), |ptr| {
+            // SAFETY: `id` was registered for `Counter`, and `ptr` points to a `Counter`.
+            unsafe { entity.insert_by_id(id, ptr) };
+        });
+        entity.insert(IsResource::new(id));
+
+        let inserted = world.get_resource_change_ticks_by_id(id).unwrap();
+        assert_eq!(counter_through_params(&mut world), (Some(7), Some(8)));
+        let ticks = world.get_resource_change_ticks_by_id(id).unwrap();
+        assert_eq!(ticks.added, inserted.added);
+        assert_ne!(ticks.changed, inserted.changed);
+        let seen = world
+            .run_system_once(|counter: Res<Counter>| {
+                (counter.0, counter.added(), counter.last_changed())
+            })
+            .unwrap();
+        assert_eq!(seen, (8, ticks.added, ticks.changed));
+    }
+
+    #[test]
+    fn resource_params_find_no_resource_after_removal_and_the_new_one_after_reinsertion() {
+        let mut world = World::new();
+        world.insert_resource(Counter(1));
+        assert_eq!(counter_through_params(&mut world), (Some(1), Some(2)));
+
+        world.remove_resource::<Counter>();
+        assert_eq!(counter_through_params(&mut world), (None, None));
+        let absent = world
+            .run_system_once(|counter: Option<Res<Counter>>| counter.is_none())
+            .unwrap();
+        assert!(absent);
+
+        world.insert_resource(Counter(5));
+        let added = world
+            .run_system_once(|counter: Res<Counter>| (counter.0, counter.is_added()))
+            .unwrap();
+        assert_eq!(added, (5, true));
+        assert_eq!(counter_through_params(&mut world), (Some(5), Some(6)));
+    }
 
     #[test]
     #[should_panic]
