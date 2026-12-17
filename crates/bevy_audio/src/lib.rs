@@ -60,7 +60,10 @@ pub use ios_output::AudioCallbackTimings;
 pub use pitch::*;
 pub use volume::*;
 
-pub use rodio::{cpal::Sample as CpalSample, source::Source, ChannelCount, Sample, SampleRate};
+pub use rodio::{
+    cpal::Sample as CpalSample, mixer::MixerSource, source::Source, ChannelCount, Sample,
+    SampleRate,
+};
 pub use sinks::*;
 
 use bevy_app::prelude::*;

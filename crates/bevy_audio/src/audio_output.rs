@@ -9,8 +9,9 @@ use bevy_math::Vec3;
 use bevy_transform::prelude::GlobalTransform;
 use core::sync::atomic::{AtomicBool, Ordering};
 use rodio::{
-    cpal::StreamError, mixer::Mixer, DeviceSinkBuilder, MixerDeviceSink, Player, Source,
-    SpatialPlayer,
+    cpal::StreamError,
+    mixer::{Mixer, MixerSource},
+    ChannelCount, DeviceSinkBuilder, MixerDeviceSink, Player, SampleRate, Source, SpatialPlayer,
 };
 use tracing::{error, warn};
 
@@ -25,6 +26,8 @@ pub struct AudioOutput {
     /// `None` until opened. The web opens it for the first sound the browser cannot play, since
     /// an open stream mixes on the main thread even while silent.
     stream: Option<Option<MixerDeviceSink>>,
+    /// Mixes in place of a device when set, see [`Self::manual`].
+    manual: Option<Mixer>,
     /// Set by `stream`'s error callback when its device disappears.
     device_lost: Arc<AtomicBool>,
     #[cfg(target_os = "ios")]
@@ -39,12 +42,14 @@ impl Default for AudioOutput {
             crate::web::init();
             Self {
                 stream: None,
+                manual: None,
                 device_lost,
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
         Self {
             stream: Some(open_stream(&device_lost)),
+            manual: None,
             device_lost,
             #[cfg(target_os = "ios")]
             ios_stream: None,
@@ -74,6 +79,7 @@ impl AudioOutput {
     pub fn closed() -> Self {
         Self {
             stream: Some(None),
+            manual: None,
             device_lost: Arc::default(),
             ios_stream: None,
         }
@@ -107,7 +113,28 @@ impl AudioOutput {
 }
 
 impl AudioOutput {
+    /// An output that opens no device. Insert it before [`crate::AudioPlugin`]; everything
+    /// plays into the returned source, which the caller pulls at its own pace, for example
+    /// to record audio in step with game time. Nothing is heard.
+    ///
+    /// The source yields `None` while nothing plays; treat that as silence and keep pulling,
+    /// since playback positions only advance as samples are pulled.
+    pub fn manual(channels: ChannelCount, sample_rate: SampleRate) -> (Self, MixerSource) {
+        let (mixer, source) = rodio::mixer::mixer(channels, sample_rate);
+        let output = Self {
+            stream: Some(None),
+            manual: Some(mixer),
+            device_lost: Arc::default(),
+            #[cfg(target_os = "ios")]
+            ios_stream: None,
+        };
+        (output, source)
+    }
+
     fn mixer(&mut self) -> Option<&Mixer> {
+        if let Some(mixer) = &self.manual {
+            return Some(mixer);
+        }
         #[cfg(target_os = "ios")]
         if let Some(stream) = &self.ios_stream {
             return Some(&stream.mixer);
@@ -476,6 +503,9 @@ pub(crate) fn cleanup_finished_audio<T: Decodable + Asset>(
 
 /// Run Condition to only play audio if the audio output is available
 pub(crate) fn audio_output_available(audio_output: Res<AudioOutput>) -> bool {
+    if audio_output.manual.is_some() {
+        return true;
+    }
     #[cfg(target_os = "ios")]
     if audio_output.ios_stream.is_some() {
         return true;
@@ -527,5 +557,44 @@ pub(crate) fn update_listener_positions(
         let scale = settings.spatial_scale.unwrap_or(default_spatial_scale.0).0;
 
         sink.set_ears_position(left_ear * scale, right_ear * scale);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AudioSinkPlayback, Pitch, SpatialScale};
+    use bevy_ecs::system::RunSystemOnce;
+    use core::{num::NonZero, time::Duration};
+
+    #[test]
+    fn manual_output_plays_only_as_far_as_pulled() {
+        let (output, mut source) =
+            AudioOutput::manual(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
+        let mut world = World::new();
+        world.insert_resource(output);
+        world.init_resource::<Assets<Pitch>>();
+        world.init_resource::<GlobalVolume>();
+        world.insert_resource(DefaultSpatialScale(SpatialScale::default()));
+        let tone = world
+            .resource_mut::<Assets<Pitch>>()
+            .add(Pitch::new(440.0, Duration::from_secs(1)));
+        let entity = world
+            .spawn((AudioPlayer(tone), PlaybackSettings::ONCE))
+            .id();
+
+        assert!(world.run_system_once(audio_output_available).unwrap());
+        world
+            .run_system_once(play_queued_audio_system::<Pitch>)
+            .unwrap();
+
+        // A tenth of a second of stereo frames.
+        let samples: Vec<f32> = (0..9_600).map(|_| source.next().unwrap_or(0.0)).collect();
+        assert!(samples.iter().any(|sample| sample.abs() > 0.1));
+        let position = world.get::<AudioSink>(entity).unwrap().position();
+        assert!(
+            position <= Duration::from_millis(100),
+            "position {position:?} ran ahead of the pulled audio"
+        );
     }
 }
