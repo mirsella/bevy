@@ -32,16 +32,18 @@ impl SerialQueryIteration {
     }
 }
 
+/// Whether [`SerialQueryIteration`] applies to the running system, so that spreading its work over
+/// tasks would only add hand-offs.
+pub fn is_serial_iteration() -> bool {
+    #[cfg(feature = "std")]
+    return SERIAL_QUERIES.get();
+    #[cfg(not(feature = "std"))]
+    return false;
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
 fn use_serial_iteration(thread_count: usize) -> bool {
-    if thread_count <= 1 {
-        return true;
-    }
-    #[cfg(feature = "std")]
-    if SERIAL_QUERIES.get() {
-        return true;
-    }
-    false
+    thread_count <= 1 || is_serial_iteration()
 }
 
 /// A parallel iterator over query results of a [`Query`](crate::system::Query).

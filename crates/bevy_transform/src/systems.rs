@@ -3,7 +3,10 @@ use crate::{
     helper::TransformHelper,
 };
 
-use bevy_ecs::{prelude::*, query::QueryFilter};
+use bevy_ecs::{
+    prelude::*,
+    query::{is_serial_iteration, QueryFilter},
+};
 
 /// Generic system that propagates transforms,
 /// using [`TransformHelper`] for any entity matching the filter `F`.
@@ -133,22 +136,24 @@ pub fn mark_dirty_trees(
     }
 
     // Simple serial implementation that iterates changed entities and traverses the tree.
-    #[cfg(not(feature = "multi_threaded"))]
-    for entity in changed.iter().chain(orphaned.read()) {
-        let mut next = entity;
-        while let Ok(mut tree) = transforms.get_mut(next) {
-            if tree.is_changed() && !tree.is_added() {
-                // If the component was changed, this part of the tree has already been processed.
-                // Ignore this if the change was caused by the component being added.
-                break;
+    if cfg!(not(feature = "multi_threaded")) || is_serial_iteration() {
+        for entity in changed.iter().chain(orphaned.read()) {
+            let mut next = entity;
+            while let Ok(mut tree) = transforms.get_mut(next) {
+                if tree.is_changed() && !tree.is_added() {
+                    // If the component was changed, this part of the tree has already been processed.
+                    // Ignore this if the change was caused by the component being added.
+                    break;
+                }
+                tree.set_changed();
+                if let Ok(parent) = parents.get(next).map(ChildOf::parent) {
+                    next = parent;
+                } else {
+                    break;
+                };
             }
-            tree.set_changed();
-            if let Ok(parent) = parents.get(next).map(ChildOf::parent) {
-                next = parent;
-            } else {
-                break;
-            };
         }
+        return;
     }
 
     // Concurrent and parallel implementation with three sets of asynchronous workers:
@@ -488,7 +493,10 @@ mod parallel {
     // TODO: this implementation could be used in no_std if there are equivalents of these.
     use crate::systems::StaticTransformOptimizations;
     use alloc::{sync::Arc, vec::Vec};
-    use bevy_ecs::{entity::UniqueEntitySlice, prelude::*, system::lifetimeless::Read};
+    use bevy_ecs::{
+        entity::UniqueEntitySlice, prelude::*, query::is_serial_iteration,
+        system::lifetimeless::Read,
+    };
     use bevy_tasks::{ComputeTaskPool, TaskPool};
     use bevy_utils::Parallel;
     use core::sync::atomic::{AtomicI32, Ordering};
@@ -569,6 +577,11 @@ mod parallel {
             } else {
                 return; // No work, don't bother spawning any tasks
             }
+        }
+
+        if is_serial_iteration() {
+            propagation_worker(&queue, &nodes, &static_optimizations);
+            return;
         }
 
         // Spawn workers on the task pool to recursively propagate the hierarchy in parallel.
@@ -921,6 +934,89 @@ mod test {
                 *app.world().get::<GlobalTransform>(moving).unwrap(),
                 GlobalTransform::from_xyz(0.0, 2.0, 0.0)
             );
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn serial_propagation_matches_parallel_after_random_edits() {
+        use bevy_ecs::{query::SerialQueryIteration, schedule::SingleThreadedExecutor};
+
+        #[derive(Resource, Default)]
+        struct Moved(Vec<Entity>);
+
+        ComputeTaskPool::get_or_init(TaskPool::default);
+        let [mut parallel, mut serial] = [false, true].map(|serial| {
+            let mut world = World::new();
+            world.init_resource::<StaticTransformOptimizations>();
+            world.init_resource::<Moved>();
+            world.insert_resource(SerialQueryIteration(serial));
+            let mut schedule = Schedule::default();
+            if serial {
+                schedule.set_executor(SingleThreadedExecutor::new());
+            }
+            schedule.add_systems(
+                (
+                    mark_dirty_trees,
+                    sync_simple_transforms,
+                    propagate_parent_transforms,
+                    |changed: Query<Entity, Changed<GlobalTransform>>, mut moved: ResMut<Moved>| {
+                        moved.0 = changed.iter().collect();
+                        moved.0.sort_unstable();
+                    },
+                )
+                    .chain(),
+            );
+            let nodes: Vec<_> = (0..60)
+                .map(|_| world.spawn(Transform::default()).id())
+                .collect();
+            (world, schedule, nodes)
+        });
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |limit: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % limit as u64) as usize
+        };
+        for step in 0..1500 {
+            for _ in 0..random(4) {
+                let (kind, node, other, offset) = (random(5), random(60), random(60), random(100));
+                for (world, _, nodes) in [&mut parallel, &mut serial] {
+                    let entity = nodes[node];
+                    match kind {
+                        0 | 1 => {
+                            world.get_mut::<Transform>(entity).unwrap().translation.x =
+                                offset as f32;
+                        }
+                        // Only earlier nodes become parents, so that no cycle can form.
+                        2 if other < node => {
+                            world.entity_mut(entity).insert(ChildOf(nodes[other]));
+                        }
+                        3 => {
+                            world.entity_mut(entity).remove::<ChildOf>();
+                        }
+                        4 => {
+                            world.entity_mut(entity).detach_all_children();
+                            world.despawn(entity);
+                            nodes[node] = world.spawn(Transform::from_xyz(0., 1., 0.)).id();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let [expected, actual] =
+                [&mut parallel, &mut serial].map(|(world, schedule, nodes)| {
+                    schedule.run(world);
+                    (
+                        nodes
+                            .iter()
+                            .map(|&node| *world.get::<GlobalTransform>(node).unwrap())
+                            .collect::<Vec<_>>(),
+                        core::mem::take(&mut world.resource_mut::<Moved>().0),
+                    )
+                });
+            assert_eq!(actual, expected, "step {step}");
         }
     }
 
