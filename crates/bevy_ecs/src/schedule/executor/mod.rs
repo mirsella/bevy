@@ -9,9 +9,7 @@ use core::any::TypeId;
 pub use self::single_threaded::SingleThreadedExecutor;
 
 #[cfg(feature = "std")]
-pub use self::multi_threaded::{
-    MainThreadExecutor, MultiThreadedExecutor, PreferSingleThreadedExecutor,
-};
+pub use self::multi_threaded::{MainThreadExecutor, MultiThreadedExecutor};
 
 pub use fixedbitset::FixedBitSet;
 
@@ -44,27 +42,13 @@ pub trait SystemExecutor: Send + Sync {
     fn set_apply_final_deferred(&mut self, value: bool);
 }
 
-/// Returns the default executor for the current platform.
+/// Returns the default executor, a [`SingleThreadedExecutor`] on every platform.
 ///
-/// On Wasm or when the `multi_threaded` feature is disabled, this returns a
-/// [`SingleThreadedExecutor`]. Otherwise it returns a [`MultiThreadedExecutor`].
+/// Give a schedule a [`MultiThreadedExecutor`] with
+/// [`Schedule::set_executor`](super::Schedule::set_executor) when its systems are heavy enough to
+/// pay for the thread hand-offs and for comparing the access of every pair of systems.
 pub fn default_executor() -> Box<dyn SystemExecutor> {
-    #[cfg(all(
-        not(target_arch = "wasm32"),
-        feature = "std",
-        feature = "multi_threaded"
-    ))]
-    {
-        Box::new(MultiThreadedExecutor::new())
-    }
-    #[cfg(any(
-        target_arch = "wasm32",
-        not(feature = "std"),
-        not(feature = "multi_threaded")
-    ))]
-    {
-        Box::new(SingleThreadedExecutor::new())
-    }
+    Box::new(SingleThreadedExecutor::new())
 }
 
 /// Holds systems and conditions of a [`Schedule`](super::Schedule) sorted in topological order

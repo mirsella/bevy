@@ -3,7 +3,7 @@ use async_channel::{Receiver, Sender};
 use bevy_app::{App, AppExit, AppLabel, Plugin, SubApp};
 use bevy_ecs::{
     resource::Resource,
-    schedule::{MainThreadExecutor, PreferSingleThreadedExecutor},
+    schedule::MainThreadExecutor,
     world::{Mut, World},
 };
 use bevy_tasks::ComputeTaskPool;
@@ -31,6 +31,13 @@ pub struct RenderExtractApp;
 
 /// Render the next extracted frame on the main thread rather than the pipeline worker.
 /// The same value is available to schedules in the render world.
+///
+/// macOS and iOS always render on the main thread, whatever this says: only there can they create a
+/// surface.
+///
+/// The worker runs a schedule's non-send systems on the main thread only when the schedule has a
+/// [`MultiThreadedExecutor`](bevy_ecs::schedule::MultiThreadedExecutor); the default executor
+/// would run them on the worker.
 #[derive(Resource, Default, Debug, PartialEq, Eq)]
 pub struct RenderOnMainThread(pub bool);
 
@@ -210,12 +217,11 @@ impl Plugin for PipelinedRenderingPlugin {
 }
 
 fn renderer_extract(app_world: &mut World, _world: &mut World) {
-    let inline = app_world
-        .get_resource::<RenderOnMainThread>()
-        .is_some_and(|mode| mode.0);
-    let inline_single = inline
-        && app_world
-            .get_resource::<PreferSingleThreadedExecutor>()
+    // `create_surfaces` needs the main thread on these systems, and the default executor runs every
+    // system on the thread of the schedule.
+    let inline = cfg!(any(target_os = "macos", target_os = "ios"))
+        || app_world
+            .get_resource::<RenderOnMainThread>()
             .is_some_and(|mode| mode.0);
     app_world.resource_scope(|world, main_thread_executor: Mut<MainThreadExecutor>| {
         world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
@@ -250,21 +256,11 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
                     .world_mut()
                     .insert_resource(RenderOnMainThread(inline));
             }
-            // Never run a single-threaded render schedule on the worker: its
-            // world can have non-send resources owned by the main thread.
             let render_world = render_app.world_mut();
-            if let Some(mut mode) = render_world.get_resource_mut::<PreferSingleThreadedExecutor>()
-            {
-                if mode.0 != inline_single {
-                    mode.0 = inline_single;
-                }
-            } else if inline_single {
-                render_world.insert_resource(PreferSingleThreadedExecutor(true));
-            }
             {
                 use bevy_ecs::query::SerialQueryIteration;
                 if let Some(mode) = world.get_resource::<SerialQueryIteration>() {
-                    let serial_queries = inline_single && mode.0;
+                    let serial_queries = inline && mode.0;
                     if let Some(mut render_mode) =
                         render_world.get_resource_mut::<SerialQueryIteration>()
                     {
@@ -279,7 +275,7 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
             render_app.extract(world);
             if inline {
                 #[cfg(target_os = "ios")]
-                update_inline_ios(world, &mut render_app, inline_single);
+                update_inline_ios(world, &mut render_app);
                 #[cfg(not(target_os = "ios"))]
                 render_app.update();
                 *render_channels.inline_app.get_mut().unwrap() = Some(render_app);
@@ -291,11 +287,10 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
 }
 
 #[cfg(target_os = "ios")]
-fn update_inline_ios(world: &World, render_app: &mut SubApp, inline_single: bool) {
-    let batch = inline_single
-        && world
-            .get_resource::<BatchMetalSrgbPasses>()
-            .is_some_and(|mode| mode.0)
+fn update_inline_ios(world: &World, render_app: &mut SubApp) {
+    let batch = world
+        .get_resource::<BatchMetalSrgbPasses>()
+        .is_some_and(|mode| mode.0)
         && render_app
             .world()
             .get_resource::<crate::renderer::RenderAdapterInfo>()
@@ -332,6 +327,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        any(target_os = "macos", target_os = "ios"),
+        ignore = "always renders on the main thread"
+    )]
     fn pipeline_switch_preserves_render_world_and_thread_affinity() {
         ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(1).build());
         let main_thread = thread::current().id();
@@ -350,12 +349,6 @@ mod tests {
                 let inline = world
                     .get_resource::<RenderOnMainThread>()
                     .is_some_and(|mode| mode.0);
-                assert_eq!(
-                    world
-                        .get_resource::<PreferSingleThreadedExecutor>()
-                        .is_some_and(|mode| mode.0),
-                    inline
-                );
                 if inline {
                     assert!(!world.non_send_resource::<RenderLocal>().0.get());
                 }
@@ -374,9 +367,6 @@ mod tests {
         app.cleanup();
         for mode in [false, true, true, false, true, false] {
             app.insert_resource(RenderOnMainThread(mode));
-            // Keep requesting single-threaded execution: the pipeline must not
-            // forward that request to a render world running off the main thread.
-            app.insert_resource(PreferSingleThreadedExecutor(true));
             app.update();
         }
 
