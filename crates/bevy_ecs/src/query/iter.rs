@@ -252,12 +252,22 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
             return accum;
         }
 
-        D::set_table(&mut self.cursor.fetch, &self.query_state.fetch_state, table);
         F::set_table(
             &mut self.cursor.filter,
             &self.query_state.filter_state,
             table,
         );
+        // SAFETY: set_table was called prior, and the caller assures `rows` in range of the table.
+        if !unsafe {
+            F::filter_rows(
+                &self.query_state.filter_state,
+                &mut self.cursor.filter,
+                rows.clone(),
+            )
+        } {
+            return accum;
+        }
+        D::set_table(&mut self.cursor.fetch, &self.query_state.fetch_state, table);
 
         let entities = table.entities();
         for row in rows {
@@ -2898,9 +2908,14 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
                     }
                     // SAFETY: `table` is from the world that `fetch/filter` were created for,
                     // `fetch_state`/`filter_state` are the states that `fetch/filter` were initialized with
+                    // and `rows` covers exactly the table that was just set.
                     unsafe {
-                        D::set_table(&mut self.fetch, &query_state.fetch_state, table);
                         F::set_table(&mut self.filter, &query_state.filter_state, table);
+                        let rows = 0..table.entity_count();
+                        if !F::filter_rows(&query_state.filter_state, &mut self.filter, rows) {
+                            continue;
+                        }
+                        D::set_table(&mut self.fetch, &query_state.fetch_state, table);
                     }
                     self.table_entities = table.entities();
                     self.current_len = table.entity_count();
@@ -3034,9 +3049,14 @@ mod tests {
     use alloc::vec::Vec;
     use std::println;
 
+    use crate::batching::BatchingStrategy;
     use crate::component::Component;
     use crate::entity::Entity;
-    use crate::prelude::{With, World};
+    use crate::prelude::{Added, Changed, DetectChanges, Or, Ref, With, World};
+    use crate::query::QueryFilter;
+    use bevy_tasks::{ComputeTaskPool, TaskPool};
+    use rand::{rngs::StdRng, RngExt, SeedableRng};
+    use std::sync::Mutex;
 
     #[derive(Component, Debug, PartialEq, PartialOrd, Clone, Copy)]
     struct A(f32);
@@ -3046,6 +3066,74 @@ mod tests {
 
     #[derive(Component)]
     struct Marker;
+
+    #[test]
+    fn change_filters_match_a_per_entity_check_after_random_edits() {
+        #[derive(Component)]
+        struct B;
+
+        type Ticks<'w> = (Option<Ref<'w, A>>, Option<Ref<'w, B>>);
+
+        fn check<F: QueryFilter>(world: &mut World, matches: fn(Ticks) -> bool) {
+            let mut expected = world
+                .query::<(Entity, Option<Ref<A>>, Option<Ref<B>>)>()
+                .iter(world)
+                .filter_map(|(entity, a, b)| matches((a, b)).then_some(entity))
+                .collect::<Vec<_>>();
+            expected.sort();
+
+            let mut query = world.query_filtered::<Entity, F>();
+            let mut by_next = Vec::new();
+            for entity in query.iter(world) {
+                by_next.push(entity);
+            }
+            let by_fold = query.iter(world).fold(Vec::new(), |mut found, entity| {
+                found.push(entity);
+                found
+            });
+            let by_batch = Mutex::new(Vec::new());
+            query
+                .par_iter(world)
+                .batching_strategy(BatchingStrategy::fixed(20))
+                .for_each(|entity| by_batch.lock().unwrap().push(entity));
+            for mut found in [by_next, by_fold, by_batch.into_inner().unwrap()] {
+                found.sort();
+                assert_eq!(found, expected);
+            }
+        }
+
+        ComputeTaskPool::get_or_init(TaskPool::default);
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut world = World::new();
+        // Tables longer and shorter than one chunk of ticks.
+        world.spawn_batch((0..100).map(|_| A(0.0)));
+        world.spawn_batch((0..70).map(|_| (A(0.0), B)));
+        world.spawn_batch((0..3).map(|_| (B, Marker)));
+        let entities = world.query::<Entity>().iter(&world).collect::<Vec<_>>();
+
+        for _ in 0..500 {
+            world.clear_trackers();
+            for _ in 0..rng.random_range(0..3) {
+                let mut entity = world.entity_mut(entities[rng.random_range(0..entities.len())]);
+                match rng.random_range(0..4) {
+                    0 => entity
+                        .modify_component(|a: &mut A| a.0 += 1.0)
+                        .unwrap_or(()),
+                    1 => drop(entity.insert(A(0.0))),
+                    2 => drop(entity.insert(B)),
+                    _ => drop(entity.remove::<B>()),
+                }
+            }
+            check::<Changed<A>>(&mut world, |(a, _)| a.is_some_and(|a| a.is_changed()));
+            check::<Added<A>>(&mut world, |(a, _)| a.is_some_and(|a| a.is_added()));
+            check::<Or<(Changed<A>, Added<B>)>>(&mut world, |(a, b)| {
+                a.is_some_and(|a| a.is_changed()) || b.is_some_and(|b| b.is_added())
+            });
+            check::<(Changed<A>, Changed<B>)>(&mut world, |(a, b)| {
+                a.is_some_and(|a| a.is_changed()) && b.is_some_and(|b| b.is_changed())
+            });
+        }
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "This test takes ~70s on CI")]

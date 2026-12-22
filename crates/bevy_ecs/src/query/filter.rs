@@ -9,7 +9,7 @@ use crate::{
 };
 use bevy_ptr::{ThinSlicePtr, UnsafeCellDeref};
 use bevy_utils::prelude::DebugName;
-use core::{cell::UnsafeCell, marker::PhantomData};
+use core::{cell::UnsafeCell, marker::PhantomData, ops::Range};
 use variadics_please::all_tuples;
 
 /// Types that filter the results of a [`Query`].
@@ -110,6 +110,23 @@ pub unsafe trait QueryFilter: WorldQuery {
         entity: Entity,
         table_row: TableRow,
     ) -> bool;
+
+    /// Returns false only if [`filter_fetch`](Self::filter_fetch) would return false for each of `rows`.
+    ///
+    /// Dense iteration calls this once for the rows it is about to visit, so a filter that can reject
+    /// a whole table at once spares the walk over it. The default never rejects.
+    ///
+    /// # Safety
+    ///
+    /// Must always be called _after_ [`WorldQuery::set_table`]. `rows` must be in the range of the current table.
+    #[inline(always)]
+    unsafe fn filter_rows(
+        _state: &Self::State,
+        _fetch: &mut Self::Fetch<'_>,
+        _rows: Range<u32>,
+    ) -> bool {
+        true
+    }
 }
 
 /// Filter that selects entities with a component `T`.
@@ -542,6 +559,21 @@ macro_rules! impl_or_query_filter {
                     // so we treat them as matching for non-archetypal queries, as well.
                     || !(false $(|| $filter.matches)*))
             }
+
+            #[inline(always)]
+            unsafe fn filter_rows(
+                state: &Self::State,
+                fetch: &mut Self::Fetch<'_>,
+                rows: Range<u32>,
+            ) -> bool {
+                let ($($state,)*) = state;
+                let ($($filter,)*) = fetch;
+                // Mirrors `filter_fetch`.
+                (Self::IS_ARCHETYPAL
+                    // SAFETY: The invariants are upheld by the caller.
+                    $(|| ($filter.matches && unsafe { $filter::filter_rows($state, &mut $filter.fetch, rows.clone()) }))*
+                    || !(false $(|| $filter.matches)*))
+            }
         }
     };
 }
@@ -576,6 +608,18 @@ macro_rules! impl_tuple_query_filter {
                 let ($($name,)*) = fetch;
                 // SAFETY: The invariants are upheld by the caller.
                 true $(&& unsafe { $name::filter_fetch($state, $name, entity, table_row) })*
+            }
+
+            #[inline(always)]
+            unsafe fn filter_rows(
+                state: &Self::State,
+                fetch: &mut Self::Fetch<'_>,
+                rows: Range<u32>,
+            ) -> bool {
+                let ($($state,)*) = state;
+                let ($($name,)*) = fetch;
+                // SAFETY: The invariants are upheld by the caller.
+                true $(&& unsafe { $name::filter_rows($state, $name, rows.clone()) })*
             }
         }
     };
@@ -881,6 +925,32 @@ unsafe impl<T: Component> QueryFilter for Added<T> {
             },
         )
     }
+
+    #[inline]
+    unsafe fn filter_rows(
+        _state: &Self::State,
+        fetch: &mut Self::Fetch<'_>,
+        rows: Range<u32>,
+    ) -> bool {
+        fetch.ticks.extract(
+            |table| {
+                // SAFETY: set_table was previously called
+                let table = unsafe { table.debug_checked_unwrap() };
+                // SAFETY: The caller ensures `rows` is in range.
+                let ticks = unsafe { table.as_slice_unchecked(rows.end as usize) };
+                // SAFETY: This query has read access to the component, and rows that another batch
+                // of it may be mutating are not in `rows`.
+                unsafe {
+                    Tick::any_newer_than(
+                        &ticks[rows.start as usize..],
+                        fetch.last_run,
+                        fetch.this_run,
+                    )
+                }
+            },
+            |_| true,
+        )
+    }
 }
 
 /// A filter on a component that only retains results the first time after they have been added or mutably dereferenced.
@@ -1107,6 +1177,32 @@ unsafe impl<T: Component> QueryFilter for Changed<T> {
 
                 tick.deref().is_newer_than(fetch.last_run, fetch.this_run)
             },
+        )
+    }
+
+    #[inline]
+    unsafe fn filter_rows(
+        _state: &Self::State,
+        fetch: &mut Self::Fetch<'_>,
+        rows: Range<u32>,
+    ) -> bool {
+        fetch.ticks.extract(
+            |table| {
+                // SAFETY: set_table was previously called
+                let table = unsafe { table.debug_checked_unwrap() };
+                // SAFETY: The caller ensures `rows` is in range.
+                let ticks = unsafe { table.as_slice_unchecked(rows.end as usize) };
+                // SAFETY: This query has read access to the component, and rows that another batch
+                // of it may be mutating are not in `rows`.
+                unsafe {
+                    Tick::any_newer_than(
+                        &ticks[rows.start as usize..],
+                        fetch.last_run,
+                        fetch.this_run,
+                    )
+                }
+            },
+            |_| true,
         )
     }
 }

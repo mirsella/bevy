@@ -61,6 +61,32 @@ impl Tick {
         ticks_since_system > ticks_since_insert
     }
 
+    /// Returns `true` if [`is_newer_than`](Self::is_newer_than) holds for any of `ticks`.
+    ///
+    /// Compares whole chunks without branching, so that a slice in which nothing changed is
+    /// rejected with vector instructions.
+    ///
+    /// # Safety
+    ///
+    /// Nothing may write to `ticks` during this call.
+    #[inline]
+    pub(crate) unsafe fn any_newer_than(
+        ticks: &[UnsafeCell<Tick>],
+        last_run: Tick,
+        this_run: Tick,
+    ) -> bool {
+        let ticks_since_system = this_run.relative_to(last_run).tick.min(MAX_CHANGE_AGE);
+        ticks.chunks(32).any(|chunk| {
+            chunk.iter().fold(false, |newer, tick| {
+                // SAFETY: The caller ensures that there are no concurrent writes.
+                let tick = unsafe { *tick.get() };
+                // `ticks_since_system` is at most `MAX_CHANGE_AGE`, so clamping the left side as
+                // well would not change the comparison.
+                newer | (this_run.relative_to(tick).tick < ticks_since_system)
+            })
+        })
+    }
+
     /// Returns a change tick representing the relationship between `self` and `other`.
     #[inline]
     pub(crate) fn relative_to(self, other: Self) -> Self {
