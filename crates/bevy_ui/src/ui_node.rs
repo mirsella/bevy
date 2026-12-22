@@ -78,6 +78,11 @@ pub struct ComputedNode {
     ///
     /// Automatically calculated by [`ui_layout_system`](`super::layout::ui_layout_system`).
     pub inverse_scale_factor: f32,
+    /// Position of the top-left corner relative to the parent, before scrolling and [`UiTransform`](crate::UiTransform).
+    /// Position updates bypass change detection.
+    ///
+    /// Automatically calculated by [`ui_layout_system`](`super::layout::ui_layout_system`).
+    pub layout_position: Vec2,
 }
 
 impl ComputedNode {
@@ -395,6 +400,7 @@ impl ComputedNode {
         border: BorderRect::ZERO,
         padding: BorderRect::ZERO,
         inverse_scale_factor: 1.,
+        layout_position: Vec2::ZERO,
     };
 }
 

@@ -80,6 +80,52 @@ std::thread_local! {
     static GEOMETRY_VISITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
+/// Why the geometry pass visits a node.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Dirty {
+    /// Something below it changed.
+    Path,
+    /// It changed, so whatever is inside it moves along.
+    Node,
+    /// It changed something that its descendants resolve their own layout with.
+    Subtree,
+}
+
+fn mark_dirty(
+    dirty_geometry: &mut EntityHashMap<Dirty>,
+    ui_children: &UiChildren,
+    mut entity: Entity,
+    dirty: Dirty,
+) {
+    match dirty_geometry.entry(entity) {
+        Entry::Occupied(mut entry) => {
+            // Its path is marked already.
+            let last = *entry.get();
+            entry.insert(last.max(dirty));
+            return;
+        }
+        Entry::Vacant(entry) => entry.insert(dirty),
+    };
+    while let Some(parent) = ui_children.get_parent(entity) {
+        let Entry::Vacant(entry) = dirty_geometry.entry(parent) else {
+            break;
+        };
+        entry.insert(Dirty::Path);
+        entity = parent;
+    }
+}
+
+/// What the geometry pass does with a node that did not change itself.
+#[derive(Clone, Copy, PartialEq)]
+enum Update {
+    /// Skip it.
+    None,
+    /// Move it with its parent.
+    Move,
+    /// Read its layout again.
+    Layout,
+}
+
 /// Updates the UI's layout tree, computes the new layout geometry and then updates the sizes and transforms of all the UI nodes.
 pub fn ui_layout_system(
     mut ui_surface: ResMut<UiSurface>,
@@ -135,7 +181,8 @@ pub fn ui_layout_system(
         RemovedComponents<ScrollPosition>,
         RemovedComponents<IgnoreScroll>,
     ),
-    mut dirty_geometry: Local<EntityHashMap<bool>>,
+    changed_rounding: Query<Entity, Changed<LayoutConfig>>,
+    mut dirty_geometry: Local<EntityHashMap<Dirty>>,
 ) {
     // Public UiSurface methods can change layout independently of component inputs.
     let surface_changed = ui_surface.is_changed();
@@ -188,6 +235,7 @@ pub fn ui_layout_system(
             .filter(|entity| !node_query.contains(*entity)),
     );
 
+    dirty_geometry.clear();
     // Synchronize every root's hierarchy before solving any root. A node moved
     // between roots must be detached from its old parent before either solve.
     fn update_children_recursively(
@@ -195,6 +243,7 @@ pub fn ui_layout_system(
         ui_children: &UiChildren,
         added_node_query: &Query<(), Added<Node>>,
         #[cfg(feature = "ghost_nodes")] dirty_ghost_children: &EntityHashSet,
+        dirty_geometry: &mut EntityHashMap<Dirty>,
         entity: Entity,
     ) {
         let children_changed = ui_children.is_changed(entity)
@@ -208,6 +257,8 @@ pub fn ui_layout_system(
             && (added_node_query.contains(entity) || children_changed)
         {
             ui_surface.update_children(entity, ui_children.iter_ui_children(entity));
+            // A child from elsewhere moves with its new parent, even if its layout stays the same.
+            mark_dirty(dirty_geometry, ui_children, entity, Dirty::Subtree);
         }
 
         for child in ui_children.iter_ui_children(entity) {
@@ -217,6 +268,7 @@ pub fn ui_layout_system(
                 added_node_query,
                 #[cfg(feature = "ghost_nodes")]
                 dirty_ghost_children,
+                dirty_geometry,
                 child,
             );
         }
@@ -235,32 +287,24 @@ pub fn ui_layout_system(
                 &added_node_query,
                 #[cfg(feature = "ghost_nodes")]
                 &dirty_ghost_children,
+                &mut dirty_geometry,
                 ui_root_entity,
             );
         }
     }
 
-    dirty_geometry.clear();
-    for mut entity in geometry_queries
+    for entity in geometry_queries
         .p1()
         .iter()
-        .chain(removed_geometry.0.read())
         .chain(removed_geometry.1.read())
         .chain(removed_geometry.2.read())
         .chain(removed_geometry.3.read())
     {
-        // True marks a changed node and its subtree; false marks the path to it.
         // Include external output edits so cached geometry is repaired as well.
-        if dirty_geometry.insert(entity, true) == Some(true) {
-            continue;
-        }
-        while let Some(parent) = ui_children.get_parent(entity) {
-            let Entry::Vacant(entry) = dirty_geometry.entry(parent) else {
-                break;
-            };
-            entry.insert(false);
-            entity = parent;
-        }
+        mark_dirty(&mut dirty_geometry, &ui_children, entity, Dirty::Node);
+    }
+    for entity in changed_rounding.iter().chain(removed_geometry.0.read()) {
+        mark_dirty(&mut dirty_geometry, &ui_children, entity, Dirty::Subtree);
     }
 
     for ui_root_entity in ui_root_node_query.iter() {
@@ -277,7 +321,11 @@ pub fn ui_layout_system(
             ui_root_entity,
             &ui_surface,
             &dirty_geometry,
-            layout_changed || surface_changed,
+            if layout_changed || surface_changed || target.is_changed() {
+                Update::Layout
+            } else {
+                Update::None
+            },
             true,
             target.physical_size.as_vec2(),
             Affine2::IDENTITY,
@@ -292,8 +340,8 @@ pub fn ui_layout_system(
     fn update_uinode_geometry_recursive(
         entity: Entity,
         ui_surface: &UiSurface,
-        dirty_geometry: &EntityHashMap<bool>,
-        update_subtree: bool,
+        dirty_geometry: &EntityHashMap<Dirty>,
+        inherited_update: Update,
         inherited_use_rounding: bool,
         target_size: Vec2,
         mut inherited_transform: Affine2,
@@ -312,11 +360,15 @@ pub fn ui_layout_system(
         parent_size: Vec2,
         parent_scroll_position: Vec2,
     ) {
-        let update_subtree = if update_subtree {
-            true
+        let (update, children_update) = if inherited_update == Update::Layout {
+            (Update::Layout, Update::Layout)
         } else {
             match dirty_geometry.get(&entity) {
-                Some(&changed) => changed,
+                Some(Dirty::Subtree) => (Update::Layout, Update::Layout),
+                Some(Dirty::Node) => (Update::Layout, Update::Move),
+                // This finds the transform the node already has, and paths are short.
+                Some(Dirty::Path) => (Update::Move, inherited_update),
+                None if inherited_update == Update::Move => (Update::Move, Update::Move),
                 None => return,
             }
         };
@@ -337,14 +389,109 @@ pub fn ui_layout_system(
                 .map(|layout_config| layout_config.use_rounding)
                 .unwrap_or(inherited_use_rounding);
 
-            let Ok((layout, unrounded_size)) = ui_surface.get_layout(entity, use_rounding) else {
-                return;
-            };
+            // A node that only moves with its ancestors keeps the rest of its geometry.
+            if update == Update::Layout {
+                let Ok((layout, unrounded_size)) = ui_surface.get_layout(entity, use_rounding)
+                else {
+                    return;
+                };
 
-            let layout_size = Vec2::new(layout.size.width, layout.size.height);
+                let layout_size = Vec2::new(layout.size.width, layout.size.height);
 
-            // Taffy layout position of the top-left corner of the node, relative to its parent.
-            let layout_location = Vec2::new(layout.location.x, layout.location.y);
+                node.bypass_change_detection().layout_position =
+                    Vec2::new(layout.location.x, layout.location.y);
+
+                // only trigger change detection when the new values are different
+                if node.size != layout_size
+                    || node.unrounded_size != unrounded_size
+                    || node.inverse_scale_factor != inverse_target_scale_factor
+                {
+                    node.size = layout_size;
+                    node.unrounded_size = unrounded_size;
+                    node.inverse_scale_factor = inverse_target_scale_factor;
+                }
+
+                let content_size = Vec2::new(layout.content_size.width, layout.content_size.height);
+                node.bypass_change_detection().content_size = content_size;
+
+                let taffy_rect_to_border_rect = |rect: taffy::Rect<f32>| BorderRect {
+                    min_inset: Vec2::new(rect.left, rect.top),
+                    max_inset: Vec2::new(rect.right, rect.bottom),
+                };
+
+                node.bypass_change_detection().border = taffy_rect_to_border_rect(layout.border);
+                node.bypass_change_detection().padding = taffy_rect_to_border_rect(layout.padding);
+
+                // We don't trigger change detection for changes to border radius
+                node.bypass_change_detection().border_radius = style.border_radius.resolve(
+                    inverse_target_scale_factor.recip(),
+                    node.size,
+                    target_size,
+                );
+
+                if let Some(outline) = maybe_outline {
+                    // don't trigger change detection when only outlines are changed
+                    let node = node.bypass_change_detection();
+                    node.outline_width = if style.display != Display::None {
+                        outline
+                            .width
+                            .resolve(
+                                inverse_target_scale_factor.recip(),
+                                node.size().x,
+                                target_size,
+                            )
+                            .unwrap_or(0.)
+                            .max(0.)
+                    } else {
+                        0.
+                    };
+
+                    node.outline_offset = outline
+                        .offset
+                        .resolve(
+                            inverse_target_scale_factor.recip(),
+                            node.size().x,
+                            target_size,
+                        )
+                        .unwrap_or(0.)
+                        // Clamp outline offsets to at least the length of the node's shorter side
+                        // Negative offset outlines can be useful to create thing like in-set focus indicators
+                        .max(-0.5 * node.size.min_element());
+                } else {
+                    let node = node.bypass_change_detection();
+                    node.outline_width = 0.;
+                    node.outline_offset = 0.;
+                }
+
+                node.bypass_change_detection().scrollbar_size =
+                    Vec2::new(layout.scrollbar_size.width, layout.scrollbar_size.height);
+
+                let scroll_position: Vec2 = maybe_scroll_position
+                    .map(|scroll_pos| {
+                        Vec2::new(
+                            if style.overflow.x == OverflowAxis::Scroll {
+                                scroll_pos.x * inverse_target_scale_factor.recip()
+                            } else {
+                                0.0
+                            },
+                            if style.overflow.y == OverflowAxis::Scroll {
+                                scroll_pos.y * inverse_target_scale_factor.recip()
+                            } else {
+                                0.0
+                            },
+                        )
+                    })
+                    .unwrap_or_default();
+
+                let max_possible_offset =
+                    (content_size - layout_size + node.scrollbar_size).max(Vec2::ZERO);
+                let clamped_scroll_position =
+                    scroll_position.clamp(Vec2::ZERO, max_possible_offset);
+
+                let physical_scroll_position = clamped_scroll_position.floor();
+
+                node.bypass_change_detection().scroll_position = physical_scroll_position;
+            }
 
             // If IgnoreScroll is set, parent scroll position is ignored along the specified axes.
             let effective_parent_scroll = maybe_scroll_sticky
@@ -353,33 +500,12 @@ pub fn ui_layout_system(
 
             // The position of the center of the node relative to its top-left corner.
             let local_center =
-                layout_location - effective_parent_scroll + 0.5 * (layout_size - parent_size);
-
-            // only trigger change detection when the new values are different
-            if node.size != layout_size
-                || node.unrounded_size != unrounded_size
-                || node.inverse_scale_factor != inverse_target_scale_factor
-            {
-                node.size = layout_size;
-                node.unrounded_size = unrounded_size;
-                node.inverse_scale_factor = inverse_target_scale_factor;
-            }
-
-            let content_size = Vec2::new(layout.content_size.width, layout.content_size.height);
-            node.bypass_change_detection().content_size = content_size;
-
-            let taffy_rect_to_border_rect = |rect: taffy::Rect<f32>| BorderRect {
-                min_inset: Vec2::new(rect.left, rect.top),
-                max_inset: Vec2::new(rect.right, rect.bottom),
-            };
-
-            node.bypass_change_detection().border = taffy_rect_to_border_rect(layout.border);
-            node.bypass_change_detection().padding = taffy_rect_to_border_rect(layout.padding);
+                node.layout_position - effective_parent_scroll + 0.5 * (node.size - parent_size);
 
             // Compute the node's new global transform
             let mut local_transform = transform.compute_affine(
                 inverse_target_scale_factor.recip(),
-                layout_size,
+                node.size,
                 target_size,
             );
             local_transform.translation += local_center;
@@ -389,89 +515,21 @@ pub fn ui_layout_system(
                 *global_transform = inherited_transform.into();
             }
 
-            // We don't trigger change detection for changes to border radius
-            node.bypass_change_detection().border_radius = style.border_radius.resolve(
-                inverse_target_scale_factor.recip(),
-                node.size,
-                target_size,
-            );
-
-            if let Some(outline) = maybe_outline {
-                // don't trigger change detection when only outlines are changed
-                let node = node.bypass_change_detection();
-                node.outline_width = if style.display != Display::None {
-                    outline
-                        .width
-                        .resolve(
-                            inverse_target_scale_factor.recip(),
-                            node.size().x,
-                            target_size,
-                        )
-                        .unwrap_or(0.)
-                        .max(0.)
-                } else {
-                    0.
-                };
-
-                node.outline_offset = outline
-                    .offset
-                    .resolve(
-                        inverse_target_scale_factor.recip(),
-                        node.size().x,
-                        target_size,
-                    )
-                    .unwrap_or(0.)
-                    // Clamp outline offsets to at least the length of the node's shorter side
-                    // Negative offset outlines can be useful to create thing like in-set focus indicators
-                    .max(-0.5 * node.size.min_element());
-            } else {
-                let node = node.bypass_change_detection();
-                node.outline_width = 0.;
-                node.outline_offset = 0.;
-            }
-
-            node.bypass_change_detection().scrollbar_size =
-                Vec2::new(layout.scrollbar_size.width, layout.scrollbar_size.height);
-
-            let scroll_position: Vec2 = maybe_scroll_position
-                .map(|scroll_pos| {
-                    Vec2::new(
-                        if style.overflow.x == OverflowAxis::Scroll {
-                            scroll_pos.x * inverse_target_scale_factor.recip()
-                        } else {
-                            0.0
-                        },
-                        if style.overflow.y == OverflowAxis::Scroll {
-                            scroll_pos.y * inverse_target_scale_factor.recip()
-                        } else {
-                            0.0
-                        },
-                    )
-                })
-                .unwrap_or_default();
-
-            let max_possible_offset =
-                (content_size - layout_size + node.scrollbar_size).max(Vec2::ZERO);
-            let clamped_scroll_position = scroll_position.clamp(Vec2::ZERO, max_possible_offset);
-
-            let physical_scroll_position = clamped_scroll_position.floor();
-
-            node.bypass_change_detection().scroll_position = physical_scroll_position;
-
+            let (size, scroll_position) = (node.size, node.scroll_position);
             for child_uinode in ui_children.iter_ui_children(entity) {
                 update_uinode_geometry_recursive(
                     child_uinode,
                     ui_surface,
                     dirty_geometry,
-                    update_subtree,
+                    children_update,
                     use_rounding,
                     target_size,
                     inherited_transform,
                     node_update_query,
                     ui_children,
                     inverse_target_scale_factor,
-                    layout_size,
-                    physical_scroll_position,
+                    size,
+                    scroll_position,
                 );
             }
         }
@@ -486,6 +544,7 @@ mod tests {
     };
     use bevy_app::{App, HierarchyPropagatePlugin, PostUpdate, PropagateSet, TaskPoolPlugin};
     use bevy_camera::{Camera, Camera2d, ComputedCameraValues, RenderTargetInfo, Viewport};
+    use bevy_color::Color;
     use bevy_ecs::{prelude::*, system::RunSystemOnce};
     use bevy_math::{Rect, UVec2, Vec2};
     use bevy_platform::collections::HashMap;
@@ -673,6 +732,124 @@ mod tests {
             app.world_mut().resource_mut::<UiSurface>().set_changed();
             app.update();
             assert_eq!(incremental, geometry(&app), "step {step}");
+        }
+    }
+
+    #[test]
+    fn moved_geometry_matches_full_traversal_after_random_edits() {
+        let mut app = setup_ui_test_app();
+        let mut seed = 1_u32;
+        let mut random = move |range: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as usize % range
+        };
+        let node = |random: &mut dyn FnMut(usize) -> usize| Node {
+            display: [Display::Flex, Display::Flex, Display::None][random(3)],
+            width: Val::Px(random(90) as f32 + 0.3),
+            height: [Val::Px(random(90) as f32 + 0.7), Val::Percent(70.)][random(2)],
+            border: UiRect::all(Val::Px(random(3) as f32)),
+            border_radius: BorderRadius::all(Val::Percent(random(50) as f32)),
+            overflow: [Overflow::visible(), Overflow::clip(), Overflow::scroll()][random(3)],
+            flex_shrink: 0.,
+            ..default()
+        };
+        let mut nodes: Vec<Entity> = (0..2)
+            .map(|_| app.world_mut().spawn(node(&mut random)).id())
+            .collect();
+
+        for step in 0..1500 {
+            while nodes.len() < 60 {
+                let parent = nodes[random(nodes.len())];
+                let child = (node(&mut random), ChildOf(parent));
+                nodes.push(app.world_mut().spawn(child).id());
+            }
+            for _ in 0..=random(3) {
+                let value = random(40) as f32 * 0.6;
+                let kind = random(24);
+                let picked = random(nodes.len());
+                let other = nodes[random(nodes.len())];
+                let world = app.world_mut();
+                let mut entity = world.entity_mut(nodes[picked]);
+                match kind {
+                    0..=5 => {
+                        entity.insert(UiTransform {
+                            translation: Val2::new(Val::Px(value), Val::Percent(value)),
+                            rotation: bevy_math::Rot2::degrees(value),
+                            ..default()
+                        });
+                    }
+                    6..=9 => {
+                        entity.insert(ScrollPosition(Vec2::splat(value)));
+                    }
+                    10 => {
+                        entity.insert(IgnoreScroll(bevy_math::BVec2::new(value > 9., value > 15.)));
+                    }
+                    11 => {
+                        entity.insert(LayoutConfig {
+                            use_rounding: value > 12.,
+                        });
+                    }
+                    12 => {
+                        entity.remove::<(LayoutConfig, ScrollPosition, IgnoreScroll)>();
+                    }
+                    13 | 14 => {
+                        entity.insert(Outline::new(
+                            Val::Px(value),
+                            Val::Percent(value),
+                            Color::WHITE,
+                        ));
+                    }
+                    15 => {
+                        entity.remove::<Outline>();
+                    }
+                    16..=18 => {
+                        entity.insert(node(&mut random));
+                    }
+                    19 => {
+                        let camera = &mut *world.query::<&mut Camera>().single_mut(world).unwrap();
+                        camera.viewport.as_mut().unwrap().physical_size =
+                            UVec2::new(300 + 10 * random(9) as u32, 200);
+                    }
+                    20 => {
+                        let camera = &mut *world.query::<&mut Camera>().single_mut(world).unwrap();
+                        camera.computed.target_info.as_mut().unwrap().scale_factor =
+                            [1., 1.5, 2.][random(3)];
+                    }
+                    21 | 22 if picked >= 2 => {
+                        let ancestors: Vec<Entity> =
+                            core::iter::successors(Some(other), |&entity| {
+                                world.get::<ChildOf>(entity).map(ChildOf::parent)
+                            })
+                            .collect();
+                        if !ancestors.contains(&nodes[picked]) {
+                            world.entity_mut(nodes[picked]).insert(ChildOf(other));
+                        }
+                    }
+                    23 if picked >= 2 => {
+                        entity.despawn();
+                        nodes.retain(|&entity| world.get_entity(entity).is_ok());
+                    }
+                    _ => {}
+                }
+            }
+            app.update();
+            let geometry = |app: &App| {
+                nodes
+                    .iter()
+                    .map(|&entity| {
+                        (
+                            *app.world().get::<ComputedNode>(entity).unwrap(),
+                            *app.world().get::<UiGlobalTransform>(entity).unwrap(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let incremental = geometry(&app);
+            app.world_mut().resource_mut::<UiSurface>().set_changed();
+            app.update();
+            for ((entity, moved), full) in nodes.iter().zip(incremental).zip(geometry(&app)) {
+                assert_eq!(moved, full, "step {step}, node {entity}");
+            }
         }
     }
 
