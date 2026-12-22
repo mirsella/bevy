@@ -131,12 +131,15 @@ pub fn ui_layout_system(
     mut ui_surface: ResMut<UiSurface>,
     ui_root_node_query: UiRootNodes,
     ui_children: UiChildren,
-    mut node_query: Query<(
-        Entity,
-        Ref<Node>,
-        &mut ContentSize,
-        Ref<ComputedUiRenderTargetInfo>,
-    )>,
+    mut changed_nodes: Query<
+        (Entity, &Node, &mut ContentSize, &ComputedUiRenderTargetInfo),
+        Or<(
+            Changed<Node>,
+            Changed<ContentSize>,
+            Changed<ComputedUiRenderTargetInfo>,
+        )>,
+    >,
+    node_query: Query<Ref<ComputedUiRenderTargetInfo>, (With<Node>, With<ContentSize>)>,
     mut geometry_queries: ParamSet<(
         Query<(
             &mut ComputedNode,
@@ -186,22 +189,18 @@ pub fn ui_layout_system(
 ) {
     // Public UiSurface methods can change layout independently of component inputs.
     let surface_changed = ui_surface.is_changed();
-    // Sync Node and ContentSize to Taffy for all nodes
-    node_query
-        .iter_mut()
-        .for_each(|(entity, node, mut content_size, computed_target)| {
-            if computed_target.is_changed() || node.is_changed() || content_size.is_changed() {
-                let layout_context = LayoutContext::new(
-                    computed_target.scale_factor,
-                    computed_target.physical_size.as_vec2(),
-                );
-                if content_size.is_changed() && content_size.measure.is_none() {
-                    ui_surface.try_remove_node_context(entity);
-                }
-                let measure = content_size.bypass_change_detection().measure.take();
-                ui_surface.upsert_node(&layout_context, entity, &node, measure);
-            }
-        });
+    // Sync changed Node and ContentSize to Taffy
+    for (entity, node, mut content_size, computed_target) in &mut changed_nodes {
+        let layout_context = LayoutContext::new(
+            computed_target.scale_factor,
+            computed_target.physical_size.as_vec2(),
+        );
+        if content_size.is_changed() && content_size.measure.is_none() {
+            ui_surface.try_remove_node_context(entity);
+        }
+        let measure = content_size.bypass_change_detection().measure.take();
+        ui_surface.upsert_node(&layout_context, entity, node, measure);
+    }
 
     #[cfg(feature = "ghost_nodes")]
     {
@@ -308,7 +307,7 @@ pub fn ui_layout_system(
     }
 
     for ui_root_entity in ui_root_node_query.iter() {
-        let (_, _, _, target) = node_query.get(ui_root_entity).unwrap();
+        let target = node_query.get(ui_root_entity).unwrap();
 
         let layout_changed = ui_surface.compute_layout(
             ui_root_entity,
