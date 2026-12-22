@@ -1164,7 +1164,7 @@ impl ScheduleGraph {
         // Check system set memberships for cycles.
         let hierarchy_analysis = self
             .hierarchy
-            .analyze()
+            .analyze_pairs(Pairs::Connected)
             .map_err(ScheduleBuildError::HierarchySort)?;
 
         // Check for redundant system set memberships, logging warnings or
@@ -1184,7 +1184,7 @@ impl ScheduleGraph {
         // Check system and system set ordering dependencies for cycles.
         let dependency_analysis = self
             .dependency
-            .analyze()
+            .analyze_pairs(Pairs::Connected)
             .map_err(ScheduleBuildError::DependencySort)?;
 
         // System sets that share systems and have an ordering dependency cannot be ordered.
@@ -1236,12 +1236,13 @@ impl ScheduleGraph {
         // Only the conflict search reads the pairs of unordered systems.
         let find_conflicts = self.settings.ambiguity_detection != LogLevel::Ignore
             || self.settings.record_conflicting_systems;
-        let flat_dependency_analysis = if find_conflicts {
-            flat_dependency.analyze()
-        } else {
-            flat_dependency.analyze_without_pairs()
-        }
-        .map_err(ScheduleBuildError::FlatDependencySort)?;
+        let flat_dependency_analysis = flat_dependency
+            .analyze_pairs(if find_conflicts {
+                Pairs::All
+            } else {
+                Pairs::None
+            })
+            .map_err(ScheduleBuildError::FlatDependencySort)?;
         flat_dependency.remove_redundant_edges(&flat_dependency_analysis);
 
         // Flatten accepted system ordering ambiguities by collapsing system sets.

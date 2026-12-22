@@ -146,23 +146,20 @@ impl<N: GraphNodeId, S: BuildHasher> Dag<N, S> {
         Ok(DagAnalysis::new(graph, toposort))
     }
 
-    /// Like [`Dag::analyze`], but leaves [`DagAnalysis::connected`] and
-    /// [`DagAnalysis::disconnected`] empty.
+    /// Like [`Dag::analyze`], but lists only the given node pairs, and builds
+    /// [`DagAnalysis::transitive_closure`] only with [`Pairs::All`].
     ///
-    /// Listing every pair of nodes is quadratic in the node count and only
-    /// ambiguity detection reads the pairs, so schedules that ignore
-    /// ambiguities skip it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DiGraphToposortError`] if the DAG is dirty and cannot be
-    /// topologically sorted.
-    pub fn analyze_without_pairs(&mut self) -> Result<DagAnalysis<N, S>, DiGraphToposortError<N>>
+    /// Most node pairs of a large schedule are not connected and only ambiguity
+    /// detection reads those, so building a schedule mostly skips them.
+    pub(crate) fn analyze_pairs(
+        &mut self,
+        pairs: Pairs,
+    ) -> Result<DagAnalysis<N, S>, DiGraphToposortError<N>>
     where
         S: Default,
     {
         let (toposort, graph) = self.toposort_and_graph()?;
-        Ok(DagAnalysis::build(graph, toposort, false))
+        Ok(DagAnalysis::build(graph, toposort, pairs))
     }
 
     /// Replaces the current graph with its transitive reduction based on the
@@ -268,6 +265,17 @@ impl<N: GraphNodeId, S: BuildHasher> Debug for Dag<N, S> {
     }
 }
 
+/// Which node pairs [`Dag::analyze_pairs`] lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pairs {
+    /// Both [`DagAnalysis::connected`] and [`DagAnalysis::disconnected`].
+    All,
+    /// Only [`DagAnalysis::connected`].
+    Connected,
+    /// Neither.
+    None,
+}
+
 /// Stores the results of a call to [`Dag::analyze`].
 pub struct DagAnalysis<N: GraphNodeId, S: BuildHasher = FixedHasher> {
     /// Boolean reachability matrix for the graph.
@@ -300,10 +308,10 @@ impl<N: GraphNodeId, S: BuildHasher> DagAnalysis<N, S> {
     where
         S: Default,
     {
-        Self::build(graph, topological_order, true)
+        Self::build(graph, topological_order, Pairs::All)
     }
 
-    fn build(graph: &DiGraph<N, S>, topological_order: &[N], list_pairs: bool) -> Self
+    fn build(graph: &DiGraph<N, S>, topological_order: &[N], pairs: Pairs) -> Self
     where
         S: Default,
     {
@@ -312,88 +320,84 @@ impl<N: GraphNodeId, S: BuildHasher> DagAnalysis<N, S> {
         }
         let n = graph.node_count();
 
-        // build a copy of the graph where the nodes and edges appear in topsorted order
+        // position of each node in topological order
         let mut map = <HashMap<_, _>>::with_capacity_and_hasher(n, Default::default());
-        let mut topsorted =
-            DiGraph::<N>::with_capacity(topological_order.len(), graph.edge_count());
-
-        // iterate nodes in topological order
         for (i, &node) in topological_order.iter().enumerate() {
             map.insert(node, i);
-            topsorted.add_node(node);
-            // insert nodes as successors to their predecessors
-            for pred in graph.neighbors_directed(node, Incoming) {
-                topsorted.add_edge(pred, node);
+        }
+
+        // successors of each node, in topological order
+        let successors: Vec<Vec<usize>> = topological_order
+            .iter()
+            .map(|&node| {
+                let mut next: Vec<usize> = graph
+                    .neighbors_directed(node, Outgoing)
+                    .map(|succ| *map.get(&succ).unwrap())
+                    .collect();
+                next.sort_unstable();
+                next
+            })
+            .collect();
+
+        let mut transitive_edges = Vec::default();
+        let mut transitive_reduction = DiGraph::with_capacity(n, 0);
+        for &node in topological_order {
+            transitive_reduction.add_node(node);
+        }
+
+        // rows[i] holds the nodes reachable from the i-th node. In reverse
+        // topological order, an edge <a, b> is redundant when an earlier
+        // successor of a already reaches b; otherwise a reaches b and every node
+        // b reaches.
+        let mut rows = alloc::vec![FixedBitSet::with_capacity(n); n];
+        for a in (0..n).rev() {
+            let (head, tail) = rows.split_at_mut(a + 1);
+            let row = &mut head[a];
+            for &b in &successors[a] {
+                debug_assert!(a < b);
+                let edge = (topological_order[a], topological_order[b]);
+                if row.contains(b) {
+                    transitive_edges.push(edge);
+                } else {
+                    transitive_reduction.add_edge(edge.0, edge.1);
+                    row.insert(b);
+                    row.union_with(&tail[b - a - 1]);
+                }
             }
         }
 
         let mut reachable = FixedBitSet::with_capacity(n * n);
         let mut connected = HashSet::default();
         let mut disconnected = Vec::default();
-        let mut transitive_edges = Vec::default();
-        let mut transitive_reduction = DiGraph::with_capacity(topsorted.node_count(), 0);
-        let mut transitive_closure = DiGraph::with_capacity(topsorted.node_count(), 0);
-
-        let mut visited = FixedBitSet::with_capacity(n);
-
-        // iterate nodes in topological order
-        for node in topsorted.nodes() {
-            transitive_reduction.add_node(node);
-            transitive_closure.add_node(node);
-        }
-
-        // iterate nodes in reverse topological order
-        for a in topsorted.nodes().rev() {
-            let index_a = *map.get(&a).unwrap();
-            // iterate their successors in topological order
-            for b in topsorted.neighbors_directed(a, Outgoing) {
-                let index_b = *map.get(&b).unwrap();
-                debug_assert!(index_a < index_b);
-                if !visited[index_b] {
-                    // edge <a, b> is not redundant
-                    transitive_reduction.add_edge(a, b);
-                    transitive_closure.add_edge(a, b);
-                    reachable.insert(index(index_a, index_b, n));
-
-                    let successors = transitive_closure
-                        .neighbors_directed(b, Outgoing)
-                        .collect::<Vec<_>>();
-                    for c in successors {
-                        let index_c = *map.get(&c).unwrap();
-                        debug_assert!(index_b < index_c);
-                        if !visited[index_c] {
-                            visited.insert(index_c);
-                            transitive_closure.add_edge(a, c);
-                            reachable.insert(index(index_a, index_c, n));
-                        }
-                    }
-                } else {
-                    // edge <a, b> is redundant
-                    transitive_edges.push((a, b));
-                }
+        let mut transitive_closure = DiGraph::with_capacity(n, 0);
+        if pairs == Pairs::All {
+            for &node in topological_order {
+                transitive_closure.add_node(node);
             }
-
-            visited.clear();
         }
-
-        // partition pairs of nodes into "connected by path" and "not connected by path"
-        for i in (0..(n - 1)).filter(|_| list_pairs) {
+        for (a, row) in rows.iter().enumerate() {
             // reachable is upper triangular because the nodes were topsorted
-            for index in index(i, i + 1, n)..=index(i, n - 1, n) {
-                let (a, b) = row_col(index, n);
-                let pair = (topological_order[a], topological_order[b]);
-                if reachable[index] {
+            for c in row.ones() {
+                reachable.insert(index(a, c, n));
+                let pair = (topological_order[a], topological_order[c]);
+                if pairs != Pairs::None {
                     connected.insert(pair);
-                } else {
-                    disconnected.push(pair);
+                }
+                if pairs == Pairs::All {
+                    transitive_closure.add_edge(pair.0, pair.1);
                 }
             }
         }
 
-        // fill diagonal (nodes reach themselves)
-        // for i in 0..n {
-        //     reachable.set(index(i, i, n), true);
-        // }
+        // list the pairs of nodes not connected by a path
+        for i in (0..(n - 1)).filter(|_| pairs == Pairs::All) {
+            for index in index(i, i + 1, n)..=index(i, n - 1, n) {
+                if !reachable[index] {
+                    let (a, b) = row_col(index, n);
+                    disconnected.push((topological_order[a], topological_order[b]));
+                }
+            }
+        }
 
         DagAnalysis {
             reachable,
@@ -754,7 +758,7 @@ pub struct DagOverlappingGroupError<K>(pub K, pub K);
 mod tests {
     use core::ops::DerefMut;
 
-    use crate::schedule::graph::{index, Dag, Direction, GraphNodeId, UnGraph};
+    use crate::schedule::graph::{index, Dag, Direction, GraphNodeId, Pairs, UnGraph};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     struct TestNode(u32);
@@ -860,6 +864,121 @@ mod tests {
         dag1.remove_redundant_edges(&analysis1);
         let analysis1 = dag1.analyze().unwrap();
         assert!(analysis1.check_for_redundant_edges().is_ok());
+    }
+
+    #[test]
+    fn the_analysis_matches_a_search_from_every_node() {
+        use alloc::{vec, vec::Vec};
+        use bevy_platform::collections::HashSet;
+
+        // A pseudo-random DAG over nodes 0..N (edges only from lower to higher ids),
+        // added in a scrambled order so the topological order is not the id order.
+        const N: u32 = 48;
+        let mut seed = 0x2545_f491_u32;
+        let mut edges = Vec::new();
+        for a in 0..N {
+            for b in a + 1..N {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                if (seed >> 16) % 7 == 0 {
+                    edges.push((a, b));
+                }
+            }
+        }
+        let mut dag = Dag::<TestNode>::new();
+        for i in 0..N {
+            dag.add_node(TestNode((i * 29) % N));
+        }
+        for i in 0..edges.len() {
+            let (a, b) = edges[(i * 31) % edges.len()];
+            dag.add_edge(TestNode(a), TestNode(b));
+        }
+        assert_eq!(edges.len(), dag.edge_count(), "every edge added once");
+
+        let mut reach = vec![vec![false; N as usize]; N as usize];
+        for (start, row) in reach.iter_mut().enumerate() {
+            let mut stack = vec![start];
+            while let Some(node) = stack.pop() {
+                for &(a, b) in &edges {
+                    if a as usize == node && !row[b as usize] {
+                        row[b as usize] = true;
+                        stack.push(b as usize);
+                    }
+                }
+            }
+        }
+        let connected: HashSet<(TestNode, TestNode)> = (0..N)
+            .flat_map(|a| (0..N).map(move |b| (a, b)))
+            .filter(|&(a, b)| reach[a as usize][b as usize])
+            .map(|(a, b)| (TestNode(a), TestNode(b)))
+            .collect();
+        let redundant: HashSet<(TestNode, TestNode)> = edges
+            .iter()
+            .filter(|&&(a, b)| {
+                edges
+                    .iter()
+                    .any(|&(x, z)| x == a && z != b && reach[z as usize][b as usize])
+            })
+            .map(|&(a, b)| (TestNode(a), TestNode(b)))
+            .collect();
+        let kept: HashSet<(TestNode, TestNode)> = edges
+            .iter()
+            .map(|&(a, b)| (TestNode(a), TestNode(b)))
+            .filter(|edge| !redundant.contains(edge))
+            .collect();
+        assert!(!redundant.is_empty() && !kept.is_empty());
+
+        let full = dag.analyze().unwrap();
+        let listed = dag.analyze_pairs(Pairs::Connected).unwrap();
+        let bare = dag.analyze_pairs(Pairs::None).unwrap();
+        for analysis in [&full, &listed, &bare] {
+            assert_eq!(
+                analysis
+                    .transitive_edges()
+                    .iter()
+                    .copied()
+                    .collect::<HashSet<_>>(),
+                redundant
+            );
+            assert_eq!(analysis.transitive_edges().len(), redundant.len());
+            assert_eq!(
+                analysis
+                    .transitive_reduction()
+                    .all_edges()
+                    .collect::<HashSet<_>>(),
+                kept
+            );
+            assert_eq!(analysis.reachable(), full.reachable());
+        }
+        let order = dag.get_toposort().unwrap();
+        for (i, &a) in order.iter().enumerate() {
+            for (j, &b) in order.iter().enumerate() {
+                assert_eq!(
+                    full.reachable().contains(index(i, j, N as usize)),
+                    connected.contains(&(a, b)),
+                    "reachability of {a:?} -> {b:?}"
+                );
+            }
+        }
+        assert_eq!(full.connected(), &connected);
+        assert_eq!(listed.connected(), &connected);
+        assert!(bare.connected().is_empty());
+        assert_eq!(
+            full.transitive_closure()
+                .all_edges()
+                .collect::<HashSet<_>>(),
+            connected
+        );
+        assert_eq!(full.transitive_closure().edge_count(), connected.len());
+        assert_eq!(listed.transitive_closure().edge_count(), 0);
+        assert_eq!(bare.transitive_closure().node_count(), 0);
+        assert_eq!(
+            full.disconnected().len(),
+            (N * (N - 1) / 2) as usize - connected.len()
+        );
+        for &(a, b) in full.disconnected() {
+            assert!(!connected.contains(&(a, b)) && !connected.contains(&(b, a)));
+        }
+        assert!(listed.disconnected().is_empty() && bare.disconnected().is_empty());
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
