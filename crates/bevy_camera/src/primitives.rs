@@ -283,9 +283,13 @@ impl Frustum {
             {
                 continue;
             }
-            let p_normal = half_space.normal();
-            let relative_radius = aabb.relative_radius(&p_normal, &world_from_local.matrix3);
-            if half_space.normal_d().dot(aabb_center_world) + relative_radius <= 0.0 {
+            // The extents only matter to a box whose center is outside, which most are not.
+            let center_distance = half_space.normal_d().dot(aabb_center_world);
+            if center_distance <= 0.0
+                && center_distance
+                    + aabb.relative_radius(&half_space.normal(), &world_from_local.matrix3)
+                    <= 0.0
+            {
                 return false;
             }
         }
@@ -827,6 +831,42 @@ mod tests {
             let identity = aabb.is_in_half_space_identity(&half_space);
             assert_eq!(general, identity,);
         }
+    }
+
+    #[test]
+    fn intersects_obb_matches_the_full_extent_test() {
+        let frusta = [big_frustum(), frustum(), long_frustum()];
+        let (mut culled, mut straddling) = (0, 0);
+        for i in 0..8_000_i16 {
+            let step = |divisor: i16| f32::from(i / divisor % 20) - 9.5;
+            let aabb = Aabb {
+                center: Vec3A::new(0.3, -0.2, 0.1),
+                half_extents: Vec3A::new(1.5, 0.4, 0.0),
+            };
+            let world_from_local = Affine3A::from_scale_rotation_translation(
+                Vec3::new(1.0 + f32::from(i % 7), 0.5, 1.0),
+                Quat::from_rotation_z(f32::from(i % 13)) * Quat::from_rotation_x(f32::from(i % 5)),
+                Vec3::new(step(1), step(20), step(400)),
+            );
+            let center = world_from_local.transform_point3a(aabb.center).extend(1.0);
+            for frustum in &frusta {
+                let distances = frustum.half_spaces.map(|half_space| {
+                    let distance = half_space.normal_d().dot(center);
+                    let radius =
+                        aabb.relative_radius(&half_space.normal(), &world_from_local.matrix3);
+                    (distance, distance + radius)
+                });
+                let expected = distances.iter().all(|(_, reach)| *reach > 0.0);
+                culled += usize::from(!expected);
+                straddling +=
+                    usize::from(expected && distances.iter().any(|(center, _)| *center <= 0.0));
+                assert_eq!(
+                    frustum.intersects_obb(&aabb, &world_from_local, true, true),
+                    expected
+                );
+            }
+        }
+        assert!(culled > 100 && straddling > 100);
     }
 
     #[test]
