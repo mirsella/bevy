@@ -305,6 +305,8 @@ impl Plugin for UiRenderPlugin {
             .init_gpu_resource::<UiMesh<UiVertex>>()
             .init_resource::<ExtractedUiNodes>()
             .allow_ambiguous_resource::<ExtractedUiNodes>()
+            .init_resource::<UiItemEntityPool>()
+            .allow_ambiguous_resource::<UiItemEntityPool>()
             .init_resource::<DrawFunctions<TransparentUi>>()
             .init_resource::<ViewSortedRenderPhases<TransparentUi>>()
             .allow_ambiguous_resource::<ViewSortedRenderPhases<TransparentUi>>()
@@ -354,6 +356,7 @@ impl Plugin for UiRenderPlugin {
                     sort_phase_system::<TransparentUi>.in_set(RenderSystems::PhaseSort),
                     prepare_srgb_ui_textures.in_set(RenderSystems::PrepareResources),
                     prepare_uinodes.in_set(RenderSystems::PrepareBindGroups),
+                    release_ui_item_entities.in_set(RenderSystems::Cleanup),
                     prepare_srgb_ui_composite_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                 ),
             )
@@ -495,8 +498,40 @@ impl ExtractedUiNodes {
     }
 }
 
+/// Render entities that carry the batches of UI items, handed out in extraction order.
+///
+/// They are reused every frame: spawning and despawning one per item costs more than queueing it. A
+/// batch left from an earlier frame is never drawn, because items are queued with an empty batch range.
+#[derive(SystemParam)]
+pub struct UiItemEntities<'w, 's> {
+    commands: Commands<'w, 's>,
+    pool: ResMut<'w, UiItemEntityPool>,
+}
+
+impl UiItemEntities<'_, '_> {
+    /// An entity that no other item of this frame has.
+    pub fn next(&mut self) -> Entity {
+        let UiItemEntityPool { entities, used } = &mut *self.pool;
+        if *used == entities.len() {
+            entities.push(self.commands.spawn_empty().id());
+        }
+        *used += 1;
+        entities[*used - 1]
+    }
+}
+
+#[derive(Resource, Default)]
+pub struct UiItemEntityPool {
+    entities: Vec<Entity>,
+    used: usize,
+}
+
+fn release_ui_item_entities(mut pool: ResMut<UiItemEntityPool>) {
+    pool.used = 0;
+}
+
 pub fn extract_uinode_outer_colors(
-    mut commands: Commands,
+    mut entities: UiItemEntities,
     mut extracted_uinodes: ResMut<ExtractedUiNodes>,
     uinode_query: Extract<
         Query<(
@@ -525,7 +560,7 @@ pub fn extract_uinode_outer_colors(
             continue;
         };
         extracted_uinodes.uinodes.push(ExtractedUiNode {
-            render_entity: commands.spawn(TemporaryRenderEntity).id(),
+            render_entity: entities.next(),
             z_order: stack.0 as f32 + stack_z_offsets::OUTER_COLOR,
             clip: clip.cloned(),
             image: AssetId::default(),
@@ -550,7 +585,7 @@ pub fn extract_uinode_outer_colors(
 }
 
 pub fn extract_uinode_images(
-    mut commands: Commands,
+    mut entities: UiItemEntities,
     mut extracted_uinodes: ResMut<ExtractedUiNodes>,
     texture_atlases: Extract<Res<Assets<TextureAtlasLayout>>>,
     uinode_query: Extract<
@@ -648,7 +683,7 @@ pub fn extract_uinode_images(
 
         extracted_uinodes.uinodes.push(ExtractedUiNode {
             z_order: stack_index.0 as f32 + stack_z_offsets::IMAGE,
-            render_entity: commands.spawn(TemporaryRenderEntity).id(),
+            render_entity: entities.next(),
             clip: clip.cloned(),
             image: image.image.id(),
             extracted_camera_entity,
@@ -669,7 +704,7 @@ pub fn extract_uinode_images(
 }
 
 pub fn extract_uinode_outlines(
-    mut commands: Commands,
+    mut entities: UiItemEntities,
     mut extracted_uinodes: ResMut<ExtractedUiNodes>,
     uinode_query: Extract<
         Query<(
@@ -717,7 +752,7 @@ pub fn extract_uinode_outlines(
         };
         extracted_uinodes.uinodes.push(ExtractedUiNode {
             z_order: stack_index.0 as f32 + stack_z_offsets::OUTLINE,
-            render_entity: commands.spawn(TemporaryRenderEntity).id(),
+            render_entity: entities.next(),
             image,
             clip: maybe_clip.cloned(),
             extracted_camera_entity,
@@ -912,7 +947,7 @@ pub fn extract_ui_camera_view(
 }
 
 pub fn extract_viewport_nodes(
-    mut commands: Commands,
+    mut entities: UiItemEntities,
     mut extracted_uinodes: ResMut<ExtractedUiNodes>,
     camera_query: Extract<Query<(&Camera, &RenderTarget)>>,
     uinode_query: Extract<
@@ -963,7 +998,7 @@ pub fn extract_viewport_nodes(
 
         extracted_uinodes.uinodes.push(ExtractedUiNode {
             z_order: stack_index.0 as f32 + stack_z_offsets::IMAGE,
-            render_entity: commands.spawn(TemporaryRenderEntity).id(),
+            render_entity: entities.next(),
             clip: clip.cloned(),
             image: image.id(),
             extracted_camera_entity,
@@ -987,7 +1022,7 @@ pub fn extract_viewport_nodes(
 }
 
 pub fn extract_text_sections(
-    mut commands: Commands,
+    mut entities: UiItemEntities,
     mut groups: ResMut<TextGroupCache>,
     group_styles: Extract<Query<TextGroupStyleQuery>>,
     images: Extract<Res<Assets<Image>>>,
@@ -1128,7 +1163,7 @@ pub fn extract_text_sections(
                     gradient: None,
                 });
                 push_glyph_batch(
-                    &mut commands,
+                    &mut entities,
                     &mut extracted_uinodes,
                     tile.image,
                     start,
@@ -1155,7 +1190,7 @@ pub fn extract_text_sections(
         let mut fill = section_fill(0, text_color);
         let mut current_section_index = 0;
         extract_glyphs(
-            &mut commands,
+            &mut entities,
             &mut extracted_uinodes,
             text_layout_info.glyphs.iter(),
             |PositionedGlyph {
@@ -1220,7 +1255,7 @@ pub fn extract_text_sections(
                 .to_linear();
 
             extract_glyphs(
-                &mut commands,
+                &mut entities,
                 &mut extracted_uinodes,
                 text_layout_info.placeholder_glyphs.iter(),
                 |_| Some(GlyphFill::Color(placeholder_color)),
@@ -1321,7 +1356,7 @@ impl TextGradientScratch {
 }
 
 fn extract_glyphs<'a>(
-    commands: &mut Commands,
+    entities: &mut UiItemEntities,
     extracted_uinodes: &mut ExtractedUiNodes,
     glyphs: impl Iterator<Item = &'a PositionedGlyph> + Clone,
     mut fill: impl FnMut(&'a PositionedGlyph) -> Option<GlyphFill>,
@@ -1370,7 +1405,7 @@ fn extract_glyphs<'a>(
                 && previous_texture != glyph.atlas_info.texture
             {
                 push_glyph_batch(
-                    commands,
+                    entities,
                     extracted_uinodes,
                     previous_texture,
                     start,
@@ -1439,7 +1474,7 @@ fn extract_glyphs<'a>(
 
         if let Some(texture) = texture {
             push_glyph_batch(
-                commands,
+                entities,
                 extracted_uinodes,
                 texture,
                 start,
@@ -1454,7 +1489,7 @@ fn extract_glyphs<'a>(
 }
 
 fn push_glyph_batch(
-    commands: &mut Commands,
+    entities: &mut UiItemEntities,
     extracted_uinodes: &mut ExtractedUiNodes,
     texture: AssetId<Image>,
     start: usize,
@@ -1471,7 +1506,7 @@ fn push_glyph_batch(
 
     extracted_uinodes.uinodes.push(ExtractedUiNode {
         z_order,
-        render_entity: commands.spawn(TemporaryRenderEntity).id(),
+        render_entity: entities.next(),
         image: texture,
         clip,
         extracted_camera_entity,
@@ -1482,7 +1517,7 @@ fn push_glyph_batch(
 }
 
 pub fn extract_text_shadows(
-    mut commands: Commands,
+    mut entities: UiItemEntities,
     mut extracted_uinodes: ResMut<ExtractedUiNodes>,
     uinode_query: Extract<
         Query<
@@ -1565,7 +1600,7 @@ pub fn extract_text_shadows(
             if has_strikethrough {
                 extracted_uinodes.uinodes.push(ExtractedUiNode {
                     z_order: stack_index.0 as f32 + stack_z_offsets::TEXT,
-                    render_entity: commands.spawn(TemporaryRenderEntity).id(),
+                    render_entity: entities.next(),
                     clip: clip.clone(),
                     image: AssetId::default(),
                     extracted_camera_entity,
@@ -1591,7 +1626,7 @@ pub fn extract_text_shadows(
             if has_underline {
                 extracted_uinodes.uinodes.push(ExtractedUiNode {
                     z_order: stack_index.0 as f32 + stack_z_offsets::TEXT,
-                    render_entity: commands.spawn(TemporaryRenderEntity).id(),
+                    render_entity: entities.next(),
                     clip: clip.clone(),
                     image: AssetId::default(),
                     extracted_camera_entity,
@@ -1617,7 +1652,7 @@ pub fn extract_text_shadows(
 }
 
 pub fn extract_text_decorations(
-    mut commands: Commands,
+    mut entities: UiItemEntities,
     mut extracted_uinodes: ResMut<ExtractedUiNodes>,
     uinode_query: Extract<
         Query<
@@ -1697,7 +1732,7 @@ pub fn extract_text_decorations(
             if let Some(text_background_color) = text_background_color {
                 extracted_uinodes.uinodes.push(ExtractedUiNode {
                     z_order: stack_index.0 as f32 + stack_z_offsets::TEXT,
-                    render_entity: commands.spawn(TemporaryRenderEntity).id(),
+                    render_entity: entities.next(),
                     clip: clip.clone(),
                     image: AssetId::default(),
                     extracted_camera_entity,
@@ -1727,7 +1762,7 @@ pub fn extract_text_decorations(
 
                 extracted_uinodes.uinodes.push(ExtractedUiNode {
                     z_order: stack_index.0 as f32 + stack_z_offsets::TEXT_STRIKETHROUGH,
-                    render_entity: commands.spawn(TemporaryRenderEntity).id(),
+                    render_entity: entities.next(),
                     clip: clip.clone(),
                     image: AssetId::default(),
                     extracted_camera_entity,
@@ -1757,7 +1792,7 @@ pub fn extract_text_decorations(
 
                 extracted_uinodes.uinodes.push(ExtractedUiNode {
                     z_order: stack_index.0 as f32 + stack_z_offsets::TEXT_STRIKETHROUGH,
-                    render_entity: commands.spawn(TemporaryRenderEntity).id(),
+                    render_entity: entities.next(),
                     clip: clip.clone(),
                     image: AssetId::default(),
                     extracted_camera_entity,
@@ -2328,6 +2363,31 @@ pub fn prepare_uinodes(
 mod tests {
     use super::*;
     use bevy_render::render_phase::DrawFunctionId;
+
+    #[test]
+    fn ui_items_get_their_own_entity_and_reuse_it_next_frame() {
+        let mut world = World::new();
+        world.init_resource::<UiItemEntityPool>();
+        let mut frame = |items: usize| {
+            let entities = world
+                .run_system_cached_with(
+                    |items: In<usize>, mut entities: UiItemEntities| {
+                        (0..*items).map(|_| entities.next()).collect::<Vec<_>>()
+                    },
+                    items,
+                )
+                .unwrap();
+            world.run_system_cached(release_ui_item_entities).unwrap();
+            assert!(entities
+                .iter()
+                .all(|&entity| world.entities().contains(entity)));
+            entities
+        };
+        let first = frame(3);
+        assert!(first[0] != first[1] && first[1] != first[2] && first[0] != first[2]);
+        assert_eq!(frame(2), first[..2]);
+        assert_eq!(frame(4)[..3], first);
+    }
 
     #[test]
     fn image_variant_accepts_only_plain_textured_rectangles() {

@@ -3,6 +3,7 @@ use super::ExtractedUiNode;
 use super::ExtractedUiNodes;
 use super::NodeType;
 use super::UiCameraMap;
+use super::UiItemEntities;
 use bevy_asset::AssetId;
 use bevy_camera::visibility::InheritedVisibility;
 use bevy_color::Hsla;
@@ -13,7 +14,6 @@ use bevy_ecs::prelude::ReflectComponent;
 use bevy_ecs::prelude::ReflectResource;
 use bevy_ecs::query::With;
 use bevy_ecs::resource::Resource;
-use bevy_ecs::system::Commands;
 use bevy_ecs::system::Query;
 use bevy_ecs::system::Res;
 use bevy_ecs::system::ResMut;
@@ -21,7 +21,6 @@ use bevy_math::Affine2;
 use bevy_math::Rect;
 use bevy_math::Vec2;
 use bevy_reflect::Reflect;
-use bevy_render::sync_world::TemporaryRenderEntity;
 use bevy_render::Extract;
 use bevy_sprite::BorderRect;
 use bevy_ui::ui_transform::UiGlobalTransform;
@@ -170,7 +169,7 @@ impl From<UiDebugOptions> for GlobalUiDebugOptions {
 }
 
 pub fn extract_debug_overlay(
-    mut commands: Commands,
+    mut entities: UiItemEntities,
     debug_options: Extract<Res<GlobalUiDebugOptions>>,
     mut extracted_uinodes: ResMut<ExtractedUiNodes>,
     uinode_query: Extract<
@@ -223,7 +222,7 @@ pub fn extract_debug_overlay(
             }
 
             extracted_uinodes.uinodes.push(ExtractedUiNode {
-                render_entity: commands.spawn(TemporaryRenderEntity).id(),
+                render_entity: entities.next(),
                 // Keep all overlays above UI, and nudge each type slightly in Z so ordering is stable.
                 z_order,
                 clip: maybe_clip.filter(|_| !debug_options.show_clipped).cloned(),

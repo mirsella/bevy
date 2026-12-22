@@ -23,7 +23,7 @@ use bevy_render::{
     render_resource::{binding_types::uniform_buffer, *},
     renderer::{RenderDevice, RenderQueue},
     storage::GpuShaderBuffer,
-    sync_world::{MainEntity, TemporaryRenderEntity},
+    sync_world::MainEntity,
     view::*,
     Extract, ExtractSchedule, Render, RenderSystems,
 };
@@ -342,7 +342,7 @@ impl<M: UiMaterial> Default for ExtractedUiMaterialNodes<M> {
 }
 
 pub fn extract_ui_material_nodes<M: UiMaterial>(
-    mut commands: Commands,
+    mut entities: UiItemEntities,
     mut extracted_uinodes: ResMut<ExtractedUiMaterialNodes<M>>,
     materials: Extract<Res<Assets<M>>>,
     uinode_query: Extract<
@@ -387,7 +387,7 @@ pub fn extract_ui_material_nodes<M: UiMaterial>(
         };
 
         extracted_uinodes.uinodes.push(ExtractedUiMaterialNode {
-            render_entity: commands.spawn(TemporaryRenderEntity).id(),
+            render_entity: entities.next(),
             stack_index: stack_index.0,
             transform: transform.into(),
             material: handle.id(),

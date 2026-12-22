@@ -273,7 +273,7 @@ pub struct ExtractedUiTextureSlices {
 }
 
 pub fn extract_ui_texture_slices(
-    mut commands: Commands,
+    mut entities: UiItemEntities,
     mut extracted_ui_slicers: ResMut<ExtractedUiTextureSlices>,
     texture_atlases: Extract<Res<Assets<TextureAtlasLayout>>>,
     slicers_query: Extract<
@@ -348,7 +348,7 @@ pub fn extract_ui_texture_slices(
         };
 
         extracted_ui_slicers.slices.push(ExtractedUiTextureSlice {
-            render_entity: commands.spawn(TemporaryRenderEntity).id(),
+            render_entity: entities.next(),
             stack_index: stack_index.0,
             transform: Affine2::from(*transform) * Affine2::from_translation(visual_box.center()),
             color: image.color.into(),

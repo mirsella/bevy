@@ -13,7 +13,7 @@ use bevy_color::{Alpha, ColorToComponents, LinearRgba};
 use bevy_ecs::prelude::*;
 use bevy_math::{vec2, Affine2, FloatOrd, Rect, Vec2};
 use bevy_mesh::VertexBufferLayout;
-use bevy_render::sync_world::{MainEntity, TemporaryRenderEntity};
+use bevy_render::sync_world::MainEntity;
 use bevy_render::{
     render_phase::*,
     render_resource::{binding_types::uniform_buffer, *},
@@ -34,7 +34,7 @@ use bytemuck::{Pod, Zeroable};
 use crate::{
     clipping::clip_polygon,
     pipeline::{ui_color_target_state, ui_render_target_format, MANUAL_SRGB_SHADER_DEF},
-    BoxShadowSamples, RenderUiSystems, TransparentUi, UiCameraMap,
+    BoxShadowSamples, RenderUiSystems, TransparentUi, UiCameraMap, UiItemEntities,
 };
 
 use super::{stack_z_offsets, UiCameraView, QUAD_VERTEX_POSITIONS};
@@ -180,7 +180,7 @@ pub struct ExtractedBoxShadows {
 }
 
 pub fn extract_shadows(
-    mut commands: Commands,
+    mut entities: UiItemEntities,
     mut extracted_box_shadows: ResMut<ExtractedBoxShadows>,
     box_shadow_query: Extract<
         Query<(
@@ -266,7 +266,7 @@ pub fn extract_shadows(
             };
 
             extracted_box_shadows.box_shadows.push(ExtractedBoxShadow {
-                render_entity: commands.spawn(TemporaryRenderEntity).id(),
+                render_entity: entities.next(),
                 stack_index: stack_index.0,
                 transform,
                 color: drop_shadow.color.into(),

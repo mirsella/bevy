@@ -24,7 +24,7 @@ fn outer_color_has_a_defined_order_between_surface_and_outline() {
     use super::{extract_surfaces, ExtractedSurfaces};
     use crate::{
         extract_uinode_outer_colors, extract_uinode_outlines, ExtractedUiItem, ExtractedUiNodes,
-        NodeType,
+        NodeType, UiItemEntityPool,
     };
     use bevy_app::{App, HierarchyPropagatePlugin, PostUpdate, Update};
     use bevy_camera::{visibility::InheritedVisibility, Camera};
@@ -79,6 +79,7 @@ fn outer_color_has_a_defined_order_between_surface_and_outline() {
     render_world.insert_resource(main_world);
     render_world.init_resource::<ExtractedSurfaces>();
     render_world.init_resource::<ExtractedUiNodes>();
+    render_world.init_resource::<UiItemEntityPool>();
     render_world.run_system_once(extract_surfaces).unwrap();
     render_world
         .run_system_once(extract_uinode_outer_colors)

@@ -4,7 +4,7 @@ use bevy_color::Alpha;
 use bevy_ecs::prelude::*;
 use bevy_input_focus::InputFocus;
 use bevy_math::{Affine2, Rect, Vec2};
-use bevy_render::{sync_world::TemporaryRenderEntity, Extract};
+use bevy_render::Extract;
 use bevy_sprite::BorderRect;
 use bevy_text::{EditableText, TextColor, TextCursorStyle, TextLayoutInfo, TextOpacity};
 use bevy_ui::{
@@ -14,6 +14,7 @@ use bevy_ui::{
 
 use crate::{
     stack_z_offsets, ExtractedUiItem, ExtractedUiNode, ExtractedUiNodes, NodeType, UiCameraMap,
+    UiItemEntities,
 };
 
 pub(crate) fn calculate_text_scroll_clip(
@@ -35,7 +36,7 @@ pub(crate) fn calculate_text_scroll_clip(
 }
 
 pub fn extract_text_cursor(
-    mut commands: Commands,
+    mut entities: UiItemEntities,
     mut extracted_uinodes: ResMut<ExtractedUiNodes>,
     text_node_query: Extract<
         Query<(
@@ -104,7 +105,7 @@ pub fn extract_text_cursor(
 
             for selection in text_layout_info.selection_rects.iter() {
                 extracted_uinodes.uinodes.push(ExtractedUiNode {
-                    render_entity: commands.spawn(TemporaryRenderEntity).id(),
+                    render_entity: entities.next(),
                     z_order: stack_index.0 as f32 + stack_z_offsets::TEXT_SELECTION,
                     clip: clip.clone(),
                     image: AssetId::default(),
@@ -133,7 +134,7 @@ pub fn extract_text_cursor(
             && !cursor_style.color.is_fully_transparent()
         {
             extracted_uinodes.uinodes.push(ExtractedUiNode {
-                render_entity: commands.spawn(TemporaryRenderEntity).id(),
+                render_entity: entities.next(),
                 z_order: stack_index.0 as f32 + stack_z_offsets::TEXT_CURSOR,
                 clip: clip.clone(),
                 image: AssetId::default(),
@@ -159,7 +160,7 @@ pub fn extract_text_cursor(
 }
 
 pub fn extract_preedit_underlines(
-    mut commands: Commands,
+    mut entities: UiItemEntities,
     mut extracted_uinodes: ResMut<ExtractedUiNodes>,
     text_node_query: Extract<
         Query<
@@ -217,7 +218,7 @@ pub fn extract_preedit_underlines(
 
         for rect in text_layout_info.preedit_underline_rects.iter() {
             extracted_uinodes.uinodes.push(ExtractedUiNode {
-                render_entity: commands.spawn(TemporaryRenderEntity).id(),
+                render_entity: entities.next(),
                 z_order: stack_index.0 as f32 + stack_z_offsets::TEXT_STRIKETHROUGH,
                 clip: clip.clone(),
                 image: AssetId::default(),

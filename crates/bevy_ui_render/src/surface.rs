@@ -7,7 +7,7 @@ use crate::{
     render_pass::TransparentUi,
     stack_z_offsets,
     ui_mesh::{DrawUiMesh, UiMesh},
-    RenderUiSystems, UiAntiAlias, UiCameraMap, UiCameraView, UiShaderVariants,
+    RenderUiSystems, UiAntiAlias, UiCameraMap, UiCameraView, UiItemEntities, UiShaderVariants,
     QUAD_VERTEX_POSITIONS,
 };
 use bevy_app::{App, Plugin};
@@ -27,7 +27,7 @@ use bevy_render::{
         *,
     },
     renderer::{RenderDevice, RenderQueue},
-    sync_world::{MainEntity, TemporaryRenderEntity},
+    sync_world::MainEntity,
     view::{ExtractedView, ViewUniform, ViewUniforms},
     Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
 };
@@ -285,7 +285,7 @@ fn gamma_color(color: LinearRgba) -> [f32; 4] {
 }
 
 fn extract_surfaces(
-    mut commands: Commands,
+    mut entities: UiItemEntities,
     mut extracted: ResMut<ExtractedSurfaces>,
     nodes: Extract<
         Query<(
@@ -390,7 +390,7 @@ fn extract_surfaces(
             clip: clip.cloned(),
             camera,
             entity: entity.into(),
-            render_entity: commands.spawn(TemporaryRenderEntity).id(),
+            render_entity: entities.next(),
             z_order: stack.0 as f32 + stack_z_offsets::BACKGROUND_COLOR,
             hole: if has_fill {
                 None
