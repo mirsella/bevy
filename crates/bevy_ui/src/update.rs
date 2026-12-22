@@ -11,16 +11,14 @@ use super::ComputedNode;
 use bevy_app::Propagate;
 use bevy_camera::Camera;
 use bevy_ecs::{
-    entity::Entity,
+    entity::{Entity, EntityHashSet},
     entity_disabling::Disabled,
     hierarchy::{ChildOf, Children},
     lifecycle::RemovedComponents,
     query::{Added, Changed, Has, Or, With},
     system::{Commands, Local, Query, Res},
 };
-use bevy_math::UVec2;
-use bevy_platform::hash::FixedHasher;
-use core::hash::{BuildHasher, Hash, Hasher};
+use bevy_math::{Affine2, Rect, UVec2};
 
 /// Entities whose place in the hierarchy decides which clip a node inherits.
 #[cfg(feature = "ghost_nodes")]
@@ -62,32 +60,52 @@ pub fn update_clipping_system(
     #[cfg(feature = "ghost_nodes")] mut unghosted: RemovedComponents<
         crate::experimental::GhostNode,
     >,
-    mut last_sources: Local<u64>,
+    mut sources: Local<Vec<ClipSource>>,
+    mut moved: Local<EntityHashSet>,
 ) {
     // Most nodes only pass their parent's clip on, so the clips can only change
     // with the hierarchy or with the few nodes that clip, hide or opt out. Those
     // are compared by value because layout writes most geometry without ticks.
-    let mut sources = 0_u64;
+    moved.clear();
+    let mut rebuild = false;
+    let mut count = 0;
     for (entity, node, computed_node, transform, overrides) in &clip_sources {
         let hidden = node.display == Display::None;
         let clips = !node.overflow.is_visible();
         if !(hidden || overrides || clips) {
             continue;
         }
-        let mut hasher = FixedHasher.build_hasher();
-        (entity, hidden, overrides).hash(&mut hasher);
-        if clips {
-            let rect = computed_node.resolve_clip_rect(node.overflow, node.overflow_clip_margin);
-            for value in [rect.min, rect.max]
-                .into_iter()
-                .flat_map(|corner| corner.to_array())
-                .chain(transform.to_cols_array())
-            {
-                value.to_bits().hash(&mut hasher);
+        let source = ClipSource {
+            entity,
+            hidden,
+            overrides,
+            clip: (clips && !hidden).then(|| {
+                (
+                    computed_node.resolve_clip_rect(node.overflow, node.overflow_clip_margin),
+                    transform.affine(),
+                )
+            }),
+        };
+        match sources.get_mut(count) {
+            Some(last) if *last == source => {}
+            Some(last) => {
+                if last.differs_only_in_geometry(&source) {
+                    moved.insert(entity);
+                } else {
+                    rebuild = true;
+                }
+                *last = source;
+            }
+            None => {
+                rebuild = true;
+                sources.push(source);
             }
         }
-        // Summed so that the order entities are stored in does not matter.
-        sources = sources.wrapping_add(hasher.finish());
+        count += 1;
+    }
+    if count < sources.len() {
+        sources.truncate(count);
+        rebuild = true;
     }
     // `count` drains every reader so that none holds a removal for a later frame.
     let left = orphaned
@@ -100,7 +118,31 @@ pub fn update_clipping_system(
     #[cfg(feature = "ghost_nodes")]
     let left = left + unghosted.read().count();
     let joined_or_left = left > 0 || !changed_children.is_empty() || !joined.is_empty();
-    if core::mem::replace(&mut *last_sources, sources) == sources && !joined_or_left {
+    if !(rebuild || joined_or_left) {
+        // Every node has its clip already, so only what is inside a moved one can change.
+        for &entity in moved.iter() {
+            let mut parent = ui_children.get_parent(entity);
+            while let Some(ancestor) = parent
+                && !moved.contains(&ancestor)
+            {
+                parent = ui_children.get_parent(ancestor);
+            }
+            // The walk from a moved ancestor covers this node.
+            if parent.is_some() {
+                continue;
+            }
+            let inherited_clip = node_query
+                .get(entity)
+                .ok()
+                .and_then(|(_, _, _, clip, _)| clip.cloned());
+            update_clipping(
+                &mut commands,
+                &ui_children,
+                &mut node_query,
+                entity,
+                inherited_clip.as_ref(),
+            );
+        }
         return;
     }
 
@@ -112,6 +154,26 @@ pub fn update_clipping_system(
             root_node,
             None,
         );
+    }
+}
+
+/// A node that decides what its descendants are clipped to.
+#[derive(Clone, Copy, PartialEq)]
+pub struct ClipSource {
+    entity: Entity,
+    hidden: bool,
+    overrides: bool,
+    /// The clip rectangle and where the node is, if it is shown and clips.
+    clip: Option<(Rect, Affine2)>,
+}
+
+impl ClipSource {
+    /// Such a node has inherited its own clip already.
+    fn differs_only_in_geometry(&self, other: &Self) -> bool {
+        self.entity == other.entity
+            && self.hidden == other.hidden
+            && self.overrides == other.overrides
+            && self.clip.is_some() == other.clip.is_some()
     }
 }
 
@@ -440,6 +502,91 @@ mod tests {
         world.entity_mut(grandchild).remove::<CalculatedClip>();
         schedule.run(&mut world);
         assert!(world.get::<CalculatedClip>(grandchild).is_some());
+    }
+
+    #[test]
+    fn moved_clips_match_a_full_walk_after_random_edits() {
+        use super::update_clipping_system;
+        use crate::{
+            CalculatedClip, ComputedNode, Display, Overflow, OverrideClip, UiGlobalTransform,
+        };
+        use bevy_ecs::prelude::*;
+        use bevy_math::Vec2;
+
+        let mut world = World::new();
+        let mut seed = 1_u32;
+        let mut random = move |range: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as usize % range
+        };
+        let mut nodes = vec![world.spawn(Node::default()).id()];
+        let mut incremental = Schedule::default();
+        incremental.add_systems(update_clipping_system);
+
+        for step in 0..1500 {
+            while nodes.len() < 60 {
+                let parent = nodes[random(nodes.len())];
+                nodes.push(world.spawn((Node::default(), ChildOf(parent))).id());
+            }
+            for _ in 0..=random(3) {
+                let picked = random(nodes.len());
+                let entity = nodes[picked];
+                let other = nodes[random(nodes.len())];
+                let value = random(50) as f32;
+                match random(16) {
+                    0 => {
+                        world.get_mut::<Node>(entity).unwrap().overflow =
+                            [Overflow::visible(), Overflow::clip()][random(2)];
+                    }
+                    1 => {
+                        world.get_mut::<Node>(entity).unwrap().display =
+                            [Display::None, Display::Flex, Display::Flex][random(3)];
+                    }
+                    2 => {
+                        world.entity_mut(entity).insert(OverrideClip);
+                    }
+                    3 => {
+                        world.entity_mut(entity).remove::<OverrideClip>();
+                    }
+                    4..=6 => {
+                        world.get_mut::<ComputedNode>(entity).unwrap().size = Vec2::splat(value);
+                    }
+                    7 => {
+                        let mut ancestors = core::iter::successors(Some(other), |&entity| {
+                            world.get::<ChildOf>(entity).map(ChildOf::parent)
+                        });
+                        if !ancestors.any(|ancestor| ancestor == entity) {
+                            world.entity_mut(entity).insert(ChildOf(other));
+                        }
+                    }
+                    8 => {
+                        world.entity_mut(entity).remove::<ChildOf>();
+                    }
+                    9 if picked > 0 => {
+                        world.despawn(entity);
+                        nodes.retain(|&entity| world.get_entity(entity).is_ok());
+                    }
+                    _ => {
+                        world
+                            .entity_mut(entity)
+                            .insert(UiGlobalTransform::from_xy(value, 0.));
+                    }
+                }
+            }
+            incremental.run(&mut world);
+            let clips = |world: &World| {
+                nodes
+                    .iter()
+                    .map(|&entity| world.get::<CalculatedClip>(entity).cloned())
+                    .collect::<Vec<_>>()
+            };
+            let moved = clips(&world);
+            // A new system has nothing to compare with, so it walks everything.
+            let mut full = Schedule::default();
+            full.add_systems(update_clipping_system);
+            full.run(&mut world);
+            assert_eq!(moved, clips(&world), "step {step}");
+        }
     }
 
     #[test]
