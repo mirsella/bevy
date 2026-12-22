@@ -147,6 +147,11 @@ pub fn ui_picking(
         }
     }
 
+    // A touch screen has no pointer between touches.
+    if pointer_pos_by_camera.is_empty() {
+        return;
+    }
+
     // The nodes under each (camera, pointer) combo, with their stack index.
     let mut hit_nodes = HashMap::<
         (Entity, PointerId),
