@@ -13,13 +13,14 @@ use bevy_platform::collections::HashSet;
 use bevy_render::{
     render_phase::{
         CachedRenderPipelinePhaseItem, PhaseItem, PhaseItemExtraIndex, SortedPhaseItem,
-        SortedPhaseItems, ViewSortedRenderPhases,
+        ViewSortedRenderPhases,
     },
     sync_world::MainEntity,
     view::{ExtractedView, RetainedViewEntity},
     Extract,
 };
 
+#[derive(Clone)]
 pub struct Transmissive3d {
     pub sorting_info: TransparentSortingInfo3d,
     pub distance: f32,
@@ -91,14 +92,14 @@ impl SortedPhaseItem for Transmissive3d {
     }
 
     #[inline]
-    fn sort(items: &mut SortedPhaseItems<Self>) {
-        items.sort_by_key(|_, item| item.sort_key());
+    fn sort(items: &mut [Self]) {
+        items.sort_by_key(Self::sort_key);
     }
 
-    fn recalculate_sort_keys(items: &mut SortedPhaseItems<Self>, view: &ExtractedView) {
+    fn recalculate_sort_keys(items: &mut [Self], view: &ExtractedView) {
         // Determine the distance to the view for each phase item.
         let rangefinder = view.rangefinder3d();
-        for item in items.values_mut() {
+        for item in items.iter_mut() {
             item.distance = item.sorting_info.sort_distance(&rangefinder);
         }
     }

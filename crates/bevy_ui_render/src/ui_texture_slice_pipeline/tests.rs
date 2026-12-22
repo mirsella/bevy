@@ -300,24 +300,21 @@ fn batch_boundaries_isolate_buffers_images_target_formats_and_foreign_items() {
     let image = images.add(Image::default()).id();
     let other = images.add(Image::default()).id();
     let ids = [cpu, cpu, full, cpu, linear_cpu, linear_cpu, cpu, cpu];
-    let mut items: SortedPhaseItems<_> = ids
+    let mut items: Vec<_> = ids
         .into_iter()
         .enumerate()
         .map(|(i, pipeline)| {
             let entity = Entity::from_raw_u32(i as u32).unwrap();
-            (
-                (entity, entity.into()),
-                TransparentUi {
-                    sort_key: FloatOrd(i as f32),
-                    entity: (entity, entity.into()),
-                    pipeline,
-                    draw_function: DrawFunctionId(0),
-                    batch_range: 0..0,
-                    extra_index: PhaseItemExtraIndex::None,
-                    index: i,
-                    indexed: true,
-                },
-            )
+            TransparentUi {
+                sort_key: FloatOrd(i as f32),
+                entity: (entity, entity.into()),
+                pipeline,
+                draw_function: DrawFunctionId(0),
+                batch_range: 0..0,
+                extra_index: PhaseItemExtraIndex::None,
+                index: i,
+                indexed: true,
+            }
         })
         .collect();
     let mut batches = Vec::new();

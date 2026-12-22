@@ -60,8 +60,8 @@ use bevy_render::{
     prelude::Msaa,
     render_phase::{
         sort_phase_system, BinnedPhaseItem, CachedRenderPipelinePhaseItem, DrawFunctionId,
-        DrawFunctions, PhaseItem, PhaseItemExtraIndex, SortedPhaseItem, SortedPhaseItems,
-        ViewBinnedRenderPhases, ViewSortedRenderPhases,
+        DrawFunctions, PhaseItem, PhaseItemExtraIndex, SortedPhaseItem, ViewBinnedRenderPhases,
+        ViewSortedRenderPhases,
     },
     render_resource::{
         CachedRenderPipelineId, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
@@ -373,6 +373,7 @@ impl CachedRenderPipelinePhaseItem for AlphaMask3d {
     }
 }
 
+#[derive(Clone)]
 pub struct Transparent3d {
     pub sorting_info: TransparentSortingInfo3d,
     pub distance: f32,
@@ -432,14 +433,14 @@ impl SortedPhaseItem for Transparent3d {
     }
 
     #[inline]
-    fn sort(items: &mut SortedPhaseItems<Self>) {
-        items.sort_by_key(|_, item| item.sort_key());
+    fn sort(items: &mut [Self]) {
+        items.sort_by_key(Self::sort_key);
     }
 
-    fn recalculate_sort_keys(items: &mut SortedPhaseItems<Self>, view: &ExtractedView) {
+    fn recalculate_sort_keys(items: &mut [Self], view: &ExtractedView) {
         // Determine the distance to the view for each phase item.
         let rangefinder = view.rangefinder3d();
-        for item in items.values_mut() {
+        for item in items.iter_mut() {
             item.distance = item.sorting_info.sort_distance(&rangefinder);
         }
     }

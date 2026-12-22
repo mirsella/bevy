@@ -56,7 +56,7 @@ use bevy_render::{
     render_asset::RenderAssets,
     render_phase::{
         sort_phase_system, AddRenderCommand, DrawFunctions, PhaseItem, PhaseItemExtraIndex,
-        SortedPhaseItems, ViewSortedRenderPhases,
+        ViewSortedRenderPhases,
     },
     render_resource::*,
     renderer::{RenderDevice, RenderQueue},
@@ -1818,7 +1818,7 @@ pub struct UiBatch {
 
 impl UiBatch {
     fn append(
-        items: &mut SortedPhaseItems<TransparentUi>,
+        items: &mut [TransparentUi],
         first: &mut Option<usize>,
         batches: &mut Vec<(Entity, Self)>,
         item_index: usize,
@@ -2408,24 +2408,21 @@ mod tests {
             (vec![rect, full], true, false, rect),
             (vec![rect, full], false, true, rect),
         ] {
-            let mut items: SortedPhaseItems<_> = pipelines
+            let mut items: Vec<_> = pipelines
                 .iter()
                 .enumerate()
                 .map(|(index, &pipeline)| {
                     let entity = Entity::from_raw_u32(index as u32).unwrap();
-                    (
-                        (entity, entity.into()),
-                        TransparentUi {
-                            sort_key: FloatOrd(index as f32),
-                            entity: (entity, entity.into()),
-                            pipeline,
-                            draw_function: DrawFunctionId(0),
-                            batch_range: 0..0,
-                            extra_index: PhaseItemExtraIndex::None,
-                            index,
-                            indexed: true,
-                        },
-                    )
+                    TransparentUi {
+                        sort_key: FloatOrd(index as f32),
+                        entity: (entity, entity.into()),
+                        pipeline,
+                        draw_function: DrawFunctionId(0),
+                        batch_range: 0..0,
+                        extra_index: PhaseItemExtraIndex::None,
+                        index,
+                        indexed: true,
+                    }
                 })
                 .collect();
             let mut first = None;
@@ -2465,10 +2462,10 @@ mod tests {
         let a = images.add(Image::default());
         let b = images.add(Image::default());
         let white = AssetId::default();
-        let mut items: SortedPhaseItems<_> = (0..10)
+        let mut items: Vec<_> = (0..10)
             .map(|index| {
                 let entity = Entity::from_raw_u32(index as u32).unwrap();
-                let item = TransparentUi {
+                TransparentUi {
                     sort_key: FloatOrd(index as f32),
                     entity: (entity, entity.into()),
                     pipeline: CachedRenderPipelineId::new(0),
@@ -2477,8 +2474,7 @@ mod tests {
                     extra_index: PhaseItemExtraIndex::None,
                     index,
                     indexed: true,
-                };
-                (item.entity, item)
+                }
             })
             .collect();
         let mut batches = Vec::new();
@@ -2537,7 +2533,7 @@ mod tests {
         );
         assert_eq!(
             items
-                .values()
+                .iter()
                 .map(|item| item.batch_range.clone())
                 .collect::<Vec<_>>(),
             [0..0, 1..6, 0..0, 0..0, 0..0, 0..0, 6..7, 0..0, 8..9, 9..10]

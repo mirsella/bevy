@@ -94,7 +94,7 @@ pub struct UiTextureSlicerBatch {
 
 impl UiTextureSlicerBatch {
     fn append(
-        items: &mut SortedPhaseItems<TransparentUi>,
+        items: &mut [TransparentUi],
         first: &mut Option<usize>,
         batches: &mut Vec<(Entity, Self)>,
         index: usize,

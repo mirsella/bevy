@@ -43,7 +43,7 @@ use bevy::{
         render_phase::{
             sort_phase_system, AddRenderCommand, CachedRenderPipelinePhaseItem, DrawFunctionId,
             DrawFunctions, PhaseItem, PhaseItemExtraIndex, SetItemPipeline, SortedPhaseItem,
-            SortedPhaseItems, SortedRenderPhasePlugin, ViewSortedRenderPhases,
+            SortedRenderPhasePlugin, ViewSortedRenderPhases,
         },
         render_resource::{
             CachedRenderPipelineId, ColorTargetState, ColorWrites, Face, FragmentState,
@@ -253,6 +253,7 @@ type DrawMesh3dStencil = (
 //
 // If you want to see how a batched phase implementation looks, you should look at the Opaque2d
 // phase.
+#[derive(Clone)]
 struct Stencil3d {
     /// Information needed to sort the objects in the phase by distance to the
     /// view.
@@ -315,14 +316,14 @@ impl SortedPhaseItem for Stencil3d {
     }
 
     #[inline]
-    fn sort(items: &mut SortedPhaseItems<Self>) {
+    fn sort(items: &mut [Self]) {
         items.sort_by_key(|_, phase_item: &Stencil3d| phase_item.distance);
     }
 
-    fn recalculate_sort_keys(items: &mut SortedPhaseItems<Self>, view: &ExtractedView) {
+    fn recalculate_sort_keys(items: &mut [Self], view: &ExtractedView) {
         // Determine the distance to the view for each phase item.
         let rangefinder = view.rangefinder3d();
-        for item in items.values_mut() {
+        for item in items.iter_mut() {
             item.distance = FloatOrd(item.sorting_info.sort_distance(&rangefinder));
         }
     }

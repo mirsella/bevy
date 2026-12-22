@@ -247,6 +247,7 @@ fn draw_ui_composite(
     }
 }
 
+#[derive(Clone)]
 pub struct TransparentUi {
     pub sort_key: FloatOrd,
     pub entity: (Entity, MainEntity),
@@ -303,11 +304,11 @@ impl SortedPhaseItem for TransparentUi {
     }
 
     #[inline]
-    fn sort(items: &mut SortedPhaseItems<Self>) {
-        items.sort_by_key(|_, value| value.sort_key());
+    fn sort(items: &mut [Self]) {
+        items.sort_by_key(Self::sort_key);
     }
 
-    fn recalculate_sort_keys(_: &mut SortedPhaseItems<Self>, _: &ExtractedView) {
+    fn recalculate_sort_keys(_: &mut [Self], _: &ExtractedView) {
         // Sort keys are precalculated for UI phase items.
     }
 

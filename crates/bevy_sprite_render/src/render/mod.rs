@@ -30,7 +30,7 @@ use bevy_render::{
     render_phase::{
         CachedRenderPipelinePhaseItem, DrawFunctionId, DrawFunctions, PhaseItem,
         PhaseItemExtraIndex, RenderCommand, RenderCommandResult, SetItemPipeline, SortedPhaseItem,
-        SortedPhaseItems, TrackedRenderPass, ViewSortedRenderPhases,
+        TrackedRenderPass, ViewSortedRenderPhases,
     },
     render_resource::{
         binding_types::{sampler, texture_2d, uniform_buffer},
@@ -370,6 +370,7 @@ pub fn queue_srgb_composite_pipelines(
 }
 
 /// Phase item for gamma-space sprite rendering.
+#[derive(Clone)]
 pub struct SrgbTransparent2d {
     pub sort_key: FloatOrd,
     pub entity: (Entity, MainEntity),
@@ -423,17 +424,16 @@ impl SortedPhaseItem for SrgbTransparent2d {
 
     #[inline]
     fn sort_key(&self) -> Self::SortKey {
-        // Removing retained items can reorder equal-depth entries in the phase map.
-        // Restore sprite extraction order so text effects stay behind their fill.
+        // At equal depth, keep text effects behind their fill and sprites behind meshes.
         (self.sort_key, self.extracted_index)
     }
 
     #[inline]
-    fn sort(items: &mut SortedPhaseItems<Self>) {
-        items.sort_by_key(|_, value| value.sort_key());
+    fn sort(items: &mut [Self]) {
+        items.sort_by_key(Self::sort_key);
     }
 
-    fn recalculate_sort_keys(_: &mut SortedPhaseItems<Self>, _: &ExtractedView) {
+    fn recalculate_sort_keys(_: &mut [Self], _: &ExtractedView) {
         // Sort keys are precalculated for this phase.
     }
 
@@ -1219,14 +1219,11 @@ fn record_retained_geometry<'w>(
         return false;
     };
     if phase.items.len() != draws.len()
-        || !phase
-            .items
-            .values()
-            .all(|item| item.batch_range().len() == 1)
+        || !phase.items.iter().all(|item| item.batch_range().len() == 1)
         || !draws.iter().all(|entity| {
             phase
                 .items
-                .values()
+                .iter()
                 .filter(|item| item.main_entity().id() == *entity)
                 .count()
                 == 1
@@ -1238,7 +1235,7 @@ fn record_retained_geometry<'w>(
     let mut complete = true;
     let mut functions = world.resource::<DrawFunctions<SrgbTransparent2d>>().write();
     functions.prepare(world);
-    for item in phase.items.values() {
+    for item in phase.items.iter() {
         let before = render_pass.direct_draws();
         if let Err(err) =
             functions
@@ -1517,7 +1514,7 @@ mod tests {
     use bevy_render::render_phase::SortedRenderPhase;
 
     #[test]
-    fn equal_depth_sprites_keep_extraction_order_after_retained_removal() {
+    fn equal_depth_sprites_keep_extraction_order_below_meshes() {
         let mut world = World::new();
         let mut item = |extracted_index, z| {
             let entity = world.spawn_empty().id();
@@ -1533,33 +1530,21 @@ mod tests {
             }
         };
         let mut phase = SortedRenderPhase::<SrgbTransparent2d>::default();
-        let retained = item(usize::MAX, 0.);
-        let retained_key = retained.entity;
-        phase.add_retained(retained);
+        phase.add_retained(item(usize::MAX, 1.));
         // A text block is extracted in shadow, outline, fill order.
         for layer in 0..3 {
             phase.add_transient(item(layer, 1.));
         }
-        // Removing a retained mesh swaps the last item (fill) ahead of its effects.
-        phase.remove(retained_key.0, retained_key.1);
-        assert_eq!(
-            phase
-                .items
-                .values()
-                .map(|item| item.extracted_index)
-                .collect::<Vec<_>>(),
-            [2, 0, 1]
-        );
-        // Depth must still take priority over extraction order.
         phase.add_transient(item(3, -1.));
+        phase.queue_retained();
         phase.sort();
         assert_eq!(
             phase
                 .items
-                .values()
+                .iter()
                 .map(|item| item.extracted_index)
                 .collect::<Vec<_>>(),
-            [3, 0, 1, 2]
+            [3, 0, 1, 2, usize::MAX]
         );
     }
 }

@@ -9,9 +9,7 @@ use bevy_ecs::{
     },
 };
 use bevy_render::{
-    render_phase::{
-        PhaseItem, RenderCommand, RenderCommandResult, SortedPhaseItems, TrackedRenderPass,
-    },
+    render_phase::{PhaseItem, RenderCommand, RenderCommandResult, TrackedRenderPass},
     render_resource::{BindGroup, BufferUsages, IndexFormat, RawBufferVec},
     view::ViewUniformOffset,
 };
@@ -92,7 +90,7 @@ impl<V: Pod + Send + Sync> UiMesh<V> {
     /// intervenes. Reset `first` for each view; empty geometry never creates a batch.
     pub fn finish_batch(
         &self,
-        items: &mut SortedPhaseItems<TransparentUi>,
+        items: &mut [TransparentUi],
         first: &mut Option<usize>,
         item_index: usize,
         start: u32,
@@ -145,7 +143,7 @@ mod tests {
 
     #[test]
     fn batches_preserve_order_pipeline_draw_and_view_boundaries() {
-        let mut items: SortedPhaseItems<_> = [
+        let mut items = vec![
             item(0, 0, 0),
             item(1, 0, 0),
             item(2, 1, 0),
@@ -153,10 +151,7 @@ mod tests {
             item(4, 1, 1),
             item(5, 1, 1),
             item(6, 1, 1),
-        ]
-        .into_iter()
-        .map(|item| (item.entity, item))
-        .collect();
+        ];
         let mut first = None;
         let mut batches = Vec::new();
         let mut mesh = UiMesh::<u32>::default();
@@ -174,7 +169,7 @@ mod tests {
         // Item 4 belongs to another preparer, or emitted no geometry. Never skip over it.
         assert_eq!(
             items
-                .values()
+                .iter()
                 .map(|item| item.batch_range.clone())
                 .collect::<Vec<_>>(),
             [0..2, 0..0, 2..3, 3..4, 0..0, 5..6, 0..0]

@@ -28,8 +28,8 @@ use bevy_render::{
     extract_component::ExtractComponentPlugin,
     render_phase::{
         sort_phase_system, BinnedPhaseItem, CachedRenderPipelinePhaseItem, DrawFunctionId,
-        DrawFunctions, PhaseItem, PhaseItemExtraIndex, SortedPhaseItem, SortedPhaseItems,
-        ViewBinnedRenderPhases, ViewSortedRenderPhases,
+        DrawFunctions, PhaseItem, PhaseItemExtraIndex, SortedPhaseItem, ViewBinnedRenderPhases,
+        ViewSortedRenderPhases,
     },
     render_resource::{
         BindGroupId, CachedRenderPipelineId, TextureDescriptor, TextureDimension, TextureFormat,
@@ -306,6 +306,7 @@ impl CachedRenderPipelinePhaseItem for AlphaMask2d {
 }
 
 /// Transparent 2D [`SortedPhaseItem`]s.
+#[derive(Clone)]
 pub struct Transparent2d {
     pub sort_key: FloatOrd,
     pub entity: (Entity, MainEntity),
@@ -365,11 +366,11 @@ impl SortedPhaseItem for Transparent2d {
     }
 
     #[inline]
-    fn sort(items: &mut SortedPhaseItems<Self>) {
-        items.sort_by_key(|_, item| item.sort_key());
+    fn sort(items: &mut [Self]) {
+        items.sort_by_key(Self::sort_key);
     }
 
-    fn recalculate_sort_keys(_: &mut SortedPhaseItems<Self>, _: &ExtractedView) {
+    fn recalculate_sort_keys(_: &mut [Self], _: &ExtractedView) {
         // Sort keys are precalculated for 2D phase items.
     }
 

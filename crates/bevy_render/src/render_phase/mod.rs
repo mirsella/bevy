@@ -1590,12 +1590,7 @@ where
     pub fn prepare_for_new_frame(&mut self, retained_view_entity: RetainedViewEntity) {
         match self.entry(retained_view_entity) {
             Entry::Occupied(mut entry) => {
-                let render_phase = entry.get_mut();
-                for (render_entity, main_entity) in render_phase.transient_items.drain(..) {
-                    render_phase
-                        .items
-                        .swap_remove(&(render_entity, main_entity));
-                }
+                entry.get_mut().items.clear();
             }
             Entry::Vacant(entry) => {
                 entry.insert(default());
@@ -1769,11 +1764,6 @@ impl UnbatchableBinnedEntityIndexSet {
     }
 }
 
-/// Storage for sorted phase items, keyed by both render-world and main-world entities.
-///
-/// The fixed hasher incorporates both entities in each key.
-pub type SortedPhaseItems<I> = IndexMap<(Entity, MainEntity), I, FixedHasher>;
-
 /// A collection of all items to be rendered that will be encoded to GPU
 /// commands for a single render phase for a single view.
 ///
@@ -1792,11 +1782,31 @@ pub struct SortedRenderPhase<I>
 where
     I: SortedPhaseItem,
 {
-    /// The items within this [`SortedRenderPhase`].
+    /// The items drawn this frame. Retained items join them when the phase is sorted.
     pub items: SortedPhaseItems<I>,
-    /// Items within this render phase that will be automatically removed after
-    /// this frame.
-    pub transient_items: Vec<(Entity, MainEntity)>,
+    /// Items that are drawn every frame until removed.
+    ///
+    /// The fixed hasher incorporates both entities in each key.
+    pub retained: IndexMap<(Entity, MainEntity), I, FixedHasher>,
+}
+
+/// The draw list of a [`SortedRenderPhase`].
+///
+/// A list, with the `values` accessors of the map it is in upstream Bevy, so that crates that
+/// support both compile unchanged.
+#[derive(Deref, DerefMut)]
+pub struct SortedPhaseItems<I>(Vec<I>);
+
+impl<I> SortedPhaseItems<I> {
+    /// The items in draw order.
+    pub fn values(&self) -> core::slice::Iter<'_, I> {
+        self.0.iter()
+    }
+
+    /// The items in draw order.
+    pub fn values_mut(&mut self) -> core::slice::IterMut<'_, I> {
+        self.0.iter_mut()
+    }
 }
 
 impl<I> Default for SortedRenderPhase<I>
@@ -1805,8 +1815,8 @@ where
 {
     fn default() -> Self {
         Self {
-            items: IndexMap::default(),
-            transient_items: vec![],
+            items: SortedPhaseItems(vec![]),
+            retained: IndexMap::default(),
         }
     }
 }
@@ -1819,29 +1829,43 @@ where
     /// frames until removed.
     #[inline]
     pub fn add_retained(&mut self, item: I) {
-        self.items.insert((item.entity(), item.main_entity()), item);
+        self.retained
+            .insert((item.entity(), item.main_entity()), item);
     }
 
     /// Adds a [`PhaseItem`] to this render phase, which will be automatically
     /// removed after this frame.
     #[inline]
     pub fn add_transient(&mut self, item: I) {
-        let key = (item.entity(), item.main_entity());
-        self.items.insert(key, item);
-        self.transient_items.push(key);
+        self.items.push(item);
     }
 
     /// Removes the [`PhaseItem`] corresponding to the given main-world entity
     /// from this render phase.
-    #[inline]
     pub fn remove(&mut self, render_entity: Entity, main_entity: MainEntity) {
-        self.items.swap_remove(&(render_entity, main_entity));
+        let key = (render_entity, main_entity);
+        if self.retained.swap_remove(&key).is_none()
+            && let Some(index) = self
+                .items
+                .iter()
+                .position(|item| (item.entity(), item.main_entity()) == key)
+        {
+            self.items.remove(index);
+        }
     }
 
     /// Removes all [`PhaseItem`]s from this render phase.
     #[inline]
     pub fn clear(&mut self) {
         self.items.clear();
+        self.retained.clear();
+    }
+
+    /// Adds the retained [`PhaseItem`]s to the ones drawn this frame.
+    ///
+    /// They go first, so that they stay below transient items with an equal sort key.
+    pub fn queue_retained(&mut self) {
+        self.items.splice(0..0, self.retained.values().cloned());
     }
 
     /// Populates whatever internal fields are necessary in order to perform the
@@ -1861,7 +1885,7 @@ where
     /// An [`Iterator`] through the associated [`Entity`] for each [`PhaseItem`] in order.
     #[inline]
     pub fn iter_entities(&'_ self) -> impl Iterator<Item = Entity> + '_ {
-        self.items.values().map(PhaseItem::entity)
+        self.items.iter().map(PhaseItem::entity)
     }
 
     /// Renders all of its [`PhaseItem`]s using their corresponding draw functions.
@@ -1884,7 +1908,7 @@ where
     ) -> Result<(), DrawError> {
         let items = self
             .items
-            .get_range(range)
+            .get((range.start_bound().cloned(), range.end_bound().cloned()))
             .expect("`Range` provided to `render_range()` is out of bounds");
 
         let draw_functions = world.resource::<DrawFunctions<I>>();
@@ -2090,7 +2114,7 @@ pub trait PhaseItemBatchSetKey: Clone + Send + Sync + PartialEq + Eq + Ord + Has
 ///
 /// An example of a sorted phase item is `Transparent3d`, which must be sorted
 /// back to front in order to correctly render with the painter's algorithm.
-pub trait SortedPhaseItem: PhaseItem {
+pub trait SortedPhaseItem: PhaseItem + Clone {
     /// The type used for ordering the items. The smallest values are drawn first.
     /// This order can be calculated using the [`ViewRangefinder3d`],
     /// based on the view-space `Z` value of the corresponding view matrix.
@@ -2112,8 +2136,8 @@ pub trait SortedPhaseItem: PhaseItem {
     ///
     /// It's advised to always profile for performance changes when changing this implementation.
     #[inline]
-    fn sort(items: &mut SortedPhaseItems<Self>) {
-        items.sort_unstable_by_key(|_, value| Self::sort_key(value));
+    fn sort(items: &mut [Self]) {
+        items.sort_unstable_by_key(Self::sort_key);
     }
 
     /// Populates whatever internal fields are necessary in order to perform the
@@ -2123,7 +2147,7 @@ pub trait SortedPhaseItem: PhaseItem {
     /// 3D transparent phases that need to be depth sorted, it populates the
     /// `distance` field with the actual distance from the view. For other
     /// phases, this method is generally a no-op.
-    fn recalculate_sort_keys(items: &mut SortedPhaseItems<Self>, view: &ExtractedView);
+    fn recalculate_sort_keys(items: &mut [Self], view: &ExtractedView);
 
     /// Whether this phase item targets indexed meshes (those with both vertex
     /// and index buffers as opposed to just vertex buffers).
@@ -2186,6 +2210,7 @@ pub fn sort_phase_system<I>(
         let Some(phase) = render_phases.get_mut(&view.retained_view_entity) else {
             continue;
         };
+        phase.queue_retained();
         phase.recalculate_sort_keys(view);
         phase.sort();
     }
@@ -2246,11 +2271,12 @@ mod tests {
     use crate::sync_world::MainEntity;
 
     use super::{
-        PhaseItem, PhaseItemExtraIndex, SortedPhaseItem, SortedPhaseItems, ViewSortedRenderPhases,
+        PhaseItem, PhaseItemExtraIndex, SortedPhaseItem, SortedRenderPhase, ViewSortedRenderPhases,
     };
 
     use crate::render_phase::GpuRenderBinnedMeshInstance;
 
+    #[derive(Clone)]
     struct MockSortedPhaseItem {
         entity: Entity,
         main_entity: MainEntity,
@@ -2299,11 +2325,11 @@ mod tests {
             self.sort_key
         }
 
-        fn sort(items: &mut SortedPhaseItems<Self>) {
-            items.sort_by_key(|_, item| item.sort_key);
+        fn sort(items: &mut [Self]) {
+            items.sort_by_key(Self::sort_key);
         }
 
-        fn recalculate_sort_keys(_: &mut SortedPhaseItems<Self>, _: &super::ExtractedView) {}
+        fn recalculate_sort_keys(_: &mut [Self], _: &super::ExtractedView) {}
 
         fn indexed(&self) -> bool {
             false
@@ -2336,7 +2362,7 @@ mod tests {
 
     #[test]
     fn sorted_phase_item_keys_hash_both_entities() {
-        let items = SortedPhaseItems::<()>::default();
+        let items = SortedRenderPhase::<MockSortedPhaseItem>::default().retained;
         let fixed_main_entity = main_entity(1000);
         let mut hashes = (0..128)
             .map(|index| items.hasher().hash_one((entity(index), fixed_main_entity)))
@@ -2359,77 +2385,50 @@ mod tests {
     }
 
     #[test]
-    fn sorted_phase_items_preserve_retained_and_transient_bookkeeping() {
+    fn sorted_phases_draw_retained_items_until_removed_and_transient_ones_once() {
         let view = super::RetainedViewEntity::new(main_entity(100), None, 0);
         let mut phases = ViewSortedRenderPhases::<MockSortedPhaseItem>::default();
-        phases.prepare_for_new_frame(view);
-
-        let shared_render_entity = entity(1);
-        let shared_main_entity = main_entity(10);
-        let other_render_entity = entity(2);
-        let other_main_entity = main_entity(11);
-        let phase = phases.get_mut(&view).unwrap();
-
-        phase.add_retained(mock_item(shared_render_entity, shared_main_entity, 30, 1));
-        phase.add_retained(mock_item(other_render_entity, shared_main_entity, 5, 2));
-        phase.add_retained(mock_item(shared_render_entity, other_main_entity, 5, 3));
-        phase.add_retained(mock_item(other_render_entity, shared_main_entity, 5, 20));
-        phase.add_transient(mock_item(other_render_entity, other_main_entity, 0, 4));
-
-        assert_eq!(phase.items.len(), 4);
-        assert_eq!(
-            phase.items[&(other_render_entity, shared_main_entity)].value,
-            20
-        );
-        phase.sort();
-        assert_eq!(
+        let (a, b) = (entity(1), entity(2));
+        let (x, y) = (main_entity(10), main_entity(11));
+        let mut draw = |edit: &dyn Fn(&mut SortedRenderPhase<MockSortedPhaseItem>)| {
+            phases.prepare_for_new_frame(view);
+            let phase = phases.get_mut(&view).unwrap();
+            edit(phase);
+            phase.queue_retained();
+            phase.sort();
             phase
                 .items
-                .values()
+                .iter()
                 .map(|item| item.value)
-                .collect::<Vec<_>>(),
-            [4, 20, 3, 1]
-        );
+                .collect::<Vec<_>>()
+        };
 
-        phases.prepare_for_new_frame(view);
-        let phase = phases.get_mut(&view).unwrap();
-        assert!(phase.transient_items.is_empty());
         assert_eq!(
-            phase
-                .items
-                .values()
-                .map(|item| item.value)
-                .collect::<Vec<_>>(),
-            [1, 20, 3]
+            draw(&|phase| {
+                phase.add_transient(mock_item(b, y, 0, 4));
+                phase.add_transient(mock_item(b, y, 5, 5));
+                phase.add_retained(mock_item(a, x, 30, 1));
+                phase.add_retained(mock_item(b, x, 5, 2));
+                phase.add_retained(mock_item(a, y, 5, 3));
+                // Same key: replaces the item in place.
+                phase.add_retained(mock_item(b, x, 5, 20));
+            }),
+            [4, 20, 3, 5, 1]
         );
-
-        phase.sort();
+        assert_eq!(draw(&|_| {}), [20, 3, 1]);
+        assert_eq!(draw(&|phase| phase.remove(a, y)), [20, 1]);
+        assert_eq!(draw(&|phase| phase.remove(b, x)), [1]);
+        // Swaps one queued draw for another, as crates with their own instancing do.
         assert_eq!(
-            phase
-                .items
-                .values()
-                .map(|item| item.value)
-                .collect::<Vec<_>>(),
-            [20, 3, 1]
+            draw(&|phase| {
+                phase.add_transient(mock_item(b, y, 40, 6));
+                phase.add_transient(mock_item(a, y, 40, 7));
+                phase.remove(b, y);
+                phase.add_transient(mock_item(b, y, 40, 8));
+            }),
+            [1, 7, 8]
         );
-        phase.remove(shared_render_entity, other_main_entity);
-        assert_eq!(
-            phase
-                .items
-                .values()
-                .map(|item| item.value)
-                .collect::<Vec<_>>(),
-            [20, 1]
-        );
-        phase.remove(other_render_entity, shared_main_entity);
-        assert_eq!(
-            phase
-                .items
-                .values()
-                .map(|item| item.value)
-                .collect::<Vec<_>>(),
-            [1]
-        );
+        assert_eq!(draw(&|phase| phase.clear()), [0; 0]);
     }
 
     /// A `proptest`-based randomized test for `RenderMultidrawableBatchSet`.
