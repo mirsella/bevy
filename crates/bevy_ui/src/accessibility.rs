@@ -154,8 +154,15 @@ fn sync_bounds_and_transforms(
             0.5 * node.size.y as f64,
         );
 
-        let transform = parent_transform.inverse()
-            * Affine::new(ui_transform.affine().to_cols_array().map(f64::from));
+        let mut relative = (parent_transform.inverse()
+            * Affine::new(ui_transform.affine().to_cols_array().map(f64::from)))
+        .as_coeffs();
+        // Global positions are rounded to `f32`, so the offset between two of them wobbles while
+        // both move. Dropping that keeps a scrolled page from publishing every node on it.
+        for offset in &mut relative[4..] {
+            *offset = (*offset * 64.).round() / 64.;
+        }
+        let transform = Affine::new(relative);
 
         // Collapsed coordinate spaces have no usable relative transform.
         let transform =
@@ -329,6 +336,8 @@ impl Plugin for AccessibilityPlugin {
 mod tests {
     use super::*;
     use bevy_app::Update;
+    use bevy_ecs::{change_detection::ResMut, query::Changed, resource::Resource};
+    use bevy_math::Vec2;
 
     #[test]
     fn bounds_follow_the_nearest_semantic_parent_across_layout_entities() {
@@ -514,6 +523,57 @@ mod tests {
         app.world_mut().entity_mut(layout).insert(ChildOf(near));
         app.update();
         assert_eq!(transform(&app), Some(Affine::translate((30., 40.))));
+    }
+
+    #[test]
+    fn a_moving_ancestor_leaves_the_nodes_below_it_unchanged() {
+        #[derive(Resource, Default)]
+        struct ChangedNodes(Vec<Entity>);
+
+        let mut app = App::new();
+        app.init_resource::<AccessibilityRequested>()
+            .init_resource::<ChangedNodes>()
+            .add_systems(
+                Update,
+                (
+                    sync_bounds_and_transforms,
+                    |nodes: Query<Entity, Changed<AccessibilityNode>>,
+                     mut changed: ResMut<ChangedNodes>| {
+                        changed.0 = nodes.iter().collect();
+                    },
+                )
+                    .chain(),
+            );
+        app.world().resource::<AccessibilityRequested>().set(true);
+        let offset = Vec2::new(131.5, 847.25);
+        let mut node = |role| {
+            app.world_mut()
+                .spawn((
+                    AccessibilityNode::from(Node::new(role)),
+                    ComputedNode::default(),
+                    UiGlobalTransform::default(),
+                ))
+                .id()
+        };
+        let (page, button) = (node(Role::TabPanel), node(Role::Button));
+        app.world_mut().entity_mut(button).insert(ChildOf(page));
+        for step in 0..200 {
+            let position = Vec2::new(700. - step as f32 * 13.37, 1323.);
+            app.world_mut()
+                .entity_mut(page)
+                .insert(UiGlobalTransform::from_translation(position));
+            app.world_mut()
+                .entity_mut(button)
+                .insert(UiGlobalTransform::from_translation(position + offset));
+            app.update();
+            if step > 0 {
+                assert_eq!(
+                    app.world().resource::<ChangedNodes>().0,
+                    [page],
+                    "step {step}"
+                );
+            }
+        }
     }
 
     #[test]
