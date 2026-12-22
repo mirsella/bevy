@@ -568,12 +568,15 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         if new_archetypes.is_empty() {
             return;
         }
-        if !self.component_access.required.is_clear() {
+        // Without a disjunction, `With` filters are required as well.
+        let required = match self.component_access.filter_sets.as_slice() {
+            [filters] => &filters.with,
+            _ => &self.component_access.required,
+        };
+        if !required.is_clear() {
             // if there are required components, we can optimize by only iterating through archetypes
             // that contain at least one of the required components
-            let Some(potential) = self
-                .component_access
-                .required
+            let Some(potential) = required
                 .iter()
                 .filter_map(|component_id| {
                     archetypes
@@ -1909,6 +1912,7 @@ impl<D: QueryData, F: QueryFilter> From<QueryBuilder<'_, D, F>> for QueryState<D
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::{
         component::Component,
         entity_disabling::DefaultQueryFilters,
@@ -2430,5 +2434,50 @@ mod tests {
         // But only if the original query was dense
         assert!(!query.is_dense);
         assert_eq!(1, query.query(&world).count());
+    }
+
+    #[test]
+    fn new_queries_match_the_same_archetypes_as_a_full_scan() {
+        #[derive(Component)]
+        struct Never;
+
+        fn check<D: QueryData, F: QueryFilter>(world: &mut World) {
+            let query = QueryState::<D, F>::new(world);
+            let expected: Vec<_> = world
+                .archetypes()
+                .iter()
+                .filter(|archetype| {
+                    D::matches_component_set(&query.fetch_state, &|id| archetype.contains(id))
+                        && F::matches_component_set(&query.filter_state, &|id| {
+                            archetype.contains(id)
+                        })
+                        && query.matches_component_set(&|id| archetype.contains(id))
+                })
+                .map(Archetype::id)
+                .collect();
+            assert_eq!(query.matched_archetypes().collect::<Vec<_>>(), expected);
+        }
+
+        let mut world = World::new();
+        for bits in 0..8 {
+            let mut entity = world.spawn_empty();
+            if bits & 1 != 0 {
+                entity.insert(Table);
+            }
+            if bits & 2 != 0 {
+                entity.insert(Sparse);
+            }
+            if bits & 4 != 0 {
+                entity.insert(Dummy);
+            }
+        }
+        check::<(), With<Table>>(&mut world);
+        check::<(), With<Never>>(&mut world);
+        check::<Entity, (With<Table>, Without<Sparse>)>(&mut world);
+        check::<&Dummy, With<Sparse>>(&mut world);
+        check::<(), Or<(With<Table>, With<Sparse>)>>(&mut world);
+        check::<&Dummy, Or<(With<Table>, With<Never>)>>(&mut world);
+        check::<Option<&Table>, Without<Dummy>>(&mut world);
+        check::<AnyOf<(&Table, &Sparse)>, ()>(&mut world);
     }
 }
