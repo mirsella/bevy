@@ -6,13 +6,21 @@ use crate::{
     surface::{
         append_paint, gamma_color,
         gradient::GradientExtractor,
+        queue_surfaces,
         tests::{projection as target_projection, shader_with_defs, Gpu, HEIGHT, WIDTH},
+        ExtractedSurfaces, SurfacePipelineVariants, SurfaceShader,
     },
-    QUAD_VERTEX_POSITIONS,
+    ui_mesh::DrawUiMesh,
+    UiShaderVariants, QUAD_VERTEX_POSITIONS,
 };
 use alloc::borrow::Cow;
 use bevy_color::Color;
+use bevy_ecs::system::RunSystemOnce;
 use bevy_math::Affine2;
+use bevy_render::{
+    render_phase::{DrawFunctions, SetItemPipeline, ViewSortedRenderPhases},
+    renderer::RenderAdapter,
+};
 use bevy_sprite::BorderRect;
 use bevy_ui::{
     ColorStop, ComputedUiRenderTargetInfo, Gradient, InterpolationColorSpace, LinearGradient,
@@ -20,6 +28,9 @@ use bevy_ui::{
 };
 use wgpu::util::DeviceExt;
 use UiSurfaceCacheState::{Building, MemoryLimit, Reused, Warming};
+
+/// How a surface draws without the cache.
+type ReferenceDraw = (SetItemPipeline, DrawUiMesh<SurfaceVertex>);
 
 fn contents() -> Contents {
     Contents {
@@ -390,6 +401,104 @@ struct Square {
     shade: f32,
 }
 
+/// A device of `wgpu`'s noop backend, which validates its use but draws nothing.
+fn noop_device() -> (wgpu::Adapter, RenderDevice, RenderQueue) {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::NOOP,
+        backend_options: wgpu::BackendOptions {
+            noop: wgpu::NoopBackendOptions { enable: true },
+            ..Default::default()
+        },
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter = bevy_tasks::block_on(instance.request_adapter(&Default::default()))
+        .expect("the noop backend always has an adapter");
+    let (device, queue) = bevy_tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: adapter.limits(),
+        ..Default::default()
+    }))
+    .expect("the noop backend always has a device");
+    (adapter, RenderDevice::from(device), RenderQueue::new(queue))
+}
+
+#[test]
+fn a_surface_does_not_inherit_the_cached_draw_of_its_render_entity() {
+    let (adapter, device, _) = noop_device();
+    let mut app = App::empty();
+    app.init_resource::<DrawFunctions<TransparentUi>>()
+        .add_render_command::<TransparentUi, ReferenceDraw>()
+        .add_render_command::<TransparentUi, DrawCachedSurface>()
+        .init_resource::<ViewSortedRenderPhases<TransparentUi>>()
+        .init_resource::<SpecializedRenderPipelines<SurfacePipeline>>()
+        .init_resource::<SurfacePipelineVariants>()
+        .insert_resource(PipelineCache::new(
+            device,
+            RenderAdapter::new(adapter),
+            true,
+        ))
+        .insert_resource(SurfacePipeline {
+            layout: BindGroupLayoutDescriptor::new("test_surface", &[]),
+            shader: Handle::default(),
+        });
+    let world = app.world_mut();
+    let extracted_view = || ExtractedView {
+        retained_view_entity: view(0),
+        clip_from_view: Mat4::IDENTITY,
+        world_from_view: Default::default(),
+        clip_from_world: None,
+        target_format: TextureFormat::Rgba8UnormSrgb,
+        viewport: UVec4::new(0, 0, 64, 64),
+        color_grading: Default::default(),
+        invert_culling: false,
+    };
+    let caching = world.spawn((extracted_view(), UiCachedSurfaces)).id();
+    let camera = world
+        .spawn((
+            extracted_view(),
+            UiCameraView(caching),
+            UiShaderVariants::FULL,
+        ))
+        .id();
+    // Another surface was replayed through this render entity last frame.
+    let render_entity = world
+        .spawn(CachedDraw {
+            key: CacheKey {
+                entity: entity(1),
+                view: view(0),
+            },
+            pipeline: CachedRenderPipelineId::INVALID,
+            reuse: true,
+        })
+        .id();
+    world.insert_resource(ExtractedSurfaces {
+        nodes: vec![ExtractedSurface {
+            shader: SurfaceShader::Full,
+            size: Vec2::splat(16.),
+            paint: 0,
+            paint_range: 0..1,
+            transform: Affine2::IDENTITY,
+            clip: None,
+            camera,
+            entity: entity(2),
+            render_entity,
+            z_order: 0.,
+            hole: None,
+        }],
+        texels: vec![[0; 4]],
+    });
+    world
+        .resource_mut::<ViewSortedRenderPhases<TransparentUi>>()
+        .prepare_for_new_frame(view(0));
+    world.run_system_once(queue_surfaces).unwrap();
+
+    let phases = world.resource::<ViewSortedRenderPhases<TransparentUi>>();
+    let item = &phases.get(&view(0)).unwrap().items[0];
+    assert_eq!(item.entity, (render_entity, entity(2)));
+    // Only `prepare_surfaces` may choose `DrawCachedSurface`, for an item whose `CachedDraw` it wrote.
+    let functions = world.resource::<DrawFunctions<TransparentUi>>().read();
+    assert_eq!(item.draw_function, functions.id::<ReferenceDraw>());
+}
+
 /// Frames of the cache as `prepare_surfaces` and `ui_surface_cache_pass` drive
 /// it, on `wgpu`'s noop backend.
 struct Frames {
@@ -404,27 +513,11 @@ struct Frames {
 
 impl Frames {
     fn new() -> Self {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::NOOP,
-            backend_options: wgpu::BackendOptions {
-                noop: wgpu::NoopBackendOptions { enable: true },
-                ..Default::default()
-            },
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = bevy_tasks::block_on(instance.request_adapter(&Default::default()))
-            .expect("the noop backend always has an adapter");
-        let (device, queue) =
-            bevy_tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                required_limits: adapter.limits(),
-                ..Default::default()
-            }))
-            .expect("the noop backend always has a device");
-        let device = RenderDevice::from(device);
+        let (_, device, queue) = noop_device();
         Self {
             layout: device.create_bind_group_layout(None, &texture_layout().entries),
             device,
-            queue: RenderQueue::new(queue),
+            queue,
             pipeline: RenderPipelineId::new(),
             cache: SurfaceCache::default(),
             pass: true,
