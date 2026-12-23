@@ -1,4 +1,4 @@
-use super::{QueryData, QueryFilter, ReadOnlyQueryData};
+use super::{filter::may_match_rows, QueryData, QueryFilter, ReadOnlyQueryData};
 use crate::{
     archetype::{Archetype, ArchetypeEntity, Archetypes},
     bundle::Bundle,
@@ -259,7 +259,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
         );
         // SAFETY: set_table was called prior, and the caller assures `rows` in range of the table.
         if !unsafe {
-            F::filter_rows(
+            may_match_rows::<F>(
                 &self.query_state.filter_state,
                 &mut self.cursor.filter,
                 rows.clone(),
@@ -2912,7 +2912,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
                     unsafe {
                         F::set_table(&mut self.filter, &query_state.filter_state, table);
                         let rows = 0..table.entity_count();
-                        if !F::filter_rows(&query_state.filter_state, &mut self.filter, rows) {
+                        if !may_match_rows::<F>(&query_state.filter_state, &mut self.filter, rows) {
                             continue;
                         }
                         D::set_table(&mut self.fetch, &query_state.fetch_state, table);

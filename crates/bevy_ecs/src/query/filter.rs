@@ -129,6 +129,22 @@ pub unsafe trait QueryFilter: WorldQuery {
     }
 }
 
+/// [`QueryFilter::filter_rows`] where it can pay for itself. A few rows are cheaper to filter one
+/// by one, and most tables of a world with many archetypes hold only one or two.
+///
+/// # Safety
+///
+/// As for [`QueryFilter::filter_rows`].
+#[inline(always)]
+pub(super) unsafe fn may_match_rows<F: QueryFilter>(
+    state: &F::State,
+    fetch: &mut F::Fetch<'_>,
+    rows: Range<u32>,
+) -> bool {
+    // SAFETY: Upheld by the caller.
+    rows.len() < 8 || unsafe { F::filter_rows(state, fetch, rows) }
+}
+
 /// [`QueryFilter::filter_rows`] for a filter on the change ticks of a table column.
 ///
 /// # Safety
