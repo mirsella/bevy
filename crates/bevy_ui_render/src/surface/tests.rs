@@ -149,6 +149,10 @@ pub(super) fn shader_with_defs(source: &str, antialias: bool, defines: &[&str]) 
             "test_view.wgsl",
         ),
         (
+            "#define_import_path bevy_render::globals\nstruct Globals { time: f32 }",
+            "test_globals.wgsl",
+        ),
+        (
             include_str!("../../../bevy_render/src/maths.wgsl"),
             "maths.wgsl",
         ),
@@ -177,6 +181,7 @@ pub(super) fn shader_with_defs(source: &str, antialias: bool, defines: &[&str]) 
                 .copied()
                 .chain(antialias.then_some("ANTI_ALIAS"))
                 .map(|name| (name.into(), ShaderDefValue::Bool(true)))
+                .chain([("SHADOW_SAMPLES".into(), ShaderDefValue::UInt(4))])
                 .collect(),
             ..Default::default()
         })
@@ -205,6 +210,8 @@ fn ui_shaders_validate_with_and_without_antialiasing() {
             include_str!("../ui.wgsl"),
             &["IMAGE_RECT", "MANUAL_SRGB", "IMAGE_PIXEL_ALIGNED"][..],
         ),
+        (include_str!("../box_shadow.wgsl"), &[][..]),
+        (include_str!("../box_shadow.wgsl"), &["MANUAL_SRGB"][..]),
     ]
     .into_iter()
     .flat_map(|(source, defines)| [false, true].map(move |aa| (source, defines, aa)))

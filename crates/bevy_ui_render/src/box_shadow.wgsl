@@ -16,9 +16,16 @@ struct BoxShadowVertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) point: vec2<f32>,
     @location(1) color: vec4<f32>,
-    @location(2) @interpolate(flat) size: vec2<f32>,
-    @location(3) @interpolate(flat) radius: vec4<f32>,    
-    @location(4) @interpolate(flat) blur: f32,
+    // The rest is the same on every vertex, but not `flat`, which is slow on Adreno 5xx.
+    @location(2) size: vec2<f32>,
+    @location(3) radius: vec4<f32>,    
+    @location(4) blur: f32,
+    // The half size of the middle that no corner reaches, negative if there is none.
+    @location(5) middle: vec2<f32>,
+    // The distance from the middle to the edges.
+    @location(6) margin: f32,
+    // The shadow's alpha at its center.
+    @location(7) center_alpha: f32,
 }
 
 fn gaussian(x: f32, sigma: f32) -> f32 {
@@ -85,10 +92,24 @@ fn vertex(
     var out: BoxShadowVertexOutput;
     out.position = view.clip_from_world * vec4(vertex_position, 1.0);
     out.point = (uv.xy - 0.5) * bounds;
+#ifdef MANUAL_SRGB
+    out.color = vec4(linear_to_gamma_2_2(vertex_color.rgb), vertex_color.a);
+#else
     out.color = vertex_color;
+#endif
     out.size = size;
     out.radius = radius;
-    out.blur = blur;
+    out.blur = max(blur, 0.01);
+    // The blur reaches three deviations, so beyond the corners and that distance from the
+    // edges, only the nearest edge shapes the shadow.
+    let half_size = 0.5 * size;
+    out.margin = max(max(max(radius.x, radius.y), max(radius.z, radius.w)), 3.0 * out.blur);
+    out.middle = half_size - out.margin;
+    if min(out.middle.x, out.middle.y) < 0.0 {
+        out.middle = vec2(-1.0);
+    }
+    out.center_alpha = vertex_color.a
+        * roundedBoxShadow(-half_size, half_size, vec2(0.0), out.blur, radius);
     return out;
 }
 
@@ -96,11 +117,14 @@ fn vertex(
 fn fragment(
     in: BoxShadowVertexOutput,
 ) -> @location(0) vec4<f32> {
-    let g = in.color.a * roundedBoxShadow(-0.5 * in.size, 0.5 * in.size, in.point, max(in.blur, 0.01), in.radius);
-#ifdef MANUAL_SRGB
-    return vec4(linear_to_gamma_2_2(in.color.rgb), g);
-#else
+    let past = max(abs(in.point) - in.middle, vec2(0.0));
+    if in.middle.x >= 0.0 && min(past.x, past.y) <= 0.0 {
+        // The middle, or beside a straight edge: a blurred line instead of a blurred box.
+        let outside = max(past.x, past.y) - in.margin;
+        let coverage = 0.5 - 0.5 * erf(vec2(outside * (sqrt(0.5) / in.blur))).x;
+        return vec4(in.color.rgb, in.center_alpha * coverage);
+    }
+    let g = in.color.a * roundedBoxShadow(-0.5 * in.size, 0.5 * in.size, in.point, in.blur, in.radius);
     return vec4(in.color.rgb, g);
-#endif
 }
 
