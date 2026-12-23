@@ -274,6 +274,7 @@ impl Table {
     }
 
     /// Get the added ticks of the column matching `component_id` as a slice.
+    #[inline]
     pub fn get_added_ticks_slice_for(
         &self,
         component_id: ComponentId,
@@ -284,6 +285,7 @@ impl Table {
     }
 
     /// Get the changed ticks of the column matching `component_id` as a slice.
+    #[inline]
     pub fn get_changed_ticks_slice_for(
         &self,
         component_id: ComponentId,
