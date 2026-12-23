@@ -44,7 +44,8 @@ use Direction::{Incoming, Outgoing};
 /// Resource that stores [`Schedule`]s mapped to [`ScheduleLabel`]s excluding the current running [`Schedule`].
 #[derive(Default, Resource)]
 pub struct Schedules {
-    inner: HashMap<InternedScheduleLabel, Schedule>,
+    /// Boxed, because every run takes its schedule out and puts it back.
+    inner: HashMap<InternedScheduleLabel, Box<Schedule>>,
     /// List of [`ComponentId`]s to ignore when reporting system order ambiguity conflicts
     pub ignored_scheduling_ambiguities: BTreeSet<ComponentId>,
     /// Set of schedule labels that have been removed to execute in [`World::try_schedule_scope`].
@@ -67,14 +68,16 @@ impl Schedules {
     pub fn insert(&mut self, schedule: Schedule) -> Option<Schedule> {
         self.temporarily_removed.remove(&schedule.label);
         // error if above is true
-        self.inner.insert(schedule.label, schedule)
+        self.inner
+            .insert(schedule.label, Box::new(schedule))
+            .map(|old| *old)
     }
 
     /// Inserts a labeled schedule into the map.
     ///
     /// If the map already had an entry for `label`, `schedule` is inserted,
     /// and the old schedule is returned. Otherwise, `None` is returned.
-    pub fn reinsert(&mut self, schedule: Schedule) -> Option<Schedule> {
+    pub fn reinsert(&mut self, schedule: Box<Schedule>) -> Option<Box<Schedule>> {
         self.temporarily_removed.remove(&schedule.label);
         // error if above false
         self.inner.insert(schedule.label, schedule)
@@ -82,11 +85,11 @@ impl Schedules {
 
     /// Removes the schedule corresponding to the `label` from the map, returning it if it existed.
     pub fn remove(&mut self, label: impl ScheduleLabel) -> Option<Schedule> {
-        self.inner.remove(&label.intern())
+        self.inner.remove(&label.intern()).map(|schedule| *schedule)
     }
 
     /// Removes the schedule corresponding to the `label` from the map, returning it if it existed, tracks.
-    pub fn remove_temporarily(&mut self, label: impl ScheduleLabel) -> Option<Schedule> {
+    pub fn remove_temporarily(&mut self, label: impl ScheduleLabel) -> Option<Box<Schedule>> {
         let label = label.intern();
         let k = self.inner.remove(&label);
         if k.is_some() {
@@ -104,7 +107,9 @@ impl Schedules {
         &mut self,
         label: impl ScheduleLabel,
     ) -> Option<(InternedScheduleLabel, Schedule)> {
-        self.inner.remove_entry(&label.intern())
+        self.inner
+            .remove_entry(&label.intern())
+            .map(|(label, schedule)| (label, *schedule))
     }
 
     /// Gets a set of temporarily removed schedules
@@ -124,32 +129,34 @@ impl Schedules {
 
     /// Returns a reference to the schedule associated with `label`, if it exists.
     pub fn get(&self, label: impl ScheduleLabel) -> Option<&Schedule> {
-        self.inner.get(&label.intern())
+        self.inner.get(&label.intern()).map(|schedule| &**schedule)
     }
 
     /// Returns a mutable reference to the schedule associated with `label`, if it exists.
     pub fn get_mut(&mut self, label: impl ScheduleLabel) -> Option<&mut Schedule> {
-        self.inner.get_mut(&label.intern())
+        self.inner
+            .get_mut(&label.intern())
+            .map(|schedule| &mut **schedule)
     }
 
     /// Returns a mutable reference to the schedules associated with `label`, creating one if it doesn't already exist.
     pub fn entry(&mut self, label: impl ScheduleLabel) -> &mut Schedule {
         self.inner
             .entry(label.intern())
-            .or_insert_with(|| Schedule::new(label))
+            .or_insert_with(|| Box::new(Schedule::new(label)))
     }
 
     /// Returns an iterator over all schedules. Iteration order is undefined.
     pub fn iter(&self) -> impl Iterator<Item = (&dyn ScheduleLabel, &Schedule)> {
         self.inner
             .iter()
-            .map(|(label, schedule)| (&**label, schedule))
+            .map(|(label, schedule)| (&**label, &**schedule))
     }
     /// Returns an iterator over mutable references to all schedules. Iteration order is undefined.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&dyn ScheduleLabel, &mut Schedule)> {
         self.inner
             .iter_mut()
-            .map(|(label, schedule)| (&**label, schedule))
+            .map(|(label, schedule)| (&**label, &mut **schedule))
     }
 
     /// Iterates the change ticks of all systems in all stored schedules and clamps any older than
