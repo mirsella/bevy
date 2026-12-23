@@ -465,10 +465,8 @@ impl<'w> UnsafeWorldCell<'w> {
     /// - no mutable reference to the resource exists at the same time
     #[inline]
     pub unsafe fn get_resource_by_id(self, component_id: ComponentId) -> Option<Ptr<'w>> {
-        // SAFETY: We have permission to access the resource of `component_id`.
-        let entity = unsafe { self.resource_entities() }.get(component_id)?;
-        let entity_cell = self.get_entity(entity).ok()?;
-        entity_cell.get_by_id(component_id)
+        // SAFETY: Upheld by caller
+        unsafe { self.get_resource_with_ticks(component_id) }.map(|(value, _)| value)
     }
 
     /// Gets a reference to a non-send resource of the given type if it exists.
@@ -574,10 +572,23 @@ impl<'w> UnsafeWorldCell<'w> {
         component_id: ComponentId,
     ) -> Option<MutUntyped<'w>> {
         self.assert_allows_mutable_access();
-        // SAFETY: We have permission to access the resource of `component_id`.
-        let entity = unsafe { self.resource_entities() }.get(component_id)?;
-        let entity_cell = self.get_entity(entity).ok()?;
-        entity_cell.get_mut_by_id(component_id).ok()
+        if !self.components().get_info(component_id)?.mutable() {
+            return None;
+        }
+        // SAFETY: Upheld by caller
+        let (value, cells) = unsafe { self.get_resource_with_ticks(component_id) }?;
+        Some(MutUntyped {
+            // SAFETY: The caller ensures that no other reference to the resource exists.
+            value: unsafe { value.assert_unique() },
+            // SAFETY: The caller ensures that no other reference to the resource exists.
+            ticks: unsafe {
+                ComponentTicksMut::from_tick_cells(
+                    cells,
+                    self.last_change_tick(),
+                    self.change_tick(),
+                )
+            },
+        })
     }
 
     /// # Safety
@@ -700,16 +711,27 @@ impl<'w> UnsafeWorldCell<'w> {
         self,
         component_id: ComponentId,
     ) -> Option<(Ptr<'w>, ComponentTickCells<'w>)> {
+        // SAFETY: The caller ensures the access and the absence of conflicting borrows.
+        if let Some(sparse_set) = unsafe { self.fetch_sparse_set(component_id) } {
+            return sparse_set.get_resource_with_ticks();
+        }
+        // SAFETY: Upheld by caller
+        unsafe { self.get_table_resource_with_ticks(component_id) }
+    }
+
+    /// Does the work of [`Self::get_resource_with_ticks`] for the rare resources that are registered
+    /// with [`StorageType::Table`].
+    ///
+    /// # Safety
+    /// The same as for [`Self::get_resource_with_ticks`].
+    #[inline(never)]
+    unsafe fn get_table_resource_with_ticks(
+        self,
+        component_id: ComponentId,
+    ) -> Option<(Ptr<'w>, ComponentTickCells<'w>)> {
         // SAFETY: We have permission to access the resource of `component_id`.
         let entity = unsafe { self.resource_entities() }.get(component_id)?;
         let location = self.get_entity(entity).ok()?.location();
-        // `Storages::prepare_component` creates a sparse set only for a component whose descriptor
-        // stores it in sparse sets, so finding one tells where the value lives without reading the
-        // descriptor. Resources are stored in sparse sets unless registered otherwise.
-        // SAFETY: The caller ensures the access and the absence of conflicting borrows above.
-        if let Some(sparse_set) = unsafe { self.fetch_sparse_set(component_id) } {
-            return sparse_set.get_with_ticks(entity);
-        }
         let storage_type = self.components().get_info(component_id)?.storage_type();
         // SAFETY:
         // - caller ensures there is no `&mut World`
@@ -717,6 +739,32 @@ impl<'w> UnsafeWorldCell<'w> {
         // - caller ensures that we have permission to access this resource
         // - storage_type and location are valid
         get_component_and_ticks(self, component_id, storage_type, entity, location)
+    }
+
+    /// Makes lookups of the resource `component_id` return the value of `entity`, or none.
+    ///
+    /// # Safety
+    /// The [`UnsafeWorldCell`] must have exclusive access to the world, and no reference into its
+    /// sparse sets may exist.
+    pub(crate) unsafe fn set_resource_entity(
+        self,
+        component_id: ComponentId,
+        entity: Option<Entity>,
+    ) {
+        self.assert_allows_mutable_access();
+        let info = self.components().get_info(component_id);
+        // SAFETY: The caller ensures exclusive access. Nothing looks at the world through `self`
+        // while this borrow lives.
+        let storages = unsafe { &mut (*self.ptr).storages };
+        // The entity can be named before its first value is inserted, which would create the set.
+        if let Some(info) = info {
+            storages.prepare_component(info);
+        }
+        if let Some(sparse_set) = storages.sparse_sets.get_mut(component_id) {
+            sparse_set.set_resource_entity(entity);
+        }
+        // SAFETY: The caller ensures exclusive access.
+        unsafe { self.resource_entities().set(component_id, entity) };
     }
 
     // Shorthand helper function for getting the data and change ticks for a resource.

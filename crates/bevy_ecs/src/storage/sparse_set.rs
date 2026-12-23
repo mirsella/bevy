@@ -165,6 +165,13 @@ pub struct ComponentSparseSet {
     #[cfg(debug_assertions)]
     entities: Vec<Entity>,
     sparse: SparseArray<EntityIndex, TableRow>,
+    /// The entity whose value resource lookups return. Follows [`ResourceEntities`], and is `None`
+    /// for components that are not resources.
+    ///
+    /// [`ResourceEntities`]: crate::resource::ResourceEntities
+    resource_entity: Option<Entity>,
+    /// The row of `resource_entity`, or `None` while it has no value here.
+    resource_row: Option<TableRow>,
 }
 
 impl ComponentSparseSet {
@@ -176,6 +183,8 @@ impl ComponentSparseSet {
             dense: Column::with_capacity(component_info, entities.capacity()),
             entities,
             sparse: Default::default(),
+            resource_entity: None,
+            resource_row: None,
         }
     }
 
@@ -185,6 +194,7 @@ impl ComponentSparseSet {
         unsafe { self.dense.clear(self.len()) };
         self.entities.clear();
         self.sparse.clear();
+        self.resource_row = None;
     }
 
     /// Returns the number of component values in the sparse set.
@@ -249,6 +259,9 @@ impl ComponentSparseSet {
             let table_row = unsafe { TableRow::new(NonMaxU32::new_unchecked(dense_index as u32)) };
             self.dense.initialize(table_row, value, change_tick, caller);
             self.sparse.insert(entity.index(), table_row);
+            if self.resource_entity == Some(entity) {
+                self.resource_row = Some(table_row);
+            }
 
             core::mem::forget(_guard);
         }
@@ -284,6 +297,31 @@ impl ComponentSparseSet {
         })
     }
 
+    /// Sets the entity whose value resource lookups return.
+    pub(crate) fn set_resource_entity(&mut self, entity: Option<Entity>) {
+        self.resource_entity = entity;
+        self.resource_row = entity.and_then(|entity| self.sparse.get(entity.index()).copied());
+    }
+
+    /// Keeps `resource_row` right when the value in the `last` row moves to the `removed` one.
+    fn update_resource_row(&mut self, removed: TableRow, last: usize) {
+        if self.resource_row == Some(removed) {
+            self.resource_row = None;
+        } else if self.resource_row.is_some_and(|row| row.index() == last) {
+            self.resource_row = Some(removed);
+        }
+    }
+
+    /// Returns references to the resource's value and its added and changed ticks.
+    ///
+    /// Returns `None` if this component is not a resource, or if the resource has no value.
+    #[inline]
+    pub(crate) fn get_resource_with_ticks(&self) -> Option<(Ptr<'_>, ComponentTickCells<'_>)> {
+        let row = self.resource_row?;
+        // SAFETY: `resource_row` is updated whenever a row is added, moved or removed, so it exists.
+        Some(unsafe { self.get_row_with_ticks(row) })
+    }
+
     /// Returns references to the entity's component value and its added and changed ticks.
     ///
     /// Returns `None` if `entity` does not have a component in the sparse set.
@@ -293,15 +331,25 @@ impl ComponentSparseSet {
         #[cfg(debug_assertions)]
         assert_eq!(entity, self.entities[dense_index.index()]);
         // SAFETY: if the sparse index points to something in the dense vec, it exists
+        Some(unsafe { self.get_row_with_ticks(dense_index) })
+    }
+
+    /// Returns references to the component value in `row` and its added and changed ticks.
+    ///
+    /// # Safety
+    /// `row` must be in bounds.
+    #[inline]
+    unsafe fn get_row_with_ticks(&self, row: TableRow) -> (Ptr<'_>, ComponentTickCells<'_>) {
+        // SAFETY: Upheld by caller
         unsafe {
-            Some((
-                self.dense.get_data_unchecked(dense_index),
+            (
+                self.dense.get_data_unchecked(row),
                 ComponentTickCells {
-                    added: self.dense.get_added_tick_unchecked(dense_index),
-                    changed: self.dense.get_changed_tick_unchecked(dense_index),
-                    changed_by: self.dense.get_changed_by_unchecked(dense_index),
+                    added: self.dense.get_added_tick_unchecked(row),
+                    changed: self.dense.get_changed_tick_unchecked(row),
+                    changed_by: self.dense.get_changed_by_unchecked(row),
                 },
-            ))
+            )
         }
     }
 
@@ -373,6 +421,7 @@ impl ComponentSparseSet {
             #[cfg(debug_assertions)]
             assert_eq!(entity, self.entities[dense_index.index()]);
             let last = self.entities.len() - 1;
+            self.update_resource_row(dense_index, last);
             if dense_index.index() >= last {
                 #[cfg(debug_assertions)]
                 assert_eq!(dense_index.index(), last);
@@ -425,6 +474,7 @@ impl ComponentSparseSet {
                 #[cfg(debug_assertions)]
                 assert_eq!(entity, self.entities[dense_index.index()]);
                 let last = self.entities.len() - 1;
+                self.update_resource_row(dense_index, last);
                 if dense_index.index() >= last {
                     #[cfg(debug_assertions)]
                     assert_eq!(dense_index.index(), last);

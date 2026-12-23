@@ -106,6 +106,21 @@ impl ResourceEntities {
         self.deref().get(id).copied()
     }
 
+    /// Sets the entity holding the resource `id`.
+    ///
+    /// # Safety
+    /// No reference into the map may exist.
+    pub(crate) unsafe fn set(&self, id: ComponentId, entity: Option<Entity>) {
+        // SAFETY: The caller ensures that there are no other references. We only expose
+        // `&ResourceEntities` to code with access to a resource (such as `&World`), and that would
+        // conflict with the `DeferredWorld` passed to the resource hooks.
+        let entities = unsafe { &mut *self.0.get() };
+        match entity {
+            Some(entity) => entities.insert(id, entity),
+            None => _ = entities.remove(id),
+        }
+    }
+
     #[inline]
     fn deref(&self) -> &SparseArray<ComponentId, Entity> {
         // SAFETY: There are no other mutable references to the map.
@@ -172,12 +187,13 @@ impl IsResource {
                 Inserting on a different entity, when one already exists, causes the new value to be removed.", name);
             }
         } else {
-            // SAFETY: We have exclusive world access (as long as we don't make structural changes).
-            let cache = unsafe { world.as_unsafe_world_cell().resource_entities() };
-            // SAFETY: There are no shared references to the map.
-            // We only expose `&ResourceCache` to code with access to a resource (such as `&World`),
-            // and that would conflict with the `DeferredWorld` passed to the resource hook.
-            unsafe { &mut *cache.0.get() }.insert(resource_component_id, context.entity);
+            // SAFETY: We have exclusive world access (as long as we don't make structural changes),
+            // and no reference into the sparse sets is alive.
+            unsafe {
+                world
+                    .as_unsafe_world_cell()
+                    .set_resource_entity(resource_component_id, Some(context.entity));
+            }
         }
     }
 
@@ -191,12 +207,13 @@ impl IsResource {
         if let Some(resource_entity) = world.resource_entities.get(resource_component_id)
             && resource_entity == context.entity
         {
-            // SAFETY: We have exclusive world access (as long as we don't make structural changes).
-            let cache = unsafe { world.as_unsafe_world_cell().resource_entities() };
-            // SAFETY: There are no shared references to the map.
-            // We only expose `&ResourceCache` to code with access to a resource (such as `&World`),
-            // and that would conflict with the `DeferredWorld` passed to the resource hook.
-            unsafe { &mut *cache.0.get() }.remove(resource_component_id);
+            // SAFETY: We have exclusive world access (as long as we don't make structural changes),
+            // and no reference into the sparse sets is alive.
+            unsafe {
+                world
+                    .as_unsafe_world_cell()
+                    .set_resource_entity(resource_component_id, None);
+            }
 
             world
                 .commands()
@@ -218,16 +235,19 @@ mod tests {
     use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     use crate::{
-        change_detection::MaybeLocation,
+        change_detection::{MaybeLocation, Mut},
+        component::ComponentId,
         entity::Entity,
+        error::{ignore, FallbackErrorHandler},
         lifecycle::HookContext,
-        ptr::OwningPtr,
+        ptr::{OwningPtr, UnsafeCellDeref},
         resource::{IsResource, Resource},
         world::{DeferredWorld, World},
     };
     use alloc::vec::Vec;
     use bevy_ecs_macros::Component;
     use bevy_platform::prelude::String;
+    use rand::{rngs::StdRng, RngExt, SeedableRng};
 
     #[test]
     fn unique_resource_entities() {
@@ -330,6 +350,89 @@ mod tests {
         assert!(world.entity(id).get::<IsResource>().is_none());
         assert!(world.entity(second_entity).get::<TestResource>().is_some());
         assert!(world.entity(second_entity).get::<IsResource>().is_some());
+    }
+
+    #[test]
+    fn lookups_follow_the_resource_through_random_edits() {
+        #[derive(Resource)]
+        struct Value(u32);
+
+        #[derive(Resource)]
+        struct Other;
+
+        /// A component in table storage, made a resource by hand.
+        #[derive(Component)]
+        struct InTable;
+
+        /// Compares a lookup with the value and ticks found on the resource's entity.
+        fn check(world: &World, id: ComponentId) {
+            let expected = world.resource_entities().get(id).and_then(|entity| {
+                let entity = world.get_entity(entity).ok()?;
+                let ticks = entity.get_change_ticks_by_id(id)?;
+                Some((
+                    entity.get_by_id(id).ok()?.as_ptr(),
+                    ticks.added,
+                    ticks.changed,
+                ))
+            });
+            let cell = world.as_unsafe_world_cell_readonly();
+            // SAFETY: Nothing else accesses the world.
+            let found = unsafe {
+                cell.get_resource_with_ticks(id).map(|(value, ticks)| {
+                    (value.as_ptr(), ticks.added.read(), ticks.changed.read())
+                })
+            };
+            assert_eq!(found, expected);
+        }
+
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut world = World::new();
+        // A despawned resource entity asks to have its value removed, too late.
+        world.insert_resource(FallbackErrorHandler(ignore));
+        let value = world.register_component::<Value>();
+        let in_table = world.register_component::<InTable>();
+        let mut spawned = Vec::new();
+        for i in 0..if cfg!(miri) { 100 } else { 5000 } {
+            world.increment_change_tick();
+            match rng.random_range(0..12) {
+                0 | 1 => world.insert_resource(Value(i)),
+                2 => drop(world.remove_resource::<Value>()),
+                // The values on these entities are not the resource, unless there was none.
+                3 => spawned.push(world.spawn(Value(i)).id()),
+                4 | 5 => spawned.push(world.spawn((Other, Value(i))).id()),
+                6 | 7 if !spawned.is_empty() => {
+                    let entity = spawned.swap_remove(rng.random_range(0..spawned.len()));
+                    world.despawn(entity);
+                }
+                8 => {
+                    if let Some(entity) = world.resource_entities().get(value) {
+                        world.entity_mut(entity).remove::<IsResource>();
+                    }
+                }
+                // Names the resource entity before it has a value.
+                9 => spawned.push(world.spawn(IsResource::new(value)).id()),
+                10 => {
+                    world.try_resource_scope(|world, mut resource: Mut<Value>| {
+                        resource.0 += 1;
+                        assert!(!world.contains_resource::<Value>());
+                        check(world, value);
+                    });
+                }
+                _ => {
+                    let entity = world.spawn((IsResource::new(in_table), InTable)).id();
+                    check(&world, in_table);
+                    assert!(world.get_resource_by_id(in_table).is_some());
+                    world.despawn(entity);
+                }
+            }
+            world.flush();
+            check(&world, value);
+            check(&world, in_table);
+        }
+
+        world.insert_resource(Value(0));
+        world.clear_entities();
+        assert!(world.get_resource::<Value>().is_none());
     }
 
     #[test]
