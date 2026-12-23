@@ -7,7 +7,7 @@ use bevy_ecs::{
         SingleThreadedExecutor, SystemSet,
     },
     system::Local,
-    world::{Mut, World},
+    world::World,
 };
 
 /// The schedule that contains the app logic that is evaluated each tick of [`App::update()`].
@@ -289,19 +289,21 @@ impl Main {
     /// A system that runs the "main schedule"
     pub fn run_main(world: &mut World, mut run_at_least_once: Local<bool>) {
         if !*run_at_least_once {
-            world.resource_scope(|world, order: Mut<MainScheduleOrder>| {
-                for &label in &order.startup_labels {
-                    let _ = world.try_run_schedule(label);
-                }
-            });
+            run_in_order(world, |order: &MainScheduleOrder| &order.startup_labels);
             *run_at_least_once = true;
         }
 
-        world.resource_scope(|world, order: Mut<MainScheduleOrder>| {
-            for &label in &order.labels {
-                let _ = world.try_run_schedule(label);
-            }
-        });
+        run_in_order(world, |order: &MainScheduleOrder| &order.labels);
+    }
+}
+
+/// Runs the schedules listed in the resource `R`. The list stays in the world, because taking a
+/// resource out and putting it back each frame costs more than looking it up for every schedule.
+fn run_in_order<R: Resource>(world: &mut World, labels: fn(&R) -> &[InternedScheduleLabel]) {
+    let mut next = 0;
+    while let Some(&label) = labels(world.resource()).get(next) {
+        let _ = world.try_run_schedule(label);
+        next += 1;
     }
 }
 
@@ -391,11 +393,7 @@ impl FixedMainScheduleOrder {
 impl FixedMain {
     /// A system that runs the fixed timestep's "main schedule"
     pub fn run_fixed_main(world: &mut World) {
-        world.resource_scope(|world, order: Mut<FixedMainScheduleOrder>| {
-            for &label in &order.labels {
-                let _ = world.try_run_schedule(label);
-            }
-        });
+        run_in_order(world, |order: &FixedMainScheduleOrder| &order.labels);
     }
 }
 
