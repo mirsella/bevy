@@ -25,6 +25,7 @@ use bevy_tasks::Task;
 use bevy_utils::default;
 use core::{future::Future, mem};
 use std::sync::{Mutex, PoisonError};
+pub use wgpu::PipelineCache as DriverPipelineCache;
 use wgpu::{PipelineCompilationOptions, VertexBufferLayout as RawVertexBufferLayout};
 
 /// A pipeline defining the data layout and shader logic for a specific GPU task.
@@ -241,6 +242,7 @@ pub struct PipelineCache {
     pub(crate) synchronous_pipeline_compilation: bool,
     /// If `true`, the shader cache needs to be repopulated from the main world's `Assets<Shader>`.
     needs_shader_reload: bool,
+    driver_cache: Option<DriverPipelineCache>,
 }
 
 impl PipelineCache {
@@ -293,7 +295,42 @@ impl PipelineCache {
             global_shader_defs,
             synchronous_pipeline_compilation,
             needs_shader_reload: true,
+            driver_cache: None,
         }
+    }
+
+    /// Lets the driver reuse the compiled pipelines in `saved`, and collect the ones it compiles
+    /// from now on. Save [`get_data`](DriverPipelineCache::get_data) for the next run where the
+    /// driver keeps nothing between runs itself, as Vulkan on Android. `saved` from another driver
+    /// version is ignored, but from another device it is an error. Returns `None` where the
+    /// backend has no such cache.
+    ///
+    /// # Safety
+    ///
+    /// `saved` must be unchanged data from [`get_data`](DriverPipelineCache::get_data).
+    pub unsafe fn enable_driver_cache(
+        &mut self,
+        saved: Option<&[u8]>,
+    ) -> Option<DriverPipelineCache> {
+        if !self
+            .device
+            .features()
+            .contains(wgpu::Features::PIPELINE_CACHE)
+        {
+            return None;
+        }
+        // SAFETY: the caller promises that `saved` came from `get_data`.
+        let cache = unsafe {
+            self.device
+                .wgpu_device()
+                .create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: None,
+                    data: saved,
+                    fallback: true,
+                })
+        };
+        self.driver_cache = Some(cache.clone());
+        Some(cache)
     }
 
     /// Get the state of a cached render pipeline.
@@ -503,6 +540,7 @@ impl PipelineCache {
         }
         let device = self.device.clone();
         let shader_cache = self.shader_cache.clone();
+        let driver_cache = self.driver_cache.clone();
         let layout_cache = self.layout_cache.clone();
         let mut bindgroup_layout_cache = self.bindgroup_layout_cache.lock().unwrap();
         let bind_group_layout = descriptor
@@ -593,7 +631,7 @@ impl PipelineCache {
                             // TODO: Should this be the same as the vertex compilation options?
                             compilation_options,
                         }),
-                    cache: None,
+                    cache: driver_cache.as_ref(),
                 };
 
                 Ok(Pipeline::RenderPipeline(
@@ -611,6 +649,7 @@ impl PipelineCache {
     ) -> CachedPipelineState {
         let device = self.device.clone();
         let shader_cache = self.shader_cache.clone();
+        let driver_cache = self.driver_cache.clone();
         let layout_cache = self.layout_cache.clone();
         let mut bindgroup_layout_cache = self.bindgroup_layout_cache.lock().unwrap();
         let bind_group_layout = descriptor
@@ -651,7 +690,7 @@ impl PipelineCache {
                         zero_initialize_workgroup_memory: descriptor
                             .zero_initialize_workgroup_memory,
                     },
-                    cache: None,
+                    cache: driver_cache.as_ref(),
                 };
 
                 Ok(Pipeline::ComputePipeline(
