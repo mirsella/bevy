@@ -1186,7 +1186,7 @@ impl World {
         unsafe {
             let archetype = self.archetypes.empty_mut();
             // PERF: consider avoiding allocating entities in the empty archetype unless needed
-            let table_row = self.storages.tables[archetype.table_id()].allocate(entity);
+            let table_row = self.storages.tables.allocate(archetype.table_id(), entity);
             // SAFETY: no components are allocated by archetype.allocate() because the archetype is
             // empty
             let location = archetype.allocate(entity, table_row);

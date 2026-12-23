@@ -101,11 +101,16 @@ impl<'w> BundleSpawner<'w> {
             let archetype = self.archetype.as_mut();
 
             // SAFETY: Mutable references do not alias and will be dropped after this block
-            let (sparse_sets, entities) = {
+            let (occupied_tables, sparse_sets, entities) = {
                 let world = self.world.world_mut();
-                (&mut world.storages.sparse_sets, &mut world.entities)
+                (
+                    &mut world.storages.tables.occupied,
+                    &mut world.storages.sparse_sets,
+                    &mut world.entities,
+                )
             };
             let table_row = table.allocate(entity);
+            occupied_tables.insert(archetype.table_id().as_usize());
             let location = archetype.allocate(entity, table_row);
             bundle_info.write_components(
                 table,

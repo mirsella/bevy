@@ -1763,7 +1763,10 @@ impl<'w> EntityWorldMut<'w> {
             }
             // SAFETY: table rows stored in archetypes always exist
             moved_entity = unsafe {
-                self.world.storages.tables[archetype.table_id()].swap_remove_unchecked(table_row)
+                self.world
+                    .storages
+                    .tables
+                    .swap_remove_unchecked(archetype.table_id(), table_row)
             };
         };
 

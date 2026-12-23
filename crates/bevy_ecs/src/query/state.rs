@@ -89,7 +89,8 @@ pub struct QueryState<D: QueryData, F: QueryFilter = ()> {
     /// the access for a read-only query may include accesses for the original mutable version,
     /// but the `Query` does not have exclusive access to those components.
     pub(crate) component_access: FilteredAccess,
-    // NOTE: we maintain both a bitset and a vec because iterating the vec is faster
+    // NOTE: we maintain both a bitset and a vec. Iterating the vec is faster for a query that isn't dense.
+    // A dense one combines its bitset with the occupied tables instead, see `StorageIds`.
     pub(super) matched_storage_ids: Vec<StorageId>,
     // Represents whether this query iteration is dense or not. When this is true
     // `matched_storage_ids` stores `TableId`s, otherwise it stores `ArchetypeId`s.

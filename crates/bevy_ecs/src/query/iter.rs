@@ -8,7 +8,7 @@ use crate::{
         ArchetypeFilter, ArchetypeQueryData, ContiguousQueryData, DebugCheckedUnwrap,
         IterQueryData, QueryState, SingleEntityQueryData, StorageId,
     },
-    storage::{Table, TableRow, Tables},
+    storage::{Table, TableId, TableRow, Tables},
     world::{
         unsafe_world_cell::UnsafeWorldCell, EntityMut, EntityMutExcept, EntityRef, EntityRefExcept,
         FilteredEntityMut, FilteredEntityRef,
@@ -18,10 +18,11 @@ use alloc::vec::Vec;
 use core::{
     cmp::Ordering,
     fmt::{self, Debug, Formatter},
-    iter::FusedIterator,
+    iter::{self, FusedIterator},
     mem::MaybeUninit,
     ops::Range,
 };
+use fixedbitset::{Block, FixedBitSet};
 use nonmax::NonMaxU32;
 
 /// An [`Iterator`] over query results of a [`Query`](crate::system::Query).
@@ -1070,7 +1071,13 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> Iterator for QueryIter<'w, 's, D,
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let max_size = self.cursor.max_remaining(self.tables, self.archetypes);
+        // SAFETY:
+        // - `tables` and `archetypes` belong to the same world that the cursor was initialized for.
+        // - `query_state` is the state that was passed to `QueryIterationCursor::init`.
+        let max_size = unsafe {
+            self.cursor
+                .max_remaining(self.query_state, self.tables, self.archetypes)
+        };
         let archetype_query = D::IS_ARCHETYPAL && F::IS_ARCHETYPAL;
         let min_size = if archetype_query { max_size } else { 0 };
         (min_size as usize, Some(max_size as usize))
@@ -1088,7 +1095,9 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> Iterator for QueryIter<'w, 's, D,
             accum = func(accum, item);
         }
 
-        for id in self.cursor.storage_id_iter.clone().copied() {
+        let mut storage_ids = self.cursor.storage_ids.clone();
+        // SAFETY: The cursor was initialized with `query_state`, and `tables` are those of its world.
+        while let Some(id) = unsafe { storage_ids.next(self.query_state, self.tables) } {
             // SAFETY:
             // - The range(None) is equivalent to [0, storage.entity_count)
             accum = unsafe { self.fold_over_storage_range(accum, &mut func, id, None) };
@@ -2698,7 +2707,10 @@ impl<'w, 's, D: ReadOnlyQueryData, F: QueryFilter, const K: usize> Iterator
             .iter()
             .enumerate()
             .try_fold(0, |acc, (i, cursor)| {
-                let n = cursor.max_remaining(self.tables, self.archetypes);
+                // SAFETY: Every cursor was initialized with `query_state`, and `tables` and
+                // `archetypes` are those of its world.
+                let n =
+                    unsafe { cursor.max_remaining(self.query_state, self.tables, self.archetypes) };
                 Some(acc + choose(n as usize, K - i)?)
             });
 
@@ -2731,10 +2743,96 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter, const K: usize> Debug
     }
 }
 
+/// Goes through the storages matched by a query, in ascending order.
+#[derive(Clone)]
+enum StorageIds<'s> {
+    /// The archetypes of a query that isn't dense, or the few tables of a dense one.
+    Each(core::slice::Iter<'s, StorageId>),
+    /// The tables of a dense query that matched many. A world gathers tables that are empty most of
+    /// the time, so this takes the ones that are both matched and occupied, a block of ids at a
+    /// time, and never reads the others.
+    Occupied {
+        /// Tables left in the block before `next_block`.
+        block: Block,
+        next_block: usize,
+    },
+}
+
+impl<'s> StorageIds<'s> {
+    /// Up to this many tables, looking at each costs less than looking for the occupied ones.
+    const FEW_TABLES: usize = 8;
+
+    #[inline]
+    fn new<D: QueryData, F: QueryFilter>(query_state: &'s QueryState<D, F>) -> Self {
+        let storage_ids = &query_state.matched_storage_ids;
+        if query_state.is_dense && storage_ids.len() > Self::FEW_TABLES {
+            Self::Occupied {
+                block: 0,
+                next_block: 0,
+            }
+        } else {
+            Self::Each(storage_ids.iter())
+        }
+    }
+
+    /// Returns the next id: of a table if the query is dense, otherwise of an archetype. It exists
+    /// in the world of the query.
+    ///
+    /// # Safety
+    /// `query_state` must be the one given to `new`, and `tables` those of its world.
+    #[inline(always)]
+    unsafe fn next<D: QueryData, F: QueryFilter>(
+        &mut self,
+        query_state: &QueryState<D, F>,
+        tables: &Tables,
+    ) -> Option<StorageId> {
+        match self {
+            Self::Each(storage_ids) => storage_ids.next().copied(),
+            Self::Occupied { block, next_block } => {
+                if *block == 0 {
+                    (*block, *next_block) = next_occupied_block(
+                        &query_state.matched_tables,
+                        &tables.occupied,
+                        *next_block,
+                    )?;
+                }
+                let index =
+                    (*next_block - 1) * Block::BITS as usize + block.trailing_zeros() as usize;
+                // Clears the lowest bit.
+                *block &= *block - 1;
+                Some(StorageId {
+                    table_id: TableId::from_usize(index),
+                })
+            }
+        }
+    }
+}
+
+/// Finds the first block from `start` on with a table that is both matched and occupied, and
+/// returns these tables with the index of the block after it.
+// Not inlined: it runs once per block of tables, and the loops over rows stay small without it.
+#[inline(never)]
+fn next_occupied_block(
+    matched: &FixedBitSet,
+    occupied: &FixedBitSet,
+    start: usize,
+) -> Option<(Block, usize)> {
+    let (matched, occupied) = (matched.as_slice(), occupied.as_slice());
+    let mut index = start;
+    while let (Some(matched), Some(occupied)) = (matched.get(index), occupied.get(index)) {
+        index += 1;
+        let block = matched & occupied;
+        if block != 0 {
+            return Some((block, index));
+        }
+    }
+    None
+}
+
 struct QueryIterationCursor<'w, 's, D: QueryData, F: QueryFilter> {
     // whether the query iteration is dense or not. Mirrors QueryState's `is_dense` field.
     is_dense: bool,
-    storage_id_iter: core::slice::Iter<'s, StorageId>,
+    storage_ids: StorageIds<'s>,
     table_entities: &'w [Entity],
     archetype_entities: &'w [ArchetypeEntity],
     fetch: D::Fetch<'w>,
@@ -2749,7 +2847,7 @@ impl<D: QueryData, F: QueryFilter> Clone for QueryIterationCursor<'_, '_, D, F> 
     fn clone(&self) -> Self {
         Self {
             is_dense: self.is_dense,
-            storage_id_iter: self.storage_id_iter.clone(),
+            storage_ids: self.storage_ids.clone(),
             table_entities: self.table_entities,
             archetype_entities: self.archetype_entities,
             fetch: self.fetch.clone(),
@@ -2771,7 +2869,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
         this_run: Tick,
     ) -> Self {
         QueryIterationCursor {
-            storage_id_iter: [].iter(),
+            storage_ids: StorageIds::Each([].iter()),
             ..Self::init(world, query_state, last_run, this_run)
         }
     }
@@ -2792,7 +2890,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
             filter,
             table_entities: &[],
             archetype_entities: &[],
-            storage_id_iter: query_state.matched_storage_ids.iter(),
+            storage_ids: StorageIds::new(query_state),
             is_dense: query_state.is_dense,
             current_len: 0,
             current_row: 0,
@@ -2806,7 +2904,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
             filter: F::shrink_fetch(self.filter.clone()),
             table_entities: self.table_entities,
             archetype_entities: self.archetype_entities,
-            storage_id_iter: self.storage_id_iter.clone(),
+            storage_ids: self.storage_ids.clone(),
             current_len: self.current_len,
             current_row: self.current_row,
         }
@@ -2866,13 +2964,25 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
     ///
     /// Note that if `D::IS_ARCHETYPAL && F::IS_ARCHETYPAL`, the return value
     /// will be **the exact count of remaining values**.
-    fn max_remaining(&self, tables: &'w Tables, archetypes: &'w Archetypes) -> u32 {
-        let ids = self.storage_id_iter.clone();
+    ///
+    /// # Safety
+    /// - `tables` and `archetypes` must belong to the same world that the [`QueryIterationCursor`]
+    ///   was initialized for.
+    /// - `query_state` must be the same [`QueryState`] that was passed to `init` or `init_empty`.
+    unsafe fn max_remaining(
+        &self,
+        query_state: &'s QueryState<D, F>,
+        tables: &'w Tables,
+        archetypes: &'w Archetypes,
+    ) -> u32 {
+        let mut storage_ids = self.storage_ids.clone();
+        // SAFETY: Upheld by the caller.
+        let ids = iter::from_fn(|| unsafe { storage_ids.next(query_state, tables) });
         let remaining_matched: u32 = if self.is_dense {
-            // SAFETY: The if check ensures that storage_id_iter stores TableIds
+            // SAFETY: The if check ensures that storage_ids gives TableIds
             unsafe { ids.map(|id| tables[id.table_id].entity_count()).sum() }
         } else {
-            // SAFETY: The if check ensures that storage_id_iter stores ArchetypeIds
+            // SAFETY: The if check ensures that storage_ids gives ArchetypeIds
             unsafe { ids.map(|id| archetypes[id.archetype_id].len()).sum() }
         };
         remaining_matched + self.current_len - self.current_row
@@ -2901,7 +3011,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
             loop {
                 // we are on the beginning of the query, or finished processing a table, so skip to the next
                 if self.current_row == self.current_len {
-                    let table_id = self.storage_id_iter.next()?.table_id;
+                    // SAFETY: Upheld by the caller.
+                    let table_id = unsafe { self.storage_ids.next(query_state, tables) }?.table_id;
                     let table = tables.get(table_id).debug_checked_unwrap();
                     if table.is_empty() {
                         continue;
@@ -2949,7 +3060,9 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
         } else {
             loop {
                 if self.current_row == self.current_len {
-                    let archetype_id = self.storage_id_iter.next()?.archetype_id;
+                    // SAFETY: Upheld by the caller.
+                    let archetype_id =
+                        unsafe { self.storage_ids.next(query_state, tables) }?.archetype_id;
                     let archetype = archetypes.get(archetype_id).debug_checked_unwrap();
                     if archetype.is_empty() {
                         continue;
@@ -3052,9 +3165,10 @@ mod tests {
     use crate::batching::BatchingStrategy;
     use crate::component::Component;
     use crate::entity::Entity;
-    use crate::prelude::{Added, Changed, DetectChanges, Or, Ref, With, World};
-    use crate::query::QueryFilter;
+    use crate::prelude::{Added, Changed, DetectChanges, Or, Ref, With, Without, World};
+    use crate::query::{ArchetypeFilter, QueryFilter};
     use bevy_tasks::{ComputeTaskPool, TaskPool};
+    use fixedbitset::Block;
     use rand::{rngs::StdRng, RngExt, SeedableRng};
     use std::sync::Mutex;
 
@@ -3133,6 +3247,88 @@ mod tests {
                 a.is_some_and(|a| a.is_changed()) && b.is_some_and(|b| b.is_changed())
             });
         }
+    }
+
+    #[test]
+    fn dense_queries_visit_every_occupied_table_in_order() {
+        #[derive(Component, Clone)]
+        struct Bit<const N: usize>;
+
+        /// Compares each way to iterate with a walk over all matched tables, empty ones included.
+        fn check<F: ArchetypeFilter>(world: &mut World) {
+            let mut query = world.query_filtered::<Entity, F>();
+            assert!(query.is_dense);
+            let tables = &world.storages().tables;
+            let expected = query
+                .matched_storage_ids
+                .iter()
+                // SAFETY: A dense query stores table ids.
+                .flat_map(|id| tables[unsafe { id.table_id }].entities())
+                .copied()
+                .collect::<Vec<_>>();
+
+            let mut by_next = Vec::new();
+            for entity in query.iter(world) {
+                by_next.push(entity);
+            }
+            assert_eq!(by_next, expected);
+
+            // Folds the rest of a table that `next` has started, then the tables after it.
+            let mut iter = query.iter(world);
+            let mut by_fold = iter.by_ref().take(2).collect::<Vec<_>>();
+            assert_eq!(iter.len(), expected.len() - by_fold.len());
+            iter.for_each(|entity| by_fold.push(entity));
+            assert_eq!(by_fold, expected);
+        }
+
+        fn toggle<const N: usize>(world: &mut World, entity: Entity) {
+            let mut entity = world.entity_mut(entity);
+            if entity.contains::<Bit<N>>() {
+                entity.remove::<Bit<N>>();
+            } else {
+                entity.insert(Bit::<N>);
+            }
+        }
+
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut world = World::new();
+        let mut entities = Vec::new();
+        for _ in 0..if cfg!(miri) { 60 } else { 3000 } {
+            let picked = rng.random_range(0..entities.len().max(1));
+            match rng.random_range(0..12) {
+                _ if entities.is_empty() => entities.extend(world.spawn_batch([A(0.0); 3])),
+                0 => entities.push(world.spawn_empty().id()),
+                1 => entities.push(world.spawn((A(0.0), Bit::<1>)).id()),
+                2 => entities.extend(world.spawn_batch([const { (Bit::<2>, Bit::<4>) }; 2])),
+                // Shares its table with the entities that lack the sparse component.
+                3 => {
+                    world.entity_mut(entities[picked]).insert(Sparse(0));
+                }
+                4 | 5 => {
+                    world.despawn(entities.swap_remove(picked));
+                }
+                6 => toggle::<1>(&mut world, entities[picked]),
+                7 => toggle::<2>(&mut world, entities[picked]),
+                8 => toggle::<3>(&mut world, entities[picked]),
+                9 => toggle::<4>(&mut world, entities[picked]),
+                10 => toggle::<5>(&mut world, entities[picked]),
+                _ => toggle::<6>(&mut world, entities[picked]),
+            }
+
+            let tables = &world.storages().tables;
+            for (id, table) in tables.iter().enumerate() {
+                assert_eq!(tables.occupied.contains(id), !table.is_empty());
+            }
+            check::<()>(&mut world);
+            check::<With<A>>(&mut world);
+            check::<(With<Bit<2>>, Without<Bit<3>>)>(&mut world);
+            check::<Or<(With<Bit<1>>, With<Bit<6>>)>>(&mut world);
+        }
+        // More than one block of ids.
+        assert!(cfg!(miri) || world.storages().tables.len() > Block::BITS as usize);
+
+        world.clear_entities();
+        assert!(world.storages().tables.occupied.is_clear());
     }
 
     #[test]

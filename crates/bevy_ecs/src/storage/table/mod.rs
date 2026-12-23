@@ -15,6 +15,7 @@ use core::{
     ops::{Index, IndexMut},
     panic::Location,
 };
+use fixedbitset::FixedBitSet;
 use nonmax::NonMaxU32;
 mod column;
 
@@ -619,6 +620,8 @@ impl Table {
 pub struct Tables {
     tables: Vec<Table>,
     table_ids: HashMap<Box<[ComponentId]>, TableId>,
+    /// Every table that holds entities, so queries can pass over the others without reading them.
+    pub(crate) occupied: FixedBitSet,
 }
 
 impl Default for Tables {
@@ -627,6 +630,7 @@ impl Default for Tables {
         Tables {
             tables: vec![empty_table],
             table_ids: HashMap::default(),
+            occupied: FixedBitSet::with_capacity(1),
         }
     }
 }
@@ -687,6 +691,7 @@ impl Tables {
         }
 
         let tables = &mut self.tables;
+        let occupied = &mut self.occupied;
         let (_key, value) = self
             .table_ids
             .raw_entry_mut()
@@ -697,6 +702,7 @@ impl Tables {
                     table = table.add_column(components.get_info_unchecked(*component_id));
                 }
                 tables.push(table.build());
+                occupied.grow(tables.len());
                 (component_ids.into(), TableId::from_usize(tables.len() - 1))
             });
 
@@ -713,6 +719,34 @@ impl Tables {
         for table in &mut self.tables {
             table.clear();
         }
+        self.occupied.clear();
+    }
+
+    /// Allocates a row for `entity` in the table `id`.
+    ///
+    /// # Safety
+    /// The allocated row must be written to immediately with valid values in each column
+    pub(crate) unsafe fn allocate(&mut self, id: TableId, entity: Entity) -> TableRow {
+        self.occupied.insert(id.as_usize());
+        // SAFETY: Upheld by the caller.
+        unsafe { self[id].allocate(entity) }
+    }
+
+    /// Removes the entity at `row` from the table `id` and returns the entity swapped in to
+    /// replace it (if an entity was swapped in)
+    ///
+    /// # Safety
+    /// `row` must be in-bounds for the table `id`
+    pub(crate) unsafe fn swap_remove_unchecked(
+        &mut self,
+        id: TableId,
+        row: TableRow,
+    ) -> Option<Entity> {
+        let table = &mut self.tables[id.as_usize()];
+        // SAFETY: Upheld by the caller.
+        let swapped_entity = unsafe { table.swap_remove_unchecked(row) };
+        self.occupied.set(id.as_usize(), !table.is_empty());
+        swapped_entity
     }
 
     pub(crate) fn check_change_ticks(&mut self, check: CheckChangeTicks) {
@@ -769,6 +803,8 @@ impl Tables {
         // - All pre-existing columns will be written to immediately.
         // - The caller ensures that all new columns will be written to immediately.
         let dst_row = unsafe { dst_table.allocate(src_table.entities.swap_remove(row.index())) };
+        self.occupied.set(old_table_id.as_usize(), last_index != 0);
+        self.occupied.insert(new_table_id.as_usize());
 
         let mut dst_iter = dst_table.columns.iter_mut().peekable();
 
