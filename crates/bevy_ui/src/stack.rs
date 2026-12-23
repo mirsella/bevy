@@ -95,7 +95,10 @@ pub fn ui_stack_system(
     >,
     ui_children: UiChildren,
     zindex_query: Query<Option<&ZIndex>, (With<ComputedStackIndex>, Without<GlobalZIndex>)>,
-    mut update_query: Query<&mut ComputedStackIndex>,
+    mut stack_indices: ParamSet<(
+        Query<(), Changed<ComputedStackIndex>>,
+        Query<&mut ComputedStackIndex>,
+    )>,
     mut changes: UiStackChanges,
 ) {
     visited_root_nodes.clear();
@@ -137,7 +140,7 @@ pub fn ui_stack_system(
         || !changes.removed_index.is_empty()
         || ui_stack.is_changed()
         || *changes.roots != *root_nodes
-        || update_query.iter_mut().any(|index| index.is_changed());
+        || !stack_indices.p0().is_empty();
     changes.removed_nodes.clear();
     changes.removed_children.clear();
     changes.removed_parents.clear();
@@ -172,6 +175,7 @@ pub fn ui_stack_system(
         ui_stack.partition.push(start..end);
     }
 
+    let mut update_query = stack_indices.p1();
     for (i, entity) in ui_stack.uinodes.iter().enumerate() {
         if let Ok(mut stack_index) = update_query.get_mut(*entity) {
             stack_index.set_if_neq(ComputedStackIndex(i as u32));
