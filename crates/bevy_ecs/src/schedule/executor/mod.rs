@@ -294,8 +294,9 @@ mod __rust_begin_short_backtrace {
         system: &mut dyn ReadOnlySystem<In = (), Out = O>,
         world: &mut World,
     ) -> Result<O, RunSystemError> {
+        // A condition only answers, so like in `readonly_run_unsafe` its buffers are not applied.
         // Call `black_box` to prevent this frame from being tail-call optimized away
-        black_box(system.run((), world))
+        black_box(system.run_without_applying_deferred((), world))
     }
 }
 

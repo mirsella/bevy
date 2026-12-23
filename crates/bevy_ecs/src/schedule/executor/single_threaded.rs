@@ -91,6 +91,17 @@ impl SystemExecutor for SingleThreadedExecutor {
         self.skipped_systems = FixedBitSet::with_capacity(sys_count);
         self.unapplied_systems = FixedBitSet::with_capacity(sys_count);
         self.plan = Plan::new(schedule);
+
+        let of_systems = schedule.system_conditions.iter().flatten();
+        let of_sets = schedule.set_conditions.iter().flatten();
+        for ConditionWithAccess { condition, .. } in of_systems.chain(of_sets) {
+            if condition.has_deferred() {
+                log::error!(
+                    "Run condition `{}` queues commands, which are never applied",
+                    condition.name()
+                );
+            }
+        }
     }
 
     fn run(
