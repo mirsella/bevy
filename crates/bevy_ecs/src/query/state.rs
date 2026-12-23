@@ -592,13 +592,16 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             // Otherwise a few new archetypes are cheaper to check directly than rescanning every
             // archetype of a common component each time the world gains one.
             if potential.len() <= new_archetypes.len() {
-                for archetype_id in potential {
+                // The index is a hash map. Keep archetype order, which decides iteration order.
+                let mut potential: Vec<_> = potential
                     // exclude archetypes that have already been processed
-                    if archetype_id < &old_generation.0 {
-                        continue;
-                    }
+                    .filter(|&&archetype_id| archetype_id >= old_generation.0)
+                    .copied()
+                    .collect();
+                potential.sort_unstable();
+                for archetype_id in potential {
                     // SAFETY: get_potential_archetypes only returns archetype ids that are valid for the world
-                    let archetype = &archetypes[*archetype_id];
+                    let archetype = &archetypes[archetype_id];
                     // SAFETY: The validate_world call ensures that the world is the same the QueryState
                     // was initialized from.
                     unsafe {
