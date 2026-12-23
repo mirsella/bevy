@@ -1219,11 +1219,14 @@ fn record_retained_geometry<'w>(
         return false;
     };
     if phase.items.len() != draws.len()
-        || !phase.items.iter().all(|item| item.batch_range().len() == 1)
+        || !phase
+            .items
+            .values()
+            .all(|item| item.batch_range().len() == 1)
         || !draws.iter().all(|entity| {
             phase
                 .items
-                .iter()
+                .values()
                 .filter(|item| item.main_entity().id() == *entity)
                 .count()
                 == 1
@@ -1235,7 +1238,7 @@ fn record_retained_geometry<'w>(
     let mut complete = true;
     let mut functions = world.resource::<DrawFunctions<SrgbTransparent2d>>().write();
     functions.prepare(world);
-    for item in phase.items.iter() {
+    for item in phase.items.values() {
         let before = render_pass.direct_draws();
         if let Err(err) =
             functions

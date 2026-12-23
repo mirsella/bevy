@@ -100,8 +100,8 @@ fn mark_dirty(
     match dirty_geometry.entry(entity) {
         Entry::Occupied(mut entry) => {
             // Its path is marked already.
-            let last = *entry.get();
-            entry.insert(last.max(dirty));
+            let last = entry.get_mut();
+            *last = dirty.max(*last);
             return;
         }
         Entry::Vacant(entry) => entry.insert(dirty),
@@ -159,7 +159,6 @@ pub fn ui_layout_system(
                     Changed<Node>,
                     Changed<ComputedUiRenderTargetInfo>,
                     Changed<UiTransform>,
-                    Changed<LayoutConfig>,
                     Changed<Outline>,
                     Changed<ScrollPosition>,
                     Changed<IgnoreScroll>,

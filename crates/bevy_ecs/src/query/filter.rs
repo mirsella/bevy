@@ -129,6 +129,29 @@ pub unsafe trait QueryFilter: WorldQuery {
     }
 }
 
+/// [`QueryFilter::filter_rows`] for a filter on the change ticks of a table column.
+///
+/// # Safety
+///
+/// `ticks` must be those of the current table, and `rows` in its range.
+#[inline]
+unsafe fn any_row_newer_than(
+    ticks: Option<ThinSlicePtr<'_, UnsafeCell<Tick>>>,
+    rows: Range<u32>,
+    last_run: Tick,
+    this_run: Tick,
+) -> bool {
+    // SAFETY: The caller ensures that the table was set and that `rows` is in its range.
+    let ticks = unsafe {
+        ticks
+            .debug_checked_unwrap()
+            .as_slice_unchecked(rows.end as usize)
+    };
+    // SAFETY: The query has read access to the component, and rows that another batch of it may be
+    // mutating are not in `rows`.
+    unsafe { Tick::any_newer_than(&ticks[rows.start as usize..], last_run, this_run) }
+}
+
 /// Filter that selects entities with a component `T`.
 ///
 /// This can be used in a [`Query`](crate::system::Query) if entities are required to have the
@@ -933,21 +956,8 @@ unsafe impl<T: Component> QueryFilter for Added<T> {
         rows: Range<u32>,
     ) -> bool {
         fetch.ticks.extract(
-            |table| {
-                // SAFETY: set_table was previously called
-                let table = unsafe { table.debug_checked_unwrap() };
-                // SAFETY: The caller ensures `rows` is in range.
-                let ticks = unsafe { table.as_slice_unchecked(rows.end as usize) };
-                // SAFETY: This query has read access to the component, and rows that another batch
-                // of it may be mutating are not in `rows`.
-                unsafe {
-                    Tick::any_newer_than(
-                        &ticks[rows.start as usize..],
-                        fetch.last_run,
-                        fetch.this_run,
-                    )
-                }
-            },
+            // SAFETY: The invariants are upheld by the caller.
+            |table| unsafe { any_row_newer_than(table, rows, fetch.last_run, fetch.this_run) },
             |_| true,
         )
     }
@@ -1187,21 +1197,8 @@ unsafe impl<T: Component> QueryFilter for Changed<T> {
         rows: Range<u32>,
     ) -> bool {
         fetch.ticks.extract(
-            |table| {
-                // SAFETY: set_table was previously called
-                let table = unsafe { table.debug_checked_unwrap() };
-                // SAFETY: The caller ensures `rows` is in range.
-                let ticks = unsafe { table.as_slice_unchecked(rows.end as usize) };
-                // SAFETY: This query has read access to the component, and rows that another batch
-                // of it may be mutating are not in `rows`.
-                unsafe {
-                    Tick::any_newer_than(
-                        &ticks[rows.start as usize..],
-                        fetch.last_run,
-                        fetch.this_run,
-                    )
-                }
-            },
+            // SAFETY: The invariants are upheld by the caller.
+            |table| unsafe { any_row_newer_than(table, rows, fetch.last_run, fetch.this_run) },
             |_| true,
         )
     }

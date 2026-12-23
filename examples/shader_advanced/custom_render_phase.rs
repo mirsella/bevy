@@ -317,7 +317,7 @@ impl SortedPhaseItem for Stencil3d {
 
     #[inline]
     fn sort(items: &mut [Self]) {
-        items.sort_by_key(|_, phase_item: &Stencil3d| phase_item.distance);
+        items.sort_by_key(Self::sort_key);
     }
 
     fn recalculate_sort_keys(items: &mut [Self], view: &ExtractedView) {
