@@ -1,5 +1,5 @@
 use crate::{
-    archetype::{Archetype, ArchetypeGeneration, ArchetypeId},
+    archetype::{Archetype, ArchetypeGeneration, ArchetypeId, Archetypes},
     change_detection::Tick,
     component::ComponentId,
     entity::{Entity, EntityEquivalent, EntitySet, UniqueEntityArray},
@@ -567,18 +567,29 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// # Panics
     ///
     /// If `world` does not match the one used to call `QueryState::new` for this instance.
+    #[inline]
     pub fn update_archetypes_unsafe_world_cell(&mut self, world: UnsafeWorldCell) {
         self.validate_world(world.id());
         D::update_archetypes(&mut self.fetch_state, world);
         F::update_archetypes(&mut self.filter_state, world);
-        let archetypes = world.archetypes();
+        // Every system does this for every query it has, and a world rarely gains an archetype.
+        if self.archetype_generation != world.archetypes().generation() {
+            // SAFETY: The validate_world call ensures that the world is the same the QueryState
+            // was initialized from.
+            unsafe { self.match_new_archetypes(world.archetypes()) };
+        }
+    }
+
+    /// Matches the archetypes added since the last call.
+    ///
+    /// # Safety
+    /// `archetypes` must be from the `World` this state was initialized from.
+    #[cold]
+    #[inline(never)]
+    unsafe fn match_new_archetypes(&mut self, archetypes: &Archetypes) {
         let old_generation =
             core::mem::replace(&mut self.archetype_generation, archetypes.generation());
         let new_archetypes = &archetypes[old_generation..];
-        // skip if we are already up to date
-        if new_archetypes.is_empty() {
-            return;
-        }
         // Without a disjunction, `With` filters are required as well.
         let required = match self.component_access.filter_sets.as_slice() {
             [filters] => &filters.with,
@@ -613,8 +624,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
                 );
                 for archetype_index in in_order.ones() {
                     let archetype = &archetypes[ArchetypeId::new(archetype_index)];
-                    // SAFETY: The validate_world call ensures that the world is the same the QueryState
-                    // was initialized from.
+                    // SAFETY: Upheld by the caller.
                     unsafe {
                         self.new_archetype(archetype);
                     }
@@ -623,8 +633,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             }
         }
         for archetype in new_archetypes {
-            // SAFETY: The validate_world call ensures that the world is the same the QueryState
-            // was initialized from.
+            // SAFETY: Upheld by the caller.
             unsafe {
                 self.new_archetype(archetype);
             }
