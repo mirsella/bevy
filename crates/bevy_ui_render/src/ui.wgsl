@@ -30,13 +30,17 @@ fn manual_srgb(color: vec3<f32>) -> vec3<f32> {
 
 struct VertexOutput {
     @location(0) uv: vec2<f32>,
-    // Every vertex of a UI quad carries the same tint or text-layer paint.
-    @location(1) @interpolate(flat) color: vec4<f32>,
+    // Every vertex of a UI quad carries the same values from here to `border`. All but the
+    // `flags` are interpolated all the same, because `flat` inputs are slow on Adreno 5xx.
+    // The result can be a rounding error away, so round a value that holds an integer.
 
-    @location(2) @interpolate(flat) size: vec2<f32>,
+    // Tint or text-layer paint.
+    @location(1) color: vec4<f32>,
+
+    @location(2) size: vec2<f32>,
     @location(3) @interpolate(flat) flags: u32,
-    @location(4) @interpolate(flat) radius: vec4<f32>,    
-    @location(5) @interpolate(flat) border: vec4<f32>,    
+    @location(4) radius: vec4<f32>,    
+    @location(5) border: vec4<f32>,    
 
     // Position relative to the center of the rectangle.
     @location(6) point: vec2<f32>,
@@ -282,7 +286,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         if enabled(in.flags, TEXT_GRADIENT) {
             // Stop interval colors: `color` to `border`; `point.x` is the position
             // within the interval and `radius.xy` holds its hint and color space.
-            let fill = mix_stops(in.color, in.border, saturate(in.point.x), in.radius.x, u32(in.radius.y));
+            let fill = mix_stops(in.color, in.border, saturate(in.point.x), in.radius.x, u32(in.radius.y + 0.5));
             return vec4(manual_srgb(fill.rgb), fill.a * base_sample.a);
         }
         return vec4(in.color.rgb, in.color.a * base_sample.a);
