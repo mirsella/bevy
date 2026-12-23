@@ -616,14 +616,24 @@ pub fn queue_ui_material_nodes<M: UiMaterial>(
             continue;
         };
 
-        let pipeline = pipelines.specialize(
-            &pipeline_cache,
-            &ui_material_pipeline,
-            UiMaterialKey {
-                target_format: ui_render_target_format(view.target_format),
-                bind_group_data: material.key.clone(),
-            },
-        );
+        let target_format = ui_render_target_format(view.target_format);
+        let mut specialize = |bind_group_data| {
+            pipelines.specialize(
+                &pipeline_cache,
+                &ui_material_pipeline,
+                UiMaterialKey {
+                    target_format,
+                    bind_group_data,
+                },
+            )
+        };
+        let mut pipeline = specialize(material.key.clone());
+        if let Some(fallback) = M::fallback_data(&material.key) {
+            let fallback = specialize(fallback);
+            if pipeline_cache.get_render_pipeline(pipeline).is_none() {
+                pipeline = fallback;
+            }
+        }
         let capacity = transparent_phase.items.capacity();
         if capacity < extracted_uinodes.uinodes.len() {
             transparent_phase
