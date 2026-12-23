@@ -30,13 +30,18 @@ fn manual_srgb(color: vec3<f32>) -> vec3<f32> {
 
 struct VertexOutput {
     @location(0) uv: vec2<f32>,
-    // Every vertex of a UI quad carries the same tint or text-layer paint.
-    @location(1) @interpolate(flat) color: vec4<f32>,
+    // Every vertex of a UI quad carries the same values from here to `border`. They are
+    // interpolated all the same, because `flat` inputs are slow on Adreno 5xx. The result
+    // can be a rounding error away, so round the ones that hold integers.
 
-    @location(2) @interpolate(flat) size: vec2<f32>,
-    @location(3) @interpolate(flat) flags: u32,
-    @location(4) @interpolate(flat) radius: vec4<f32>,    
-    @location(5) @interpolate(flat) border: vec4<f32>,    
+    // Tint or text-layer paint.
+    @location(1) color: vec4<f32>,
+
+    @location(2) size: vec2<f32>,
+    // The `flags` bits, which an f32 holds exactly.
+    @location(3) flags: f32,
+    @location(4) radius: vec4<f32>,    
+    @location(5) border: vec4<f32>,    
 
     // Position relative to the center of the rectangle.
     @location(6) point: vec2<f32>,
@@ -69,7 +74,7 @@ fn vertex(
         && !enabled(flags, TEXT_GRADIENT) {
         out.color = vec4(manual_srgb(vertex_color.rgb), vertex_color.a);
     }
-    out.flags = flags;
+    out.flags = f32(flags);
     out.radius = radius;
     out.size = size;
     out.border = border;
@@ -248,18 +253,19 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4(manual_srgb(color.rgb), saturate(color.a * coverage));
 #endif
 #else
+    let flags = u32(in.flags + 0.5);
     // Derivatives must be evaluated before the non-uniform branch. Explicit
     // gradients preserve mip selection for images without sampling solid nodes.
     let uv_dx = dpdx(in.uv);
     let uv_dy = dpdy(in.uv);
-    if !enabled(in.flags, TEXTURED) {
-        let coverage = node_coverage(in.point, in.size, in.radius, in.border, in.flags);
+    if !enabled(flags, TEXTURED) {
+        let coverage = node_coverage(in.point, in.size, in.radius, in.border, flags);
         return vec4(in.color.rgb, saturate(in.color.a * coverage));
     }
 
     let base_sample = textureSampleGrad(sprite_texture, sprite_sampler, in.uv, uv_dx, uv_dy);
 
-    if enabled(in.flags, TEXT_GROUP) {
+    if enabled(flags, TEXT_GROUP) {
         let straight = base_sample.rgb / max(base_sample.a, 0.00001);
 #ifdef MANUAL_SRGB
         return vec4(straight, base_sample.a * in.color.a);
@@ -268,33 +274,33 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
 #endif
     }
 
-    if enabled(in.flags, TEXT_EFFECT_SHADOW) {
+    if enabled(flags, TEXT_EFFECT_SHADOW) {
         var coverage = base_sample.a;
-        if enabled(in.flags, TEXT_GLYPH) && enabled(in.flags, TEXT_EFFECT_OUTLINE) {
+        if enabled(flags, TEXT_GLYPH) && enabled(flags, TEXT_EFFECT_OUTLINE) {
             coverage += base_sample.r * (1.0 - coverage);
         }
         return vec4(in.color.rgb, in.color.a * coverage);
     }
-    if enabled(in.flags, TEXT_GLYPH) {
-        if enabled(in.flags, TEXT_EFFECT_OUTLINE) {
+    if enabled(flags, TEXT_GLYPH) {
+        if enabled(flags, TEXT_EFFECT_OUTLINE) {
             return vec4(in.color.rgb, in.color.a * base_sample.r);
         }
-        if enabled(in.flags, TEXT_GRADIENT) {
+        if enabled(flags, TEXT_GRADIENT) {
             // Stop interval colors: `color` to `border`; `point.x` is the position
             // within the interval and `radius.xy` holds its hint and color space.
-            let fill = mix_stops(in.color, in.border, saturate(in.point.x), in.radius.x, u32(in.radius.y));
+            let fill = mix_stops(in.color, in.border, saturate(in.point.x), in.radius.x, u32(in.radius.y + 0.5));
             return vec4(manual_srgb(fill.rgb), fill.a * base_sample.a);
         }
         return vec4(in.color.rgb, in.color.a * base_sample.a);
     }
 
     var texture_color = base_sample;
-    if enabled(in.flags, VIEWPORT_TEXTURE) && texture_color.a > 0.0 {
+    if enabled(flags, VIEWPORT_TEXTURE) && texture_color.a > 0.0 {
         texture_color = vec4(texture_color.rgb / texture_color.a, texture_color.a);
     }
 
     let color = in.color * texture_color;
 
-    return draw_uinode(color, in.point, in.size, in.radius, in.border, in.flags);
+    return draw_uinode(color, in.point, in.size, in.radius, in.border, flags);
 #endif
 }

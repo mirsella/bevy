@@ -7,7 +7,8 @@ struct UiVertexOutput {
     @location(1) border_widths: vec4<f32>,
     // The size of the borders in pixels. Order is top left, top right, bottom right, bottom left.
     @location(2) border_radius: vec4<f32>,
-    // The size of the node in pixels. Order is width, height.
-    @location(3) @interpolate(flat) size: vec2<f32>,
+    // The size of the node in pixels. Order is width, height. The same on every vertex, but
+    // not `flat`, which is slow on Adreno 5xx.
+    @location(3) size: vec2<f32>,
     @builtin(position) position: vec4<f32>,
 };
