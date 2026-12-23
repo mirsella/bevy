@@ -46,6 +46,9 @@ use oit::OrderIndependentTransparencyPlugin;
 pub struct CorePipelinePlugin {
     /// Prevents [`OrderIndependentTransparencyPlugin`] from being added.
     pub disable_oit: bool,
+    /// Prevents [`MipGenerationPlugin`] from being added. It parses its shader once for
+    /// every texture format at startup, and only `bevy_pbr` and direct users need it.
+    pub disable_mip_generation: bool,
 }
 
 impl Plugin for CorePipelinePlugin {
@@ -57,9 +60,11 @@ impl Plugin for CorePipelinePlugin {
                 BlitPlugin,
                 TonemappingPlugin,
                 UpscalingPlugin,
-                MipGenerationPlugin,
                 BackgroundMotionVectorsPlugin,
             ));
+        if !self.disable_mip_generation {
+            app.add_plugins(MipGenerationPlugin);
+        }
         if !self.disable_oit {
             app.add_plugins(OrderIndependentTransparencyPlugin);
         }
