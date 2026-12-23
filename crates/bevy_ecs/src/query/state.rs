@@ -21,7 +21,7 @@ use crate::entity::UniqueEntityEquivalentSlice;
 use alloc::{format, vec::Vec};
 use bevy_utils::prelude::DebugName;
 use core::{fmt, ptr};
-use fixedbitset::FixedBitSet;
+use fixedbitset::{Block, FixedBitSet};
 use log::warn;
 #[cfg(feature = "trace")]
 use tracing::Span;
@@ -117,6 +117,16 @@ impl<D: QueryData, F: QueryFilter> FromWorld for QueryState<D, F> {
     fn from_world(world: &mut World) -> Self {
         world.query_filtered()
     }
+}
+
+/// Inserts `index`, growing by whole blocks. Archetypes come in ascending order, so growing to
+/// exactly `index` would resize the set again for nearly every match.
+#[inline]
+fn insert_growing(set: &mut FixedBitSet, index: usize) {
+    if index >= set.len() {
+        set.grow((index + 1).next_multiple_of(Block::BITS as usize));
+    }
+    set.insert(index);
 }
 
 impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
@@ -593,15 +603,15 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             // archetype of a common component each time the world gains one.
             if potential.len() <= new_archetypes.len() {
                 // The index is a hash map. Keep archetype order, which decides iteration order.
-                let mut potential: Vec<_> = potential
-                    // exclude archetypes that have already been processed
-                    .filter(|&&archetype_id| archetype_id >= old_generation.0)
-                    .copied()
-                    .collect();
-                potential.sort_unstable();
-                for archetype_id in potential {
-                    // SAFETY: get_potential_archetypes only returns archetype ids that are valid for the world
-                    let archetype = &archetypes[archetype_id];
+                let mut in_order = FixedBitSet::with_capacity(archetypes.len());
+                in_order.extend(
+                    potential
+                        // exclude archetypes that have already been processed
+                        .filter(|&&archetype_id| archetype_id >= old_generation.0)
+                        .map(|archetype_id| archetype_id.index()),
+                );
+                for archetype_index in in_order.ones() {
+                    let archetype = &archetypes[ArchetypeId::new(archetype_index)];
                     // SAFETY: The validate_world call ensures that the world is the same the QueryState
                     // was initialized from.
                     unsafe {
@@ -653,7 +663,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         {
             let archetype_index = archetype.id().index();
             if !self.matched_archetypes.contains(archetype_index) {
-                self.matched_archetypes.grow_and_insert(archetype_index);
+                insert_growing(&mut self.matched_archetypes, archetype_index);
                 if !self.is_dense {
                     self.matched_storage_ids.push(StorageId {
                         archetype_id: archetype.id(),
@@ -662,7 +672,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             }
             let table_index = archetype.table_id().as_usize();
             if !self.matched_tables.contains(table_index) {
-                self.matched_tables.grow_and_insert(table_index);
+                insert_growing(&mut self.matched_tables, table_index);
                 if self.is_dense {
                     self.matched_storage_ids.push(StorageId {
                         table_id: archetype.table_id(),
