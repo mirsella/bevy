@@ -13,6 +13,7 @@ use bevy_core_pipeline::{
 };
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
+    entity::EntityHashMap,
     prelude::*,
     query::ROQueryItem,
     system::{lifetimeless::*, SystemParamItem},
@@ -26,11 +27,12 @@ use bevy_render::{
     view::{RenderVisibleEntities, RetainedViewEntity},
 };
 use bevy_render::{
+    extract_component::ExtractComponent,
     render_asset::RenderAssets,
     render_phase::{
         CachedRenderPipelinePhaseItem, DrawFunctionId, DrawFunctions, PhaseItem,
         PhaseItemExtraIndex, RenderCommand, RenderCommandResult, SetItemPipeline, SortedPhaseItem,
-        TrackedRenderPass, ViewSortedRenderPhases,
+        SortedRenderPhase, TrackedRenderPass, ViewSortedRenderPhases,
     },
     render_resource::{
         binding_types::{sampler, texture_2d, uniform_buffer},
@@ -1048,6 +1050,11 @@ pub fn extract_srgb_sprite_camera_phases(
     srgb_phases.retain(|entity, _| live_entities.contains(entity));
 }
 
+/// Freezes the picture of a camera's sRGB sprites and meshes, for a scene that something covers.
+/// The first frame with this component is still drawn. The camera has to stay active meanwhile.
+#[derive(Clone, Component, Default, ExtractComponent)]
+pub struct HeldSprites;
+
 #[derive(Component)]
 pub struct SrgbSpriteTexture {
     texture: CachedTexture,
@@ -1148,15 +1155,16 @@ pub fn prepare_srgb_sprite_textures(
 
 pub fn srgb_sprite_pass(
     world: &World,
-    view: ViewQuery<(&SrgbSpriteTexture, &ExtractedView)>,
+    view: ViewQuery<(&SrgbSpriteTexture, &ExtractedView, Has<HeldSprites>)>,
     srgb_phases: Res<ViewSortedRenderPhases<SrgbTransparent2d>>,
     #[cfg(target_os = "ios")] composite: Query<(&ViewTarget, &SrgbCompositePipelineId)>,
     #[cfg(target_os = "ios")] pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
     retained: Option<Res<RetainedImageViews>>,
+    mut held_textures: Local<EntityHashMap<TextureViewId>>,
 ) {
     let view_entity = view.entity();
-    let (srgb_texture, view) = view.into_inner();
+    let (srgb_texture, view, held) = view.into_inner();
 
     let Some(phase) = srgb_phases.get(&view.retained_view_entity) else {
         return;
@@ -1165,6 +1173,40 @@ pub fn srgb_sprite_pass(
         return;
     }
 
+    let texture = srgb_texture.texture.default_view.id();
+    if !held {
+        held_textures.remove(&view_entity);
+    }
+    // A replaced texture does not have the picture yet.
+    if !held || held_textures.insert(view_entity, texture) != Some(texture) {
+        draw_srgb_sprites(
+            world,
+            view_entity,
+            srgb_texture,
+            phase,
+            retained.as_deref(),
+            &mut ctx,
+        );
+    }
+
+    #[cfg(target_os = "ios")]
+    if bevy_render::pipelined_rendering::metal_srgb_pass_batching()
+        && let Ok((target, pipeline_id)) = composite.get(view_entity)
+        && draw_srgb_composite(target, srgb_texture, pipeline_id, &pipeline_cache, &mut ctx)
+        && let Some(retained) = retained
+    {
+        retained.record_composite(view_entity);
+    }
+}
+
+fn draw_srgb_sprites(
+    world: &World,
+    view_entity: Entity,
+    srgb_texture: &SrgbSpriteTexture,
+    phase: &SortedRenderPhase<SrgbTransparent2d>,
+    retained: Option<&RetainedImageViews>,
+    ctx: &mut RenderContext,
+) {
     let color_attachment = RenderPassColorAttachment {
         view: &srgb_texture.texture.default_view,
         resolve_target: srgb_texture
@@ -1188,29 +1230,17 @@ pub fn srgb_sprite_pass(
         multiview_mask: None,
     });
 
-    let recorded = retained.as_deref().is_some_and(|retained| {
+    let recorded = retained.is_some_and(|retained| {
         record_retained_geometry(retained, phase, &mut render_pass, world, view_entity)
     });
     if !recorded && let Err(err) = phase.render(&mut render_pass, world, view_entity) {
         tracing::error!("Error rendering sRGB sprite phase: {err:?}");
     }
-
-    #[cfg(target_os = "ios")]
-    if bevy_render::pipelined_rendering::metal_srgb_pass_batching()
-        && let Ok((target, pipeline_id)) = composite.get(view_entity)
-    {
-        drop(render_pass);
-        if draw_srgb_composite(target, srgb_texture, pipeline_id, &pipeline_cache, &mut ctx)
-            && let Some(retained) = retained
-        {
-            retained.record_composite(view_entity);
-        }
-    }
 }
 
 fn record_retained_geometry<'w>(
     retained: &RetainedImageViews,
-    phase: &bevy_render::render_phase::SortedRenderPhase<SrgbTransparent2d>,
+    phase: &SortedRenderPhase<SrgbTransparent2d>,
     render_pass: &mut TrackedRenderPass<'w>,
     world: &'w World,
     view: Entity,

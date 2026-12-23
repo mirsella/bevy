@@ -46,6 +46,7 @@ use bevy_image::{prelude::*, TextureAtlasPlugin};
 use bevy_mesh::Mesh2d;
 use bevy_render::{
     batching::sort_binned_render_phase,
+    extract_component::ExtractComponentPlugin,
     render_phase::AddRenderCommand,
     render_phase::{sort_phase_system, DrawFunctions, ViewSortedRenderPhases},
     render_resource::SpecializedRenderPipelines,
@@ -100,6 +101,7 @@ impl Plugin for SpriteRenderPlugin {
             SpriteMeshPlugin,
             TilemapChunkPlugin,
             TilemapChunkMaterialPlugin,
+            ExtractComponentPlugin::<HeldSprites>::default(),
         ))
         .add_systems(
             PostUpdate,
