@@ -3331,6 +3331,28 @@ mod tests {
         assert!(world.storages().tables.occupied.is_clear());
     }
 
+    // Tables are checked as a whole from eight rows on.
+    #[test]
+    fn a_change_in_the_last_row_is_found_in_small_tables() {
+        for rows in [7, 8, 9] {
+            let mut world = World::new();
+            let entities = world
+                .spawn_batch((0..rows).map(|_| A(0.0)))
+                .collect::<Vec<_>>();
+            let last = entities[rows - 1];
+            world.clear_trackers();
+            let mut changed = world.query_filtered::<Entity, Changed<A>>();
+            assert_eq!(changed.iter(&world).next(), None);
+
+            world.get_mut::<A>(last).unwrap().0 = 1.0;
+            let mut by_next = changed.iter(&world);
+            assert_eq!((by_next.next(), by_next.next()), (Some(last), None));
+            let mut by_fold = Vec::new();
+            changed.iter(&world).for_each(|entity| by_fold.push(entity));
+            assert_eq!(by_fold, [last]);
+        }
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "This test takes ~70s on CI")]
     fn query_iter_sorts() {
