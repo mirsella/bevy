@@ -2493,4 +2493,43 @@ mod tests {
         check::<Option<&Table>, Without<Dummy>>(&mut world);
         check::<AnyOf<(&Table, &Sparse)>, ()>(&mut world);
     }
+
+    #[test]
+    fn a_new_query_visits_archetypes_in_creation_order() {
+        #[derive(Component)]
+        struct Marked;
+        #[derive(Component)]
+        struct Extra<const N: usize>;
+
+        let mut world = World::new();
+        let mut spawned = Vec::new();
+        for bits in 0..64 {
+            let mut entity = world.spawn(Marked);
+            if bits & 1 != 0 {
+                entity.insert(Extra::<0>);
+            }
+            if bits & 2 != 0 {
+                entity.insert(Extra::<1>);
+            }
+            if bits & 4 != 0 {
+                entity.insert(Extra::<2>);
+            }
+            if bits & 8 != 0 {
+                entity.insert(Extra::<3>);
+            }
+            if bits & 16 != 0 {
+                entity.insert(Extra::<4>);
+            }
+            if bits & 32 != 0 {
+                entity.insert(Extra::<5>);
+            }
+            spawned.push(entity.id());
+        }
+
+        let mut filtered = world.query_filtered::<Entity, With<Marked>>();
+        assert_eq!(filtered.iter(&world).collect::<Vec<_>>(), spawned);
+        let mut reading = world.query::<(Entity, &Marked)>();
+        let visited: Vec<_> = reading.iter(&world).map(|(entity, _)| entity).collect();
+        assert_eq!(visited, spawned);
+    }
 }
