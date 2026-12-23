@@ -9,7 +9,11 @@
 //!     - These are split by target type, in order to allow for different lookup strategies.
 //!     - [`CachedComponentObservers`] is one of these maps, which contains observers that are specifically targeted at a component.
 
+use alloc::boxed::Box;
+use core::any::Any;
+
 use bevy_platform::collections::HashMap;
+use bevy_utils::TypeIdMap;
 
 use crate::{
     archetype::ArchetypeFlags, component::ComponentId, entity::EntityHashMap, event::EventKey,
@@ -33,6 +37,8 @@ pub struct Observers {
     despawn: CachedObservers,
     // Map from event type to set of observers watching for that event
     cache: HashMap<EventKey, CachedObservers>,
+    // The systems of [`Observer::shared`](super::Observer::shared), by type.
+    pub(super) shared_systems: TypeIdMap<Box<dyn Any + Send + Sync>>,
 }
 
 impl Observers {

@@ -8,6 +8,7 @@ mod condition;
 mod distributed_storage;
 mod entity_cloning;
 mod runner;
+mod shared;
 mod system_param;
 
 pub use centralized_storage::*;
