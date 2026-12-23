@@ -26,7 +26,7 @@ use crate::{
     event::Event,
     observer::Observers,
     query::DebugCheckedUnwrap,
-    storage::{ImmutableSparseSet, SparseArray, TableId, TableRow},
+    storage::{ImmutableSparseSet, TableId, TableRow},
 };
 use alloc::{boxed::Box, vec::Vec};
 use bevy_platform::collections::{hash_map::Entry, HashMap};
@@ -205,10 +205,10 @@ impl BundleComponentStatus for SpawnBundleStatus {
 #[derive(Default)]
 pub struct Edges {
     // Bundle IDs are world-global. Most archetypes see only a few transitions, so
-    // reserving a large insertion record for every preceding ID wastes memory.
+    // reserving a record for every preceding ID wastes memory.
     insert_bundle: HashMap<BundleId, ArchetypeAfterBundleInsert>,
-    remove_bundle: SparseArray<BundleId, Option<ArchetypeId>>,
-    take_bundle: SparseArray<BundleId, Option<ArchetypeId>>,
+    remove_bundle: HashMap<BundleId, Option<ArchetypeId>>,
+    take_bundle: HashMap<BundleId, Option<ArchetypeId>>,
 }
 
 impl Edges {
@@ -273,7 +273,7 @@ impl Edges {
         &self,
         bundle_id: BundleId,
     ) -> Option<Option<ArchetypeId>> {
-        self.remove_bundle.get(bundle_id).cloned()
+        self.remove_bundle.get(&bundle_id).copied()
     }
 
     /// Caches the target archetype when removing a bundle from the source archetype.
@@ -302,7 +302,7 @@ impl Edges {
         &self,
         bundle_id: BundleId,
     ) -> Option<Option<ArchetypeId>> {
-        self.take_bundle.get(bundle_id).cloned()
+        self.take_bundle.get(&bundle_id).copied()
     }
 
     /// Caches the target archetype when taking a bundle from the source archetype.
