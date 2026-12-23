@@ -5,10 +5,10 @@ use crate::{
     query::DebugCheckedUnwrap,
     storage::{AbortOnPanic, Column, TableRow, VecExtensions},
 };
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 use bevy_ptr::{OwningPtr, Ptr};
 use core::{cell::UnsafeCell, hash::Hash, marker::PhantomData, num::NonZero, panic::Location};
-use nonmax::{NonMaxU32, NonMaxUsize};
+use nonmax::{NonMaxU16, NonMaxU32, NonMaxUsize};
 
 /// A map from `I` to `V` implemented as a `Vec<Option<V>>`.
 ///
@@ -126,14 +126,6 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
     /// Removes all of the values stored within.
     pub fn clear(&mut self) {
         self.values.clear();
-    }
-
-    /// Converts the [`SparseArray`] into an immutable variant.
-    pub(crate) fn into_immutable(self) -> ImmutableSparseArray<I, V> {
-        ImmutableSparseArray {
-            values: self.values.into_boxed_slice(),
-            marker: PhantomData,
-        }
     }
 
     /// Returns an iterator over the non-empty values in the array.
@@ -600,7 +592,10 @@ pub(crate) struct ImmutableSparseSet<I, V: 'static> {
     indices: Box<[I]>,
 
     /// The mapping from keys to dense indexes.
-    sparse: ImmutableSparseArray<I, NonMaxUsize>,
+    ///
+    /// Every archetype and every table has one of these, as long as its highest component ID, so
+    /// the indexes are as small as they can be.
+    sparse: ImmutableSparseArray<I, NonMaxU16>,
 }
 
 macro_rules! impl_sparse_set {
@@ -624,7 +619,7 @@ macro_rules! impl_sparse_set {
             pub fn get(&self, index: I) -> Option<&V> {
                 self.sparse.get(index).map(|dense_index| {
                     // SAFETY: if the sparse index points to something in the dense vec, it exists
-                    unsafe { self.dense.get_unchecked(dense_index.get()) }
+                    unsafe { self.dense.get_unchecked(usize::from(dense_index.get())) }
                 })
             }
 
@@ -635,7 +630,7 @@ macro_rules! impl_sparse_set {
                 let dense = &mut self.dense;
                 self.sparse.get(index).map(move |dense_index| {
                     // SAFETY: if the sparse index points to something in the dense vec, it exists
-                    unsafe { dense.get_unchecked_mut(dense_index.get()) }
+                    unsafe { dense.get_unchecked_mut(usize::from(dense_index.get())) }
                 })
             }
 
@@ -782,13 +777,31 @@ impl<I: SparseSetIndex, V> SparseSet<I, V> {
         self.indices.clear();
         self.sparse.clear();
     }
+}
 
-    /// Converts the sparse set into its immutable variant.
-    pub(crate) fn into_immutable(self) -> ImmutableSparseSet<I, V> {
-        ImmutableSparseSet {
-            dense: self.dense.into_boxed_slice(),
-            indices: self.indices.into_boxed_slice(),
-            sparse: self.sparse.into_immutable(),
+impl<I: SparseSetIndex, V> ImmutableSparseSet<I, V> {
+    /// Creates a set from its keys and the value of each, in the same order.
+    ///
+    /// # Panics
+    /// - Panics if there is not one value for each key, or if a key repeats.
+    /// - Panics if there are more than `u16::MAX` keys.
+    pub(crate) fn new(indices: Vec<I>, dense: Vec<V>) -> Self {
+        assert_eq!(indices.len(), dense.len(), "every key needs one value");
+        let len = indices.iter().map(|index| index.sparse_set_index() + 1);
+        let mut sparse = vec![None; len.max().unwrap_or(0)];
+        for (dense_index, index) in indices.iter().enumerate() {
+            let dense_index = u16::try_from(dense_index).ok().and_then(NonMaxU16::new);
+            assert!(dense_index.is_some(), "a set holds at most u16::MAX keys");
+            let repeated = core::mem::replace(&mut sparse[index.sparse_set_index()], dense_index);
+            assert!(repeated.is_none(), "every key may appear once");
+        }
+        Self {
+            dense: dense.into_boxed_slice(),
+            indices: indices.into_boxed_slice(),
+            sparse: ImmutableSparseArray {
+                values: sparse.into_boxed_slice(),
+                marker: PhantomData,
+            },
         }
     }
 }
@@ -904,12 +917,39 @@ mod tests {
     use crate::{
         component::{Component, ComponentDescriptor, ComponentId, ComponentInfo},
         entity::{Entity, EntityIndex},
-        storage::SparseSet,
+        storage::{ImmutableSparseSet, SparseSet},
     };
     use alloc::{vec, vec::Vec};
 
     #[derive(Debug, Eq, PartialEq)]
     struct Foo(usize);
+
+    #[test]
+    fn an_immutable_set_finds_its_values_and_nothing_else() {
+        let keys = vec![2, 70, 9usize];
+        let mut set = ImmutableSparseSet::new(keys.clone(), vec![Foo(0), Foo(1), Foo(2)]);
+        set.get_mut(70).unwrap().0 = 7;
+
+        for key in 0..100 {
+            let expected = match key {
+                2 => Some(&Foo(0)),
+                9 => Some(&Foo(2)),
+                70 => Some(&Foo(7)),
+                _ => None,
+            };
+            assert_eq!(set.get(key), expected);
+            assert_eq!(set.contains(key), expected.is_some());
+        }
+        assert_eq!(set.indices(), keys);
+        let empty = ImmutableSparseSet::<usize, Foo>::new(vec![], vec![]);
+        assert_eq!(empty.len(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "every key may appear once")]
+    fn an_immutable_set_refuses_a_repeated_key() {
+        ImmutableSparseSet::new(vec![1usize, 1], vec![Foo(0), Foo(1)]);
+    }
 
     #[test]
     fn sparse_set() {

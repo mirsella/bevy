@@ -3,7 +3,7 @@ use crate::{
     component::{ComponentId, ComponentInfo, Components},
     entity::Entity,
     query::DebugCheckedUnwrap,
-    storage::{AbortOnPanic, ImmutableSparseSet, SparseSet},
+    storage::{AbortOnPanic, ImmutableSparseSet},
 };
 use alloc::{boxed::Box, vec, vec::Vec};
 use bevy_platform::collections::HashMap;
@@ -138,7 +138,8 @@ impl TableRow {
 // it must be the correct capacity to allocate, reallocate, and deallocate all columns. This
 // means the safety invariant must be enforced even in `TableBuilder`.
 pub(crate) struct TableBuilder {
-    columns: SparseSet<ComponentId, Column>,
+    component_ids: Vec<ComponentId>,
+    columns: Vec<Column>,
     entities: Vec<Entity>,
 }
 
@@ -147,7 +148,8 @@ impl TableBuilder {
     /// `column_capacity` (How many columns?) and `capacity` (How many entities per column?).
     pub fn with_capacity(capacity: usize, column_capacity: usize) -> Self {
         Self {
-            columns: SparseSet::with_capacity(column_capacity),
+            component_ids: Vec::with_capacity(column_capacity),
+            columns: Vec::with_capacity(column_capacity),
             entities: Vec::with_capacity(capacity),
         }
     }
@@ -160,10 +162,11 @@ impl TableBuilder {
     /// or else [`TableBuilder::build`] will panic.
     #[must_use]
     pub fn add_column(mut self, component_info: &ComponentInfo) -> Self {
-        self.columns.insert(
-            component_info.id(),
-            Column::with_capacity(component_info, self.entities.capacity()),
-        );
+        self.component_ids.push(component_info.id());
+        self.columns.push(Column::with_capacity(
+            component_info,
+            self.entities.capacity(),
+        ));
         self
     }
 
@@ -175,9 +178,9 @@ impl TableBuilder {
     /// - If the table's columns were not added in order, sorted by [`ComponentId`].
     #[must_use]
     pub fn build(self) -> Table {
-        assert!(self.columns.indices().is_sorted());
+        assert!(self.component_ids.is_sorted());
         Table {
-            columns: self.columns.into_immutable(),
+            columns: ImmutableSparseSet::new(self.component_ids, self.columns),
             entities: self.entities,
         }
     }

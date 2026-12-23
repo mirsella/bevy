@@ -26,7 +26,7 @@ use crate::{
     event::Event,
     observer::Observers,
     query::DebugCheckedUnwrap,
-    storage::{ImmutableSparseSet, SparseArray, SparseSet, TableId, TableRow},
+    storage::{ImmutableSparseSet, SparseArray, TableId, TableRow},
 };
 use alloc::{boxed::Box, vec::Vec};
 use bevy_platform::collections::{hash_map::Entry, HashMap};
@@ -405,18 +405,17 @@ impl Archetype {
         let (min_table, _) = table_components.size_hint();
         let (min_sparse, _) = sparse_set_components.size_hint();
         let mut flags = ArchetypeFlags::empty();
-        let mut archetype_components = SparseSet::with_capacity(min_table + min_sparse);
+        let mut component_ids = Vec::with_capacity(min_table + min_sparse);
+        let mut component_infos = Vec::with_capacity(min_table + min_sparse);
         for (idx, component_id) in table_components.enumerate() {
             // SAFETY: We are creating an archetype that includes this component so it must exist
             let info = unsafe { components.get_info_unchecked(component_id) };
             info.update_archetype_flags(&mut flags);
             observers.update_archetype_flags(component_id, &mut flags);
-            archetype_components.insert(
-                component_id,
-                ArchetypeComponentInfo {
-                    storage_type: StorageType::Table,
-                },
-            );
+            component_ids.push(component_id);
+            component_infos.push(ArchetypeComponentInfo {
+                storage_type: StorageType::Table,
+            });
             // NOTE: the `table_components` are sorted AND they were inserted in the `Table` in the same
             // sorted order, so the index of the `Column` in the `Table` is the same as the index of the
             // component in the `table_components` vector
@@ -431,12 +430,10 @@ impl Archetype {
             let info = unsafe { components.get_info_unchecked(component_id) };
             info.update_archetype_flags(&mut flags);
             observers.update_archetype_flags(component_id, &mut flags);
-            archetype_components.insert(
-                component_id,
-                ArchetypeComponentInfo {
-                    storage_type: StorageType::SparseSet,
-                },
-            );
+            component_ids.push(component_id);
+            component_infos.push(ArchetypeComponentInfo {
+                storage_type: StorageType::SparseSet,
+            });
             component_index
                 .entry(component_id)
                 .or_default()
@@ -446,7 +443,7 @@ impl Archetype {
             id,
             table_id,
             entities: Vec::new(),
-            components: archetype_components.into_immutable(),
+            components: ImmutableSparseSet::new(component_ids, component_infos),
             edges: Default::default(),
             flags,
         }
