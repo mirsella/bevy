@@ -684,6 +684,14 @@ impl Tables {
         self.tables.get(id.as_usize())
     }
 
+    /// Returns whether the [`Table`] holds any entities, without reading the table itself.
+    ///
+    /// Returns `false` if `id` is invalid.
+    #[inline]
+    pub fn is_occupied(&self, id: TableId) -> bool {
+        self.occupied.contains(id.as_usize())
+    }
+
     /// Fetches a [`Table`] by its [`TableId`] without doing bounds checking.
     ///
     /// # Safety

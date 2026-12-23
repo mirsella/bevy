@@ -3167,6 +3167,7 @@ mod tests {
     use crate::entity::Entity;
     use crate::prelude::{Added, Changed, DetectChanges, Or, Ref, With, Without, World};
     use crate::query::{ArchetypeFilter, QueryFilter};
+    use crate::storage::TableId;
     use bevy_tasks::{ComputeTaskPool, TaskPool};
     use fixedbitset::Block;
     use rand::{rngs::StdRng, RngExt, SeedableRng};
@@ -3317,7 +3318,10 @@ mod tests {
 
             let tables = &world.storages().tables;
             for (id, table) in tables.iter().enumerate() {
-                assert_eq!(tables.occupied.contains(id), !table.is_empty());
+                assert_eq!(
+                    tables.is_occupied(TableId::from_usize(id)),
+                    !table.is_empty()
+                );
             }
             check::<()>(&mut world);
             check::<With<A>>(&mut world);
