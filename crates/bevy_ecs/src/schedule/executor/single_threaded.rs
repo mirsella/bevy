@@ -28,10 +28,9 @@ use super::__rust_begin_short_backtrace;
 /// other things, or just trying minimize overhead.
 #[derive(Default)]
 pub struct SingleThreadedExecutor {
-    /// System sets whose conditions have been evaluated.
-    evaluated_sets: FixedBitSet,
-    /// Systems that have run or been skipped.
-    completed_systems: FixedBitSet,
+    /// Systems that do not run this time: a condition of one of their sets failed, or stepping
+    /// skips them.
+    skipped_systems: FixedBitSet,
     /// Systems that have run but have not had their buffers applied.
     unapplied_systems: FixedBitSet,
     /// Setting when true applies deferred system buffers after all systems have run
@@ -43,36 +42,45 @@ pub struct SingleThreadedExecutor {
 
 #[derive(Default)]
 struct Plan {
-    /// Systems that are [`ApplyDeferred`](super::ApplyDeferred) sync points.
-    sync_points: FixedBitSet,
-    /// Systems with deferred buffers. The others have nothing to apply.
-    deferred_systems: FixedBitSet,
-    /// The conditional sets of every system, back to back.
+    systems: Vec<PlannedSystem>,
+    /// Every conditional set, in the order the run loop comes to them. Systems are always visited in
+    /// schedule order, so a set's conditions are evaluated at its first system.
     sets: Vec<usize>,
-    /// Where each system's sets are in `sets`.
-    sets_of_systems: Vec<Range<usize>>,
+}
+
+#[derive(Clone, Copy)]
+struct PlannedSystem {
+    /// How many entries of [`Plan::sets`] start with this system.
+    first_of_sets: u32,
+    has_conditions: bool,
+    /// It is an [`ApplyDeferred`](super::ApplyDeferred) sync point.
+    is_sync_point: bool,
+    /// It has deferred buffers. The others have nothing to apply.
+    has_deferred: bool,
 }
 
 impl Plan {
     fn new(schedule: &SystemSchedule) -> Self {
-        let system_count = schedule.systems.len();
-        let mut plan = Self {
-            sync_points: FixedBitSet::with_capacity(system_count),
-            deferred_systems: FixedBitSet::with_capacity(system_count),
-            sets: Vec::new(),
-            sets_of_systems: Vec::with_capacity(system_count),
-        };
-        for (index, system) in schedule.systems.iter().enumerate() {
-            plan.sync_points
-                .set(index, is_apply_deferred(&*system.system));
-            plan.deferred_systems
-                .set(index, system.system.has_deferred());
-            let start = plan.sets.len();
-            plan.sets
-                .extend(schedule.sets_with_conditions_of_systems[index].ones());
-            plan.sets_of_systems.push(start..plan.sets.len());
-        }
-        plan
+        let mut sets = Vec::with_capacity(schedule.set_ids.len());
+        let mut seen_sets = FixedBitSet::with_capacity(schedule.set_ids.len());
+        let systems = schedule
+            .systems
+            .iter()
+            .enumerate()
+            .map(|(index, system)| {
+                let first_set = sets.len();
+                let sets_of_system = &schedule.sets_with_conditions_of_systems[index];
+                sets.extend(sets_of_system.difference(&seen_sets));
+                seen_sets.union_with(sets_of_system);
+                PlannedSystem {
+                    first_of_sets: (sets.len() - first_set) as u32,
+                    has_conditions: !schedule.system_conditions[index].is_empty(),
+                    is_sync_point: is_apply_deferred(&*system.system),
+                    has_deferred: system.system.has_deferred(),
+                }
+            })
+            .collect();
+        Self { systems, sets }
     }
 }
 
@@ -80,9 +88,7 @@ impl SystemExecutor for SingleThreadedExecutor {
     fn init(&mut self, schedule: &SystemSchedule) {
         // pre-allocate space
         let sys_count = schedule.system_ids.len();
-        let set_count = schedule.set_ids.len();
-        self.evaluated_sets = FixedBitSet::with_capacity(set_count);
-        self.completed_systems = FixedBitSet::with_capacity(sys_count);
+        self.skipped_systems = FixedBitSet::with_capacity(sys_count);
         self.unapplied_systems = FixedBitSet::with_capacity(sys_count);
         self.plan = Plan::new(schedule);
     }
@@ -100,12 +106,12 @@ impl SystemExecutor for SingleThreadedExecutor {
             .filter(|mode| mode.0)
             .map(|_| crate::query::SerialQueryIteration::enter());
 
+        self.skipped_systems.clear();
         // If stepping is enabled, make sure we skip those systems that should
         // not be run.
         #[cfg(feature = "bevy_debug_stepping")]
         if let Some(skipped_systems) = _skip_systems {
-            // mark skipped systems as completed
-            self.completed_systems |= skipped_systems;
+            self.skipped_systems |= skipped_systems;
         }
 
         #[cfg(feature = "hotpatching")]
@@ -114,48 +120,37 @@ impl SystemExecutor for SingleThreadedExecutor {
             .map(|r| r.last_changed())
             .unwrap_or_default();
 
-        for system_index in 0..schedule.systems.len() {
-            let system = &mut schedule.systems[system_index].system;
+        let mut next_set = 0;
+        for system_index in 0..self.plan.systems.len() {
+            let PlannedSystem {
+                first_of_sets,
+                has_conditions,
+                is_sync_point,
+                has_deferred,
+            } = self.plan.systems[system_index];
 
             #[cfg(feature = "trace")]
-            let name = system.name();
+            let name = schedule.systems[system_index].system.name();
             #[cfg(feature = "trace")]
             let should_run_span = info_span!("check_conditions", name = name.to_string()).entered();
 
-            let mut should_run = !self.completed_systems.contains(system_index);
-            for &set_idx in &self.plan.sets[self.plan.sets_of_systems[system_index].clone()] {
-                if self.evaluated_sets.contains(set_idx) {
-                    continue;
-                }
+            if first_of_sets > 0 {
+                let sets = next_set..next_set + first_of_sets as usize;
+                next_set = sets.end;
+                self.skip_closed_sets(sets, system_index, schedule, world, error_handler);
+            }
+            let mut should_run = !self.skipped_systems.contains(system_index);
 
-                // evaluate system set's conditions
-                let set_conditions_met = evaluate_and_fold_conditions(
-                    &mut schedule.set_conditions[set_idx],
+            let system = &mut schedule.systems[system_index].system;
+            if has_conditions {
+                should_run &= evaluate_and_fold_conditions(
+                    &mut schedule.system_conditions[system_index],
                     world,
                     error_handler,
                     system,
-                    true,
+                    false,
                 );
-
-                if !set_conditions_met {
-                    self.completed_systems
-                        .union_with(&schedule.systems_in_sets_with_conditions[set_idx]);
-                }
-
-                should_run &= set_conditions_met;
-                self.evaluated_sets.insert(set_idx);
             }
-
-            // evaluate system's conditions
-            let system_conditions_met = evaluate_and_fold_conditions(
-                &mut schedule.system_conditions[system_index],
-                world,
-                error_handler,
-                system,
-                false,
-            );
-
-            should_run &= system_conditions_met;
 
             #[cfg(feature = "trace")]
             should_run_span.exit();
@@ -165,14 +160,11 @@ impl SystemExecutor for SingleThreadedExecutor {
                 system.refresh_hotpatch();
             }
 
-            // system has either been skipped or will run
-            self.completed_systems.insert(system_index);
-
             if !should_run {
                 continue;
             }
 
-            if self.plan.sync_points.contains(system_index) {
+            if is_sync_point {
                 self.apply_deferred(schedule, world);
                 continue;
             }
@@ -205,7 +197,7 @@ impl SystemExecutor for SingleThreadedExecutor {
                 (f)();
             }
 
-            if self.plan.deferred_systems.contains(system_index) {
+            if has_deferred {
                 self.unapplied_systems.insert(system_index);
             }
         }
@@ -213,8 +205,6 @@ impl SystemExecutor for SingleThreadedExecutor {
         if self.apply_final_deferred {
             self.apply_deferred(schedule, world);
         }
-        self.evaluated_sets.clear();
-        self.completed_systems.clear();
     }
 
     fn set_apply_final_deferred(&mut self, apply_final_deferred: bool) {
@@ -228,16 +218,40 @@ impl SingleThreadedExecutor {
     /// [`Schedule`]: crate::schedule::Schedule
     pub const fn new() -> Self {
         Self {
-            evaluated_sets: FixedBitSet::new(),
-            completed_systems: FixedBitSet::new(),
+            skipped_systems: FixedBitSet::new(),
             unapplied_systems: FixedBitSet::new(),
             apply_final_deferred: true,
             plan: Plan {
-                sync_points: FixedBitSet::new(),
-                deferred_systems: FixedBitSet::new(),
+                systems: Vec::new(),
                 sets: Vec::new(),
-                sets_of_systems: Vec::new(),
             },
+        }
+    }
+
+    /// Evaluates the conditions of `sets` in [`Plan::sets`], and skips the systems of those that fail.
+    ///
+    /// Out of line, because few systems are the first of a set and the run loop is much shorter without it.
+    #[inline(never)]
+    fn skip_closed_sets(
+        &mut self,
+        sets: Range<usize>,
+        first_system: usize,
+        schedule: &mut SystemSchedule,
+        world: &mut World,
+        error_handler: ErrorHandler,
+    ) {
+        for &set_index in &self.plan.sets[sets] {
+            let is_open = evaluate_and_fold_conditions(
+                &mut schedule.set_conditions[set_index],
+                world,
+                error_handler,
+                &schedule.systems[first_system].system,
+                true,
+            );
+            if !is_open {
+                self.skipped_systems
+                    .union_with(&schedule.systems_in_sets_with_conditions[set_index]);
+            }
         }
     }
 
@@ -293,4 +307,124 @@ fn evaluate_and_fold_conditions(
             )
         })
         .fold(true, |acc, res| acc && res)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{sync::Arc, vec::Vec};
+    use bevy_tasks::{ComputeTaskPool, TaskPool};
+    use rand::{rngs::StdRng, RngExt, SeedableRng};
+    use std::sync::Mutex;
+
+    use crate::{
+        prelude::*,
+        schedule::{MultiThreadedExecutor, ScheduleLabel, SingleThreadedExecutor},
+    };
+
+    const SYSTEMS: usize = 90;
+    const SETS: usize = 14;
+    const FLAGS: u32 = 8;
+
+    #[derive(Resource)]
+    struct Flags(u32);
+
+    #[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+    enum Sets {
+        Order(usize),
+        Conditional(usize),
+    }
+
+    #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+    struct Random;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Event {
+        Ran(usize),
+        Asked(u32),
+    }
+
+    type Events = Arc<Mutex<Vec<Event>>>;
+
+    /// One chain of systems in random conditional sets, the same for every call with the same `seed`.
+    /// Each system flips a flag that some of the conditions read.
+    fn random_schedule(seed: u64, events: &Events) -> Schedule {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut asked = 0;
+        let mut condition = |rng: &mut StdRng| {
+            let flag = 1 << rng.random_range(0..FLAGS);
+            asked += 1;
+            let (events, event) = (events.clone(), Event::Asked(asked));
+            move |flags: Res<Flags>| {
+                events.lock().unwrap().push(event);
+                flags.0 & flag != 0
+            }
+        };
+
+        let mut schedule = Schedule::new(Random);
+        for set in 0..SETS {
+            let mut config = Sets::Conditional(set).into_configs();
+            if set > 0 && rng.random_bool(0.6) {
+                config = config.in_set(Sets::Conditional(rng.random_range(0..set)));
+            }
+            for _ in 0..rng.random_range(0..3) {
+                config = config.run_if(condition(&mut rng));
+            }
+            schedule.configure_sets(config);
+        }
+        for index in 0..SYSTEMS {
+            let events = events.clone();
+            let flip = 1 << rng.random_range(0..FLAGS);
+            let ran = move || events.lock().unwrap().push(Event::Ran(index));
+            let mut config = if rng.random_bool(0.2) {
+                (move |mut commands: Commands| {
+                    ran();
+                    commands.queue(move |world: &mut World| {
+                        world.resource_mut::<Flags>().0 ^= flip;
+                    });
+                })
+                .into_configs()
+            } else {
+                (move |mut flags: ResMut<Flags>| {
+                    ran();
+                    flags.0 ^= flip;
+                })
+                .into_configs()
+            };
+            config = config.in_set(Sets::Order(index));
+            if index > 0 {
+                config = config.after(Sets::Order(index - 1));
+            }
+            for _ in 0..rng.random_range(0..4) {
+                config = config.in_set(Sets::Conditional(rng.random_range(0..SETS)));
+            }
+            for _ in 0..rng.random_range(0..3) {
+                config = config.run_if(condition(&mut rng));
+            }
+            schedule.add_systems(config);
+        }
+        schedule
+    }
+
+    /// The multi-threaded executor keeps its own books on sets and conditions. With all systems in
+    /// one chain, both have to ask and run the same things in the same order.
+    #[test]
+    fn asks_and_runs_what_the_multi_threaded_executor_does() {
+        ComputeTaskPool::get_or_init(TaskPool::default);
+        for seed in 0..if cfg!(miri) { 2 } else { 60 } {
+            let [single, multi] = [true, false].map(|single_threaded| {
+                let events = Events::default();
+                let mut world = World::new();
+                world.insert_resource(Flags(0b1011_0110));
+                let mut schedule = random_schedule(seed, &events);
+                if single_threaded {
+                    schedule.set_executor(SingleThreadedExecutor::new());
+                } else {
+                    schedule.set_executor(MultiThreadedExecutor::new());
+                }
+                (0..12).for_each(|_| schedule.run(&mut world));
+                events.lock().unwrap().clone()
+            });
+            assert_eq!(single, multi, "seed {seed}");
+        }
+    }
 }
