@@ -880,9 +880,10 @@ impl SparseSets {
         component_info: &ComponentInfo,
     ) -> &mut ComponentSparseSet {
         if !self.sets.contains(component_info.id()) {
+            // Most sets hold a resource, which has one value.
             self.sets.insert(
                 component_info.id(),
-                ComponentSparseSet::new(component_info, 64),
+                ComponentSparseSet::new(component_info, 1),
             );
         }
 
