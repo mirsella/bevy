@@ -274,6 +274,11 @@ fn update_accessibility_nodes(
     mut sync: Local<TreeSync>,
     _non_send_marker: NonSendMarker,
 ) {
+    if !(accessibility_requested.get() && manage_accessibility_updates.get()) {
+        // Another owner or a fresh activation may replace the published tree.
+        sync.stale = true;
+        return;
+    }
     // Rebuilding clones every node and makes the platform adapter diff the
     // whole tree, so only do it when its structure changed; nodes that only
     // changed content, such as animated bounds, are sent on their own.
@@ -281,11 +286,6 @@ fn update_accessibility_nodes(
     // Changed nodes are only known now, so an update that the early returns
     // below defer must send the whole tree.
     sync.stale = full || !changes.changed_nodes.is_empty();
-    if !(accessibility_requested.get() && manage_accessibility_updates.get()) {
-        // Another owner or a fresh activation may replace the published tree.
-        sync.stale = true;
-        return;
-    }
     ACCESS_KIT_ADAPTERS.with_borrow_mut(|adapters| {
         let Ok((primary_window_id, primary_window)) = primary_window.single() else {
             return;
