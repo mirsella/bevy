@@ -38,7 +38,9 @@ pub struct SystemWithAccess {
     pub(crate) system: ScheduleSystem,
     /// The access returned by [`System::initialize`].
     /// This will be empty if the system has not been initialized yet.
-    pub(crate) access: FilteredAccessSet,
+    ///
+    /// Boxed, because running a schedule walks its systems and mostly does not look at their access.
+    pub(crate) access: Box<FilteredAccessSet>,
 }
 
 impl SystemWithAccess {
@@ -47,7 +49,7 @@ impl SystemWithAccess {
     pub fn new(system: ScheduleSystem) -> Self {
         Self {
             system,
-            access: FilteredAccessSet::new(),
+            access: Box::default(),
         }
     }
 
@@ -134,16 +136,18 @@ pub struct ConditionWithAccess {
     pub condition: BoxedCondition,
     /// The access returned by [`System::initialize`].
     /// This will be empty if the system has not been initialized yet.
-    pub access: FilteredAccessSet,
+    ///
+    /// Boxed for the same reason as the access in [`SystemWithAccess`].
+    pub access: Box<FilteredAccessSet>,
 }
 
 impl ConditionWithAccess {
     /// Constructs a new [`ConditionWithAccess`] from a [`BoxedCondition`].
     /// The `access` will initially be empty.
-    pub const fn new(condition: BoxedCondition) -> Self {
+    pub fn new(condition: BoxedCondition) -> Self {
         Self {
             condition,
-            access: FilteredAccessSet::new(),
+            access: Box::default(),
         }
     }
 }
@@ -571,12 +575,12 @@ impl Systems {
             let Some(system) = self.nodes.get_mut(key).and_then(|node| node.get_mut()) else {
                 continue;
             };
-            system.access = system.system.initialize(world);
+            *system.access = system.system.initialize(world);
             let Some(conditions) = self.conditions.get_mut(key) else {
                 continue;
             };
             for condition in conditions {
-                condition.access = condition.condition.initialize(world);
+                *condition.access = condition.condition.initialize(world);
             }
         }
     }
@@ -855,7 +859,7 @@ impl SystemSets {
                 continue;
             };
             for condition in &mut conditions[uninit.uninitialized_conditions] {
-                condition.access = condition.initialize(world);
+                *condition.access = condition.initialize(world);
             }
         }
     }

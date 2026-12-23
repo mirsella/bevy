@@ -5,6 +5,7 @@ mod single_threaded;
 use alloc::{boxed::Box, vec, vec::Vec};
 use bevy_utils::prelude::DebugName;
 use core::any::TypeId;
+use smallvec::SmallVec;
 
 pub use self::single_threaded::SingleThreadedExecutor;
 
@@ -51,6 +52,9 @@ pub fn default_executor() -> Box<dyn SystemExecutor> {
     Box::new(SingleThreadedExecutor::new())
 }
 
+/// The conditions of one system or system set. Most have one, which is then read in place.
+pub(super) type ConditionList = SmallVec<[ConditionWithAccess; 1]>;
+
 /// Holds systems and conditions of a [`Schedule`](super::Schedule) sorted in topological order
 /// (along with dependency information for `multi_threaded` execution).
 ///
@@ -63,7 +67,7 @@ pub struct SystemSchedule {
     /// Indexed by system node id.
     pub(super) systems: Vec<SystemWithAccess>,
     /// Indexed by system node id.
-    pub(super) system_conditions: Vec<Vec<ConditionWithAccess>>,
+    pub(super) system_conditions: Vec<ConditionList>,
     /// Indexed by system node id.
     /// Number of systems that the system immediately depends on.
     #[cfg_attr(
@@ -84,7 +88,7 @@ pub struct SystemSchedule {
     /// List of system set node ids.
     pub(super) set_ids: Vec<SystemSetKey>,
     /// Indexed by system set node id.
-    pub(super) set_conditions: Vec<Vec<ConditionWithAccess>>,
+    pub(super) set_conditions: Vec<ConditionList>,
     /// Indexed by system set node id.
     /// List of systems that are in sets that have conditions.
     ///

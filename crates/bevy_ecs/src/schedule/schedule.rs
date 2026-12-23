@@ -1402,7 +1402,7 @@ impl ScheduleGraph {
             }
 
             if let Some(node_conditions) = self.systems.get_conditions_mut(key) {
-                *node_conditions = conditions;
+                *node_conditions = conditions.into_vec();
             }
         }
 
@@ -1412,7 +1412,7 @@ impl ScheduleGraph {
             .zip(schedule.set_conditions.drain(..))
         {
             if let Some(node_conditions) = self.system_sets.get_conditions_mut(key) {
-                *node_conditions = conditions;
+                *node_conditions = conditions.into_vec();
             }
         }
 
@@ -1432,12 +1432,16 @@ impl ScheduleGraph {
             let system = self.systems.node_mut(key).unwrap().inner.take().unwrap();
             let conditions = core::mem::take(self.systems.get_conditions_mut(key).unwrap());
             schedule.systems.push(system);
-            schedule.system_conditions.push(conditions);
+            schedule
+                .system_conditions
+                .push(conditions.into_iter().collect());
         }
 
         for &key in &schedule.set_ids {
             let conditions = core::mem::take(self.system_sets.get_conditions_mut(key).unwrap());
-            schedule.set_conditions.push(conditions);
+            schedule
+                .set_conditions
+                .push(conditions.into_iter().collect());
         }
 
         Ok(build_metadata)
