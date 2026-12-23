@@ -919,12 +919,12 @@ impl RenderCommand<TransparentUi> for DrawCachedSurface {
         SRes<PipelineCache>,
     );
     type ViewQuery = Read<ViewUniformOffset>;
-    type ItemQuery = (Read<UiIndexedBatch>, Option<Read<CachedDraw>>);
+    type ItemQuery = (Read<UiIndexedBatch>, Read<CachedDraw>);
 
     fn render<'w>(
         item: &TransparentUi,
         offset: &'w ViewUniformOffset,
-        batch: Option<(&'w UiIndexedBatch, Option<&'w CachedDraw>)>,
+        batch: Option<(&'w UiIndexedBatch, &'w CachedDraw)>,
         (cache, mesh, pipelines): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
@@ -943,12 +943,15 @@ impl RenderCommand<TransparentUi> for DrawCachedSurface {
         ) else {
             return RenderCommandResult::Failure("missing surface draw bindings");
         };
-        let replay = cached.filter(|draw| draw.reuse).and_then(|draw| {
-            Some((
-                pipelines.get_render_pipeline(draw.pipeline)?,
-                cache.pixels(&draw.key)?,
-            ))
-        });
+        let replay = cached
+            .reuse
+            .then(|| {
+                Some((
+                    pipelines.get_render_pipeline(cached.pipeline)?,
+                    cache.pixels(&cached.key)?,
+                ))
+            })
+            .flatten();
         let pipeline = if let Some((pipeline, _)) = replay {
             pipeline
         } else {

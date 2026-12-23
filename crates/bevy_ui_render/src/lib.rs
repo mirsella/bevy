@@ -502,6 +502,7 @@ impl ExtractedUiNodes {
 ///
 /// They are reused every frame: spawning and despawning one per item costs more than queueing it. A
 /// batch left from an earlier frame is never drawn, because items are queued with an empty batch range.
+/// Any other component a draw function reads must be written in the frame that queues the item.
 #[derive(SystemParam)]
 pub struct UiItemEntities<'w, 's> {
     commands: Commands<'w, 's>,

@@ -483,7 +483,7 @@ fn queue_surfaces(
         ),
         With<ExtractedView>,
     >,
-    views: Query<(&ExtractedView, Has<cache::UiCachedSurfaces>)>,
+    views: Query<&ExtractedView>,
     cache: Res<PipelineCache>,
     draw_functions: Res<DrawFunctions<TransparentUi>>,
     mut prepared: ResMut<SurfacePipelineVariants>,
@@ -496,7 +496,7 @@ fn queue_surfaces(
         if prepared.0.contains_key(&entity) {
             continue;
         }
-        let Ok((view, _)) = views.get(camera.0) else {
+        let Ok(view) = views.get(camera.0) else {
             continue;
         };
         let target_format = ui_render_target_format(view.target_format);
@@ -525,12 +525,11 @@ fn queue_surfaces(
     let draw_function = draw_functions
         .read()
         .id::<(SetItemPipeline, DrawUiMesh<SurfaceVertex>)>();
-    let cached_draw_function = draw_functions.read().id::<cache::DrawCachedSurface>();
     for (index, surface) in extracted.nodes.iter().enumerate() {
         let Ok((_, camera, _, variants)) = ui_views.get(surface.camera) else {
             continue;
         };
-        let Ok((view, cached)) = views.get(camera.0) else {
+        let Ok(view) = views.get(camera.0) else {
             continue;
         };
         let Some(phase) = phases.get_mut(&view.retained_view_entity) else {
@@ -544,11 +543,7 @@ fn queue_surfaces(
         });
         let pipeline = choices[shader as usize];
         phase.add_transient(TransparentUi {
-            draw_function: if cached {
-                cached_draw_function
-            } else {
-                draw_function
-            },
+            draw_function,
             pipeline,
             entity: (surface.render_entity, surface.entity),
             sort_key: FloatOrd(surface.z_order),
@@ -572,8 +567,10 @@ fn prepare_surfaces(
     pipeline: Res<SurfacePipeline>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
     prepared: Res<SurfacePipelineVariants>,
+    draw_functions: Res<DrawFunctions<TransparentUi>>,
     mut caching: cache::SurfaceCachePreparation,
 ) {
+    let cached_draw_function = draw_functions.read().id::<cache::DrawCachedSurface>();
     let ExtractedSurfaces { nodes, texels } = &mut *extracted;
     caching.begin_frame(nodes);
     if let Some(view_binding) = view_uniforms.uniforms.binding()
@@ -630,7 +627,10 @@ fn prepare_surfaces(
                     );
                 if isolated {
                     // Only actual cached draws own a separate texture. Warming
-                    // and unsupported items keep ordinary reference batching.
+                    // and unsupported items keep ordinary reference batching, and
+                    // a draw that ignores the `CachedDraw` an earlier frame may
+                    // have left on their reused entity.
+                    phase.items[item_index].draw_function = cached_draw_function;
                     first = None;
                 }
                 // Preserve the original draw count: adjacent compatible paints
