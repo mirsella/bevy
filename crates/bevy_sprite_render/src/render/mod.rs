@@ -1029,14 +1029,17 @@ pub fn prepare_sprite_image_bind_groups(
 }
 
 pub fn extract_srgb_sprite_camera_phases(
+    mut commands: Commands,
     mut srgb_phases: ResMut<ViewSortedRenderPhases<SrgbTransparent2d>>,
-    cameras: Extract<Query<(Entity, &Camera), With<Camera2d>>>,
+    cameras: Extract<Query<(Entity, RenderEntity, &Camera), With<Camera2d>>>,
     mut live_entities: Local<HashSet<RetainedViewEntity>>,
 ) {
     live_entities.clear();
 
-    for (main_entity, camera) in &cameras {
+    for (main_entity, render_entity, camera) in &cameras {
         if !camera.is_active {
+            // This holds a GPU texture, which a camera that is switched off doesn't need.
+            commands.entity(render_entity).remove::<SrgbSpriteTexture>();
             continue;
         }
 
