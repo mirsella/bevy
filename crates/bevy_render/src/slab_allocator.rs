@@ -74,6 +74,10 @@ where
 
     /// Additional buffer usages to add to any vertex or index buffers created.
     pub extra_buffer_usages: BufferUsages,
+
+    /// Slabs emptied by a [`DeallocationStage`] that ended in
+    /// [`DeallocationStage::defer`].
+    deferred_empty_slabs: HashSet<SlabId<I>>,
 }
 
 /// Describes the type of the data that a [`SlabAllocator`] will store.
@@ -484,7 +488,8 @@ where
 /// [`SlabAllocator::stage_deallocation`] to create a [`DeallocationStage`],
 /// call [`Self::free`] to deallocate objects, and finally call
 /// [`Self::commit`]. You must call [`Self::commit`] in order to ensure that
-/// newly-empty slabs are deallocated.
+/// newly-empty slabs are deallocated. If you're about to allocate again, call
+/// [`Self::defer`] instead.
 pub struct DeallocationStage<'a, I>
 where
     I: SlabItem,
@@ -524,9 +529,20 @@ where
 
     /// Performs all the free operations.
     ///
-    /// You must call this method if you called [`Self::free`].
+    /// You must call this method or [`Self::defer`] if you called [`Self::free`].
     pub fn commit(mut self) {
         self.allocator.free_empty_slabs(self.empty_slabs.drain());
+    }
+
+    /// Performs all the free operations, but keeps the slabs that became empty,
+    /// so that the allocations that follow can refill them.
+    ///
+    /// Creating a slab is expensive, so do this when objects are freed only to be
+    /// allocated again. Call [`SlabAllocator::free_unused_slabs`] afterward.
+    pub fn defer(mut self) {
+        self.allocator
+            .deferred_empty_slabs
+            .extend(self.empty_slabs.drain());
     }
 }
 
@@ -596,6 +612,7 @@ where
             key_to_slab: HashMap::default(),
             slab_layouts: HashMap::default(),
             extra_buffer_usages: BufferUsages::empty(),
+            deferred_empty_slabs: HashSet::default(),
         }
     }
 }
@@ -946,6 +963,13 @@ where
             });
             self.slabs.remove(&empty_slab);
         }
+    }
+
+    /// Frees the slabs that [`DeallocationStage::defer`] kept and that are still
+    /// empty.
+    pub fn free_unused_slabs(&mut self) {
+        let slabs = core::mem::take(&mut self.deferred_empty_slabs);
+        self.free_empty_slabs(slabs.into_iter());
     }
 
     /// Get the number of allocated slabs
@@ -1332,5 +1356,51 @@ mod tests {
             allocator.slabs.get(&slab_id),
             Some(Slab::LargeObject(_))
         ));
+    }
+
+    /// Frees each of `keys`, keeping the slabs that become empty.
+    fn free_and_defer(allocator: &mut SlabAllocator<TestItem>, keys: impl Iterator<Item = u32>) {
+        let mut stage = allocator.stage_deallocation();
+        for key in keys {
+            stage.free(&key);
+        }
+        stage.defer();
+    }
+
+    /// An object that's freed and then allocated again must get its slab back
+    /// instead of a new one.
+    #[test]
+    fn deferred_slab_is_refilled() {
+        let (device, queue) = create_dummy_device();
+        let mut allocator = SlabAllocator::<TestItem>::new();
+
+        allocate_round(&mut allocator, 0..1, 256, &device, &queue);
+        let slab_id = allocator.key_to_slab[&0];
+
+        free_and_defer(&mut allocator, 0..1);
+        allocate_round(&mut allocator, 0..1, 256, &device, &queue);
+        allocator.free_unused_slabs();
+
+        assert_eq!(allocator.slab_count(), 1);
+        assert_eq!(allocator.key_to_slab[&0], slab_id);
+        assert!(allocator.slab_allocation_slice(&0, slab_id).is_some());
+    }
+
+    /// Deferred slabs that nothing refilled must be reclaimed, whether they're
+    /// shared or belong to one large object.
+    #[test]
+    fn deferred_slabs_left_empty_are_freed() {
+        let (device, queue) = create_dummy_device();
+        let mut allocator = SlabAllocator::<TestItem>::new();
+
+        allocate_round(&mut allocator, 0..1, 256, &device, &queue);
+        allocate_large_round(&mut allocator, 1..2, &device, &queue);
+        assert_eq!(allocator.slab_count(), 2);
+
+        free_and_defer(&mut allocator, 0..2);
+        assert_eq!(allocator.slab_count(), 2);
+        allocator.free_unused_slabs();
+
+        assert_eq!(allocator.slab_count(), 0);
     }
 }

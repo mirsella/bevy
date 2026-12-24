@@ -420,6 +420,9 @@ impl MeshAllocator {
         // Perform growth.
         allocation_stage.commit(render_device, render_queue);
 
+        // Reclaim the slabs that `free_meshes` emptied and no mesh refilled.
+        self.slab_allocator.free_unused_slabs();
+
         // Copy new mesh data in.
         for (mesh_id, mesh) in &extracted_meshes.extracted {
             self.copy_mesh_vertex_data(mesh_id, mesh, render_device, render_queue);
@@ -497,6 +500,9 @@ impl MeshAllocator {
 
     /// Frees allocations for meshes that were removed, modified, or re-extracted
     /// this frame.
+    ///
+    /// Slabs that become empty stay until [`Self::allocate_meshes`], which refills
+    /// or frees them.
     fn free_meshes(&mut self, extracted_meshes: &ExtractedAssets<RenderMesh>) {
         let mut deallocation_stage = self.slab_allocator.stage_deallocation();
 
@@ -521,7 +527,9 @@ impl MeshAllocator {
             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::MorphTarget));
         }
 
-        deallocation_stage.commit();
+        // A mesh that changes every frame is often alone in its slab. Keep that slab
+        // for `allocate_meshes` to refill, because creating another one is expensive.
+        deallocation_stage.defer();
     }
 }
 
@@ -722,6 +730,7 @@ mod tests {
         // Being present in `added` alone must be enough to release the previous
         // allocation.
         mesh_allocator.free_meshes(&extracted_meshes);
+        mesh_allocator.free_unused_slabs();
 
         assert!(
             mesh_allocator.key_to_slab.is_empty(),
@@ -755,6 +764,7 @@ mod tests {
         let mut extracted_meshes = ExtractedAssets::<RenderMesh>::default();
         extracted_meshes.modified.insert(mesh_id);
         mesh_allocator.free_meshes(&extracted_meshes);
+        mesh_allocator.free_unused_slabs();
 
         assert!(
             mesh_allocator.key_to_slab.is_empty(),
@@ -800,6 +810,7 @@ mod tests {
         ));
 
         mesh_allocator.free_meshes(&extracted_meshes);
+        mesh_allocator.free_unused_slabs();
 
         assert!(
             mesh_allocator.key_to_slab.is_empty(),
