@@ -218,19 +218,18 @@ fn load_mesh2d_bindings(
     // Adreno GLES can fail linking dynamically indexed Mesh2d uniform reads when
     // the fragment shader consumes varyings (reproduced on Chrome / Adreno 725).
     // Keep the uniform layout and batch capacity; select instances with literal
-    // indices instead. Check the actual backend, including dual-feature WASM builds.
+    // indices instead. Check the actual backend, because one build can hold several.
     let workaround_batch_size = batch_size.filter(|_| {
-        cfg!(target_arch = "wasm32")
-            && needs_mesh2d_uniform_index_workaround(
-                adapter_info.backend.into(),
-                adapter_info.vendor,
-                &adapter_info.name,
-            )
+        needs_mesh2d_uniform_index_workaround(
+            adapter_info.backend.into(),
+            adapter_info.vendor,
+            &adapter_info.name,
+        )
     });
     let handle: Handle<Shader> = if let Some(batch_size) = workaround_batch_size {
         tracing::info!(
             batch_size,
-            "Using Adreno WebGL Mesh2d uniform indexing workaround"
+            "Using Adreno OpenGL Mesh2d uniform indexing workaround"
         );
         // Only this generated accessor requires a rebuild to change. The bindings,
         // types and mesh functions remain embedded assets with normal hot reload.
