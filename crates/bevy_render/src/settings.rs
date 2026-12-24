@@ -131,8 +131,10 @@ impl Default for WgpuSettings {
         #[cfg(not(debug_assertions))]
         {
             // wgpu executes additional necessary logic during validation passes for the DX12 backend,
-            // so the `VALIDATION_INDIRECT_CALL` flag should stay for DX12.
-            if !backends.is_some_and(|backends| backends.contains(Backends::DX12)) {
+            // so the `VALIDATION_INDIRECT_CALL` flag should stay for DX12. Asking for all backends
+            // names DX12 also where it is not compiled in.
+            let compiled = wgpu::Instance::enabled_backend_features();
+            if !backends.is_some_and(|backends| (backends & compiled).contains(Backends::DX12)) {
                 // Removing this flag improves performance.
                 instance_flags.remove(InstanceFlags::VALIDATION_INDIRECT_CALL);
             }
