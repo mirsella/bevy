@@ -34,6 +34,16 @@ impl ColorAttachment {
         }
     }
 
+    /// The same attachment, not used yet, for another texture.
+    pub(crate) fn with_texture(&self, texture: CachedTexture) -> Self {
+        Self::new(
+            texture,
+            self.resolve_target.clone(),
+            self.previous_frame_texture.clone(),
+            self.clear_color,
+        )
+    }
+
     /// Get this texture view as an attachment. The attachment will be cleared with a value of
     /// `clear_color` if this is the first time calling this function, otherwise it will be loaded.
     ///
