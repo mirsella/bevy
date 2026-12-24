@@ -177,15 +177,26 @@ async fn find_adapter_by_name(
     None
 }
 
-/// Initializes the renderer by retrieving and preparing the GPU instance, device and queue
-/// for the specified backend.
-pub async fn initialize_renderer(
+/// Why [`find_gpu`] found nothing.
+#[derive(thiserror::Error, Debug)]
+enum NoGpu {
+    #[error(transparent)]
+    Surface(#[from] wgpu::CreateSurfaceError),
+    #[error(transparent)]
+    Adapter(#[from] wgpu::RequestAdapterError),
+}
+
+/// Finds a GPU that can draw to the window through one of the `backends`. If there is none, the
+/// window is free again on return: the surface is dropped, and then the instance.
+async fn find_gpu(
     backends: Backends,
-    primary_window: Option<RawHandleWrapperHolder>,
+    primary_window: Option<&RawHandleWrapperHolder>,
     options: &WgpuSettings,
     #[cfg(feature = "raw_vulkan_init")]
-    raw_vulkan_init_settings: raw_vulkan_init::RawVulkanInitSettings,
-) -> RenderResources {
+    raw_vulkan_init_settings: &raw_vulkan_init::RawVulkanInitSettings,
+    #[cfg(feature = "raw_vulkan_init")]
+    additional_vulkan_features: &mut raw_vulkan_init::AdditionalVulkanFeatures,
+) -> Result<(Instance, Option<wgpu::Surface<'static>>, Adapter), NoGpu> {
     let instance_descriptor = wgpu::InstanceDescriptor {
         backends,
         flags: options.instance_flags,
@@ -212,12 +223,10 @@ pub async fn initialize_renderer(
     #[cfg(not(feature = "raw_vulkan_init"))]
     let instance = Instance::new(instance_descriptor);
     #[cfg(feature = "raw_vulkan_init")]
-    let mut additional_vulkan_features = raw_vulkan_init::AdditionalVulkanFeatures::default();
-    #[cfg(feature = "raw_vulkan_init")]
     let instance = raw_vulkan_init::create_raw_vulkan_instance(
         instance_descriptor,
-        &raw_vulkan_init_settings,
-        &mut additional_vulkan_features,
+        raw_vulkan_init_settings,
+        additional_vulkan_features,
     );
 
     let surface = primary_window.and_then(|wrapper| {
@@ -228,15 +237,12 @@ pub async fn initialize_renderer(
         if let Some(wrapper) = maybe_handle.as_ref() {
             // SAFETY: Plugins should be set up on the main thread.
             let handle = unsafe { wrapper.get_handle() };
-            Some(
-                instance
-                    .create_surface(handle)
-                    .expect("Failed to create wgpu surface"),
-            )
+            Some(instance.create_surface(handle))
         } else {
             None
         }
     });
+    let surface = surface.transpose()?;
 
     let force_fallback_adapter = std::env::var("WGPU_FORCE_FALLBACK_ADAPTER")
         .map_or(options.force_fallback_adapter, |v| {
@@ -254,7 +260,7 @@ pub async fn initialize_renderer(
     };
 
     #[cfg(not(target_family = "wasm"))]
-    let mut selected_adapter = if let Some(adapter_name) = desired_adapter_name {
+    let selected_adapter = if let Some(adapter_name) = desired_adapter_name {
         find_adapter_by_name(
             &instance,
             options,
@@ -266,25 +272,64 @@ pub async fn initialize_renderer(
         None
     };
     #[cfg(target_family = "wasm")]
-    let mut selected_adapter = None;
+    let selected_adapter = None;
 
     #[cfg(target_family = "wasm")]
     if desired_adapter_name.is_some() {
         warn!("Choosing an adapter is not supported on wasm.");
     }
 
-    if selected_adapter.is_none() {
+    let adapter = if let Some(adapter) = selected_adapter {
+        adapter
+    } else {
         debug!(
             "Searching for adapter with options: {:?}",
             request_adapter_options
         );
-        selected_adapter = instance
-            .request_adapter(&request_adapter_options)
-            .await
-            .ok();
-    }
+        instance.request_adapter(&request_adapter_options).await?
+    };
 
-    let adapter = selected_adapter.expect(GPU_NOT_FOUND_ERROR_MESSAGE);
+    Ok((instance, surface, adapter))
+}
+
+/// Initializes the renderer by retrieving and preparing the GPU instance, device and queue
+/// for the specified backend. OpenGL is started only if no other backend finds a GPU.
+pub async fn initialize_renderer(
+    backends: Backends,
+    primary_window: Option<RawHandleWrapperHolder>,
+    options: &WgpuSettings,
+    #[cfg(feature = "raw_vulkan_init")]
+    raw_vulkan_init_settings: raw_vulkan_init::RawVulkanInitSettings,
+) -> RenderResources {
+    #[cfg(feature = "raw_vulkan_init")]
+    let mut additional_vulkan_features = raw_vulkan_init::AdditionalVulkanFeatures::default();
+
+    let fallback = backends & Backends::GL & Instance::enabled_backend_features();
+    let mut tried = backends;
+    if backends != fallback {
+        tried.remove(fallback);
+    }
+    let (instance, _surface, adapter) = loop {
+        let found = find_gpu(
+            tried,
+            primary_window.as_ref(),
+            options,
+            #[cfg(feature = "raw_vulkan_init")]
+            &raw_vulkan_init_settings,
+            #[cfg(feature = "raw_vulkan_init")]
+            &mut additional_vulkan_features,
+        )
+        .await;
+        match found {
+            Ok(gpu) => break gpu,
+            Err(reason) if !(fallback - tried).is_empty() => {
+                warn!("Trying OpenGL, because {tried:?} did not work: {reason}");
+                tried = fallback;
+            }
+            Err(NoGpu::Surface(error)) => panic!("Failed to create wgpu surface: {error:?}"),
+            Err(NoGpu::Adapter(_)) => panic!("{GPU_NOT_FOUND_ERROR_MESSAGE}"),
+        }
+    };
     let adapter_info = adapter.get_info();
     info!("{:?}", adapter_info);
 
@@ -326,6 +371,11 @@ pub async fn initialize_renderer(
         // err on the side of being conservative. We can't claim 'higher' limits that are supported
         // but we can constrain to 'lower' limits.
         limits = limits.or_worse_values_from(constrained_limits);
+    }
+    if adapter_info.backend == wgpu::Backend::Gl {
+        // Many Mali drivers allow storage buffers in fragment shaders only, but wgpu reports their
+        // number for every stage. With none, meshes are drawn from uniform buffers, as in WebGL2.
+        limits.max_storage_buffers_per_shader_stage = 0;
     }
 
     let device_descriptor = wgpu::DeviceDescriptor {

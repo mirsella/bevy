@@ -73,6 +73,14 @@ pub(crate) fn create_raw_vulkan_instance(
     settings: &RawVulkanInitSettings,
     additional_features: &mut AdditionalVulkanFeatures,
 ) -> Instance {
+    if !instance_descriptor
+        .backends
+        .contains(wgpu::Backends::VULKAN)
+    {
+        // The callbacks of a failed try with Vulkan may have left something here.
+        *additional_features = AdditionalVulkanFeatures::default();
+        return Instance::new(instance_descriptor);
+    }
     // SAFETY: Registering callbacks is unsafe. Callback authors promise not to remove features
     // or change the instance to something it does not support
     unsafe {
