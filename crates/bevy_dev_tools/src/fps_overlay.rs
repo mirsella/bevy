@@ -15,21 +15,20 @@ use bevy_ecs::{
 };
 use bevy_picking::Pickable;
 use bevy_reflect::Reflect;
-use bevy_render::storage::ShaderBuffer;
+use bevy_render::{renderer::RenderDevice, storage::ShaderBuffer};
 use bevy_text::{RemSize, TextColor, TextFont, TextSpan};
 use bevy_time::{Real, Time, Timer, TimerMode};
 use bevy_ui::{
     widget::{Text, TextUiWriter},
     ComputedUiRenderTargetInfo, FlexDirection, GlobalZIndex, Node, PositionType, Val,
 };
-#[cfg(not(all(target_arch = "wasm32", not(feature = "webgpu"))))]
 use bevy_ui_render::prelude::MaterialNode;
 use core::time::Duration;
 use tracing::warn;
 
-#[cfg(not(all(target_arch = "wasm32", not(feature = "webgpu"))))]
-use crate::frame_time_graph::FrameTimeGraphConfigUniform;
-use crate::frame_time_graph::{FrameTimeGraphPlugin, FrametimeGraphMaterial};
+use crate::frame_time_graph::{
+    FrameTimeGraphConfigUniform, FrameTimeGraphPlugin, FrametimeGraphMaterial,
+};
 
 /// [`GlobalZIndex`] used to render the fps overlay.
 ///
@@ -187,15 +186,13 @@ struct FrameTimeGraph;
 fn setup(
     mut commands: Commands,
     overlay_config: Res<FpsOverlayConfig>,
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(feature = "webgpu")),
-        expect(unused, reason = "Unused variables in wasm32 without webgpu feature")
-    )]
-    (mut frame_time_graph_materials, mut buffers): (
-        ResMut<Assets<FrametimeGraphMaterial>>,
-        ResMut<Assets<ShaderBuffer>>,
-    ),
+    render_device: Option<Res<RenderDevice>>,
+    mut frame_time_graph_materials: ResMut<Assets<FrametimeGraphMaterial>>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
+    // The graph reads its values from a storage buffer, which WebGL2 and OpenGL do not get.
+    let graph_is_supported =
+        render_device.is_none_or(|device| device.limits().max_storage_buffers_per_shader_stage > 0);
     commands
         .spawn((
             Node {
@@ -226,23 +223,16 @@ fn setup(
             ))
             .with_child((TextSpan::default(), overlay_config.text_config.clone()));
 
-            #[cfg(all(target_arch = "wasm32", not(feature = "webgpu")))]
-            {
-                if overlay_config.frame_time_graph_config.enabled {
-                    use tracing::warn;
-
-                    warn!("Frame time graph is not supported with WebGL. Consider if WebGPU is viable for your usecase.");
-                }
-            }
-            #[cfg(not(all(target_arch = "wasm32", not(feature = "webgpu"))))]
-            {
+            if graph_is_supported {
                 // Todo: Needs a better design that works with responsive sizing.
                 let font_size = 20.;
                 p.spawn((
                     Node {
                         width: Val::Px(font_size * FRAME_TIME_GRAPH_WIDTH_SCALE),
                         height: Val::Px(font_size * FRAME_TIME_GRAPH_HEIGHT_SCALE),
-                        display: if overlay_config.enabled && overlay_config.frame_time_graph_config.enabled {
+                        display: if overlay_config.enabled
+                            && overlay_config.frame_time_graph_config.enabled
+                        {
                             bevy_ui::Display::DEFAULT
                         } else {
                             bevy_ui::Display::None
@@ -266,6 +256,10 @@ fn setup(
                     })),
                     FrameTimeGraph,
                 ));
+            } else if overlay_config.frame_time_graph_config.enabled {
+                warn!(
+                    "The frame time graph needs storage buffers, which this device does not offer."
+                );
             }
         });
 }
