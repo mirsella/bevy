@@ -1,7 +1,6 @@
 #[cfg(feature = "hotpatching")]
 use crate::{change_detection::DetectChanges, HotPatchChanges};
 use crate::{
-    change_detection::Mut,
     entity::Entity,
     error::BevyError,
     prelude::{FromTemplate, Template},
@@ -769,24 +768,22 @@ impl World {
             );
         }
 
-        if !self.contains_resource::<CachedSystemId<S>>() {
-            let id = self.register_system(system);
-            self.insert_resource(CachedSystemId::<S>::new(id));
-            return id;
+        // Read the id in place: taking the resource out would move its entity to another table and
+        // back on every call.
+        if let Some(entity) = self.get_resource::<CachedSystemId<S>>().map(|id| id.entity)
+            && let Ok(mut entity_mut) = self.get_entity_mut(entity)
+        {
+            if !entity_mut.contains::<RegisteredSystem<I, O>>() {
+                entity_mut.insert(RegisteredSystem::new(Box::new(IntoSystem::into_system(
+                    system,
+                ))));
+            }
+            return SystemId::from_entity(entity);
         }
 
-        self.resource_scope(|world, mut id: Mut<CachedSystemId<S>>| {
-            if let Ok(mut entity) = world.get_entity_mut(id.entity) {
-                if !entity.contains::<RegisteredSystem<I, O>>() {
-                    entity.insert(RegisteredSystem::new(Box::new(IntoSystem::into_system(
-                        system,
-                    ))));
-                }
-            } else {
-                id.entity = world.register_system(system).entity();
-            }
-            SystemId::from_entity(id.entity)
-        })
+        let id = self.register_system(system);
+        self.insert_resource(CachedSystemId::<S>::new(id));
+        id
     }
 
     /// Removes a cached system and its [`CachedSystemId`] resource.
