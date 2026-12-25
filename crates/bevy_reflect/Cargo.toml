@@ -10,7 +10,9 @@ keywords = ["bevy"]
 rust-version = "1.87.0"
 
 [features]
-default = ["std", "smallvec", "indexmap", "debug", "auto_register_inventory"]
+# Not `auto_register_inventory`: every type would register itself when the program loads, which keeps all
+# reflection code in it. `reflect_auto_register` of the `bevy` crate turns it on.
+default = ["std", "smallvec", "indexmap", "debug"]
 
 # Features
 
