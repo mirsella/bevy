@@ -447,7 +447,7 @@ impl World {
                         if let Some(flag) = Observers::is_archetype_cached(event_key)
                             && let Some(by_component) = archetypes.by_component.get(component)
                         {
-                            for archetype in by_component.keys() {
+                            for archetype in by_component {
                                 let archetype = &mut archetypes.archetypes[archetype.index()];
                                 if archetype.contains(*component) {
                                     let no_longer_observed = archetype

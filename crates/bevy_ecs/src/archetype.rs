@@ -407,7 +407,7 @@ impl Archetype {
         let mut flags = ArchetypeFlags::empty();
         let mut component_ids = Vec::with_capacity(min_table + min_sparse);
         let mut component_infos = Vec::with_capacity(min_table + min_sparse);
-        for (idx, component_id) in table_components.enumerate() {
+        for component_id in table_components {
             // SAFETY: We are creating an archetype that includes this component so it must exist
             let info = unsafe { components.get_info_unchecked(component_id) };
             info.update_archetype_flags(&mut flags);
@@ -416,13 +416,7 @@ impl Archetype {
             component_infos.push(ArchetypeComponentInfo {
                 storage_type: StorageType::Table,
             });
-            // NOTE: the `table_components` are sorted AND they were inserted in the `Table` in the same
-            // sorted order, so the index of the `Column` in the `Table` is the same as the index of the
-            // component in the `table_components` vector
-            component_index
-                .entry(component_id)
-                .or_default()
-                .insert(id, ArchetypeRecord { column: Some(idx) });
+            component_index.entry(component_id).or_default().push(id);
         }
 
         for component_id in sparse_set_components {
@@ -434,10 +428,7 @@ impl Archetype {
             component_infos.push(ArchetypeComponentInfo {
                 storage_type: StorageType::SparseSet,
             });
-            component_index
-                .entry(component_id)
-                .or_default()
-                .insert(id, ArchetypeRecord { column: None });
+            component_index.entry(component_id).or_default().push(id);
         }
         Self {
             id,
@@ -759,9 +750,9 @@ struct ArchetypeComponents {
     sparse_set_components: Box<[ComponentId]>,
 }
 
-/// Maps a [`ComponentId`] to the list of [`Archetypes`]([`Archetype`]) that contain the [`Component`](crate::component::Component),
-/// along with an [`ArchetypeRecord`] which contains some metadata about how the component is stored in the archetype.
-pub type ComponentIndex = HashMap<ComponentId, HashMap<ArchetypeId, ArchetypeRecord>>;
+/// Maps a [`ComponentId`] to the [`Archetypes`]([`Archetype`]) that contain the [`Component`](crate::component::Component),
+/// in the order in which they were created.
+pub type ComponentIndex = HashMap<ComponentId, Vec<ArchetypeId>>;
 
 /// The backing store of all [`Archetype`]s within a [`World`].
 ///
@@ -775,17 +766,6 @@ pub struct Archetypes {
     by_components: HashMap<ArchetypeComponents, ArchetypeId>,
     /// find all the archetypes that contain a component
     pub(crate) by_component: ComponentIndex,
-}
-
-/// Metadata about how a component is stored in an [`Archetype`].
-pub struct ArchetypeRecord {
-    /// Index of the component in the archetype's [`Table`](crate::storage::Table),
-    /// or None if the component is a sparse set component.
-    #[expect(
-        dead_code,
-        reason = "Currently unused, but planned to be used to implement a component index to improve performance of fragmenting relations."
-    )]
-    pub(crate) column: Option<usize>,
 }
 
 impl Archetypes {
@@ -957,7 +937,7 @@ impl Archetypes {
         set: bool,
     ) {
         if let Some(archetypes) = self.by_component.get(&component_id) {
-            for archetype_id in archetypes.keys() {
+            for archetype_id in archetypes {
                 // SAFETY: the component index only contains valid archetype ids
                 self.archetypes
                     .get_mut(archetype_id.index())
@@ -991,5 +971,42 @@ impl IndexMut<ArchetypeId> for Archetypes {
     #[inline]
     fn index_mut(&mut self, index: ArchetypeId) -> &mut Self::Output {
         &mut self.archetypes[index.index()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{component::StorageType, prelude::*};
+
+    #[test]
+    fn an_archetype_knows_its_components_and_where_they_are_stored() {
+        #[derive(Component)]
+        struct InTable;
+        #[derive(Component)]
+        #[component(storage = "SparseSet")]
+        struct InSparseSet;
+
+        let mut world = World::new();
+        let sparse_set = world.register_component::<InSparseSet>();
+        let table = world.register_component::<InTable>();
+        let entity = world.spawn((InTable, InSparseSet)).id();
+        let archetype = world.entity(entity).archetype();
+
+        for id in world.components().iter_registered().map(|info| info.id()) {
+            let expected = match id {
+                _ if id == table => Some(StorageType::Table),
+                _ if id == sparse_set => Some(StorageType::SparseSet),
+                _ => None,
+            };
+            assert_eq!(archetype.get_storage_type(id), expected);
+            assert_eq!(archetype.contains(id), expected.is_some());
+        }
+        assert_eq!(archetype.components(), [table, sparse_set]);
+        assert!(archetype.table_components().eq([table]));
+        assert!(archetype.sparse_set_components().eq([sparse_set]));
+        assert_eq!(
+            world.archetypes().component_index()[&table],
+            [archetype.id()]
+        );
     }
 }

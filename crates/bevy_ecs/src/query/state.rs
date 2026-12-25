@@ -596,41 +596,24 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             _ => &self.component_access.required,
         };
         if !required.is_clear() {
-            // if there are required components, we can optimize by only iterating through archetypes
-            // that contain at least one of the required components
-            let Some(potential) = required
+            // An archetype that matches has every required component, so it is enough to look at the
+            // new archetypes with the rarest one.
+            let index = archetypes.component_index();
+            let potential = required
                 .iter()
-                .filter_map(|component_id| {
-                    archetypes
-                        .component_index()
-                        .get(&component_id)
-                        .map(|index| index.keys())
+                .map(|component_id| {
+                    let all = index.get(&component_id).map_or(&[][..], Vec::as_slice);
+                    &all[all.partition_point(|id| *id < old_generation.0)..]
                 })
-                // select the component with the fewest archetypes
-                .min_by_key(ExactSizeIterator::len)
-            else {
-                return;
-            };
-            // Otherwise a few new archetypes are cheaper to check directly than rescanning every
-            // archetype of a common component each time the world gains one.
-            if potential.len() <= new_archetypes.len() {
-                // The index is a hash map. Keep archetype order, which decides iteration order.
-                let mut in_order = FixedBitSet::with_capacity(archetypes.len());
-                in_order.extend(
-                    potential
-                        // exclude archetypes that have already been processed
-                        .filter(|&&archetype_id| archetype_id >= old_generation.0)
-                        .map(|archetype_id| archetype_id.index()),
-                );
-                for archetype_index in in_order.ones() {
-                    let archetype = &archetypes[ArchetypeId::new(archetype_index)];
-                    // SAFETY: Upheld by the caller.
-                    unsafe {
-                        self.new_archetype(archetype);
-                    }
+                .min_by_key(|new| new.len())
+                .unwrap_or_default();
+            for &archetype_id in potential {
+                // SAFETY: Upheld by the caller.
+                unsafe {
+                    self.new_archetype(&archetypes[archetype_id]);
                 }
-                return;
             }
+            return;
         }
         for archetype in new_archetypes {
             // SAFETY: Upheld by the caller.
