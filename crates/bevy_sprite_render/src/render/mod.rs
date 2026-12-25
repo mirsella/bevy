@@ -1,3 +1,6 @@
+#[cfg(feature = "gles2")]
+pub(crate) mod gles2;
+
 use core::ops::Range;
 
 use crate::ComputedTextureSlices;

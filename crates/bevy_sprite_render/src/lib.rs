@@ -40,6 +40,7 @@ use bevy_asset::{embedded_asset, load_embedded_asset, AssetEventSystems, Handle}
 use bevy_core_pipeline::{
     core_2d::{main_opaque_pass_2d, main_transparent_pass_2d, AlphaMask2d, Opaque2d},
     schedule::{Core2d, Core2dSystems},
+    upscaling::has_separate_output,
 };
 use bevy_ecs::prelude::*;
 use bevy_image::{prelude::*, TextureAtlasPlugin};
@@ -157,12 +158,18 @@ impl Plugin for SpriteRenderPlugin {
                 )
                 .add_systems(
                     Core2d,
-                    (srgb_sprite_pass, srgb_composite_pass)
+                    (
+                        srgb_sprite_pass,
+                        srgb_composite_pass.run_if(has_separate_output),
+                    )
                         .chain()
                         .after(main_opaque_pass_2d)
                         .before(main_transparent_pass_2d)
                         .in_set(Core2dSystems::MainPass),
                 );
         };
+
+        #[cfg(feature = "gles2")]
+        app.add_plugins(gles2::Gles2SpritePlugin);
     }
 }
