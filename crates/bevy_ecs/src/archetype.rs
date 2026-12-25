@@ -26,9 +26,9 @@ use crate::{
     event::Event,
     observer::Observers,
     query::DebugCheckedUnwrap,
-    storage::{ImmutableSparseSet, TableId, TableRow},
+    storage::{TableId, TableRow},
 };
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 use bevy_platform::collections::{hash_map::Entry, HashMap};
 use core::{
     hash::Hash,
@@ -350,11 +350,24 @@ pub(crate) struct ArchetypeSwapRemoveResult {
     pub(crate) table_row: TableRow,
 }
 
-/// Internal metadata for a [`Component`] within a given [`Archetype`].
+/// Which of 32 consecutive [`ComponentId`]s are in an [`Archetype`], one bit for each.
 ///
-/// [`Component`]: crate::component::Component
-struct ArchetypeComponentInfo {
-    storage_type: StorageType,
+/// Archetypes are never freed and there can be thousands of components, so this stays small.
+#[derive(Clone, Copy, Default)]
+struct ComponentBits {
+    /// The components in the archetype.
+    present: u32,
+    /// Those of them that are stored in sparse sets.
+    sparse_set: u32,
+}
+
+impl ComponentBits {
+    /// The index of the bits for `component_id`, and its bit.
+    #[inline]
+    fn position(component_id: ComponentId) -> (usize, u32) {
+        let index = component_id.index();
+        (index / 32, 1 << (index % 32))
+    }
 }
 
 bitflags::bitflags! {
@@ -387,7 +400,11 @@ pub struct Archetype {
     table_id: TableId,
     edges: Edges,
     entities: Vec<ArchetypeEntity>,
-    components: ImmutableSparseSet<ComponentId, ArchetypeComponentInfo>,
+    /// The components in tables, then those in sparse sets, each sorted.
+    components: Box<[ComponentId]>,
+    /// How many of `components` are in tables.
+    table_component_count: usize,
+    component_bits: Box<[ComponentBits]>,
     pub(crate) flags: ArchetypeFlags,
 }
 
@@ -402,39 +419,34 @@ impl Archetype {
         table_components: impl Iterator<Item = ComponentId>,
         sparse_set_components: impl Iterator<Item = ComponentId>,
     ) -> Self {
-        let (min_table, _) = table_components.size_hint();
-        let (min_sparse, _) = sparse_set_components.size_hint();
         let mut flags = ArchetypeFlags::empty();
-        let mut component_ids = Vec::with_capacity(min_table + min_sparse);
-        let mut component_infos = Vec::with_capacity(min_table + min_sparse);
-        for component_id in table_components {
+        let mut ids: Vec<ComponentId> = table_components.collect();
+        let table_component_count = ids.len();
+        ids.extend(sparse_set_components);
+        let len = ids
+            .iter()
+            .map(|id| ComponentBits::position(*id).0 + 1)
+            .max();
+        let mut component_bits = vec![ComponentBits::default(); len.unwrap_or(0)];
+        for (index, &component_id) in ids.iter().enumerate() {
             // SAFETY: We are creating an archetype that includes this component so it must exist
             let info = unsafe { components.get_info_unchecked(component_id) };
             info.update_archetype_flags(&mut flags);
             observers.update_archetype_flags(component_id, &mut flags);
-            component_ids.push(component_id);
-            component_infos.push(ArchetypeComponentInfo {
-                storage_type: StorageType::Table,
-            });
-            component_index.entry(component_id).or_default().push(id);
-        }
-
-        for component_id in sparse_set_components {
-            // SAFETY: We are creating an archetype that includes this component so it must exist
-            let info = unsafe { components.get_info_unchecked(component_id) };
-            info.update_archetype_flags(&mut flags);
-            observers.update_archetype_flags(component_id, &mut flags);
-            component_ids.push(component_id);
-            component_infos.push(ArchetypeComponentInfo {
-                storage_type: StorageType::SparseSet,
-            });
+            let (block, bit) = ComponentBits::position(component_id);
+            component_bits[block].present |= bit;
+            if index >= table_component_count {
+                component_bits[block].sparse_set |= bit;
+            }
             component_index.entry(component_id).or_default().push(id);
         }
         Self {
             id,
             table_id,
             entities: Vec::new(),
-            components: ImmutableSparseSet::new(component_ids, component_infos),
+            components: ids.into_boxed_slice(),
+            table_component_count,
+            component_bits: component_bits.into_boxed_slice(),
             edges: Default::default(),
             flags,
         }
@@ -494,10 +506,9 @@ impl Archetype {
     /// [`Table`]: crate::storage::Table
     #[inline]
     pub fn table_components(&self) -> impl Iterator<Item = ComponentId> + '_ {
-        self.components
+        self.components[..self.table_component_count]
             .iter()
-            .filter(|(_, component)| component.storage_type == StorageType::Table)
-            .map(|(id, _)| *id)
+            .copied()
     }
 
     /// Gets an iterator of all of the components stored in [`ComponentSparseSet`]s.
@@ -507,10 +518,9 @@ impl Archetype {
     /// [`ComponentSparseSet`]: crate::storage::ComponentSparseSet
     #[inline]
     pub fn sparse_set_components(&self) -> impl Iterator<Item = ComponentId> + '_ {
-        self.components
+        self.components[self.table_component_count..]
             .iter()
-            .filter(|(_, component)| component.storage_type == StorageType::SparseSet)
-            .map(|(id, _)| *id)
+            .copied()
     }
 
     /// Returns a slice of all of the components in the archetype.
@@ -518,7 +528,7 @@ impl Archetype {
     /// All of the IDs are unique.
     #[inline]
     pub fn components(&self) -> &[ComponentId] {
-        self.components.indices()
+        &self.components
     }
 
     /// Gets an iterator of all of the components in the archetype.
@@ -526,7 +536,7 @@ impl Archetype {
     /// All of the IDs are unique.
     #[inline]
     pub fn iter_components(&self) -> impl Iterator<Item = ComponentId> + Clone {
-        self.components.indices().iter().copied()
+        self.components.iter().copied()
     }
 
     /// Returns the total number of components in the archetype
@@ -640,7 +650,7 @@ impl Archetype {
     /// Checks if the archetype contains a specific component. This runs in `O(1)` time.
     #[inline]
     pub fn contains(&self, component_id: ComponentId) -> bool {
-        self.components.contains(component_id)
+        self.get_storage_type(component_id).is_some()
     }
 
     /// Gets the type of storage where a component in the archetype can be found.
@@ -648,9 +658,15 @@ impl Archetype {
     /// This runs in `O(1)` time.
     #[inline]
     pub fn get_storage_type(&self, component_id: ComponentId) -> Option<StorageType> {
-        self.components
-            .get(component_id)
-            .map(|info| info.storage_type)
+        let (block, bit) = ComponentBits::position(component_id);
+        let bits = self.component_bits.get(block)?;
+        if bits.present & bit == 0 {
+            None
+        } else if bits.sparse_set & bit == 0 {
+            Some(StorageType::Table)
+        } else {
+            Some(StorageType::SparseSet)
+        }
     }
 
     /// Clears all entities from the archetype.
@@ -990,7 +1006,8 @@ mod tests {
         let sparse_set = world.register_component::<InSparseSet>();
         let table = world.register_component::<InTable>();
         let entity = world.spawn((InTable, InSparseSet)).id();
-        let archetype = world.entity(entity).archetype();
+        let entity = world.entity(entity);
+        let archetype = entity.archetype();
 
         for id in world.components().iter_registered().map(|info| info.id()) {
             let expected = match id {

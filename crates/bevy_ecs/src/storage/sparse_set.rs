@@ -26,25 +26,74 @@ pub(crate) struct SparseArray<I, V = I> {
     marker: PhantomData<I>,
 }
 
-/// A map from `I` to `V` implemented as a `Box<[Option<V>]>`.
+/// How many keys share a page of an [`ImmutableSparseArray`].
+const PAGE_LEN: usize = 16;
+
+/// A map from `I` to `V` that is built once and keeps its values in pages of [`PAGE_LEN`] keys.
 ///
-/// This uses less space than [`SparseArray`] because it does not
-/// need to store both length and capacity,
-/// but it cannot be changed after construction.
+/// This uses less space than [`SparseArray`] when most keys have no value,
+/// because every run of keys without one shares the same empty page.
 ///
 /// The key type, `I`, must implement [`SparseSetIndex`]
 /// to allow conversion to and from array indexes.
 ///
-/// This supports fast O(1) lookups, since they are simple
-/// array indexing operations with no calculations.
-///
-/// However, it may use a lot of excess memory if the
-/// values are large or the set is sparsely populated.
-
+/// This supports fast O(1) lookups, since they are two array indexing operations.
 #[derive(Debug)]
 pub(crate) struct ImmutableSparseArray<I, V = I> {
-    values: Box<[Option<V>]>,
+    /// The page of each run of [`PAGE_LEN`] keys. The first page is the empty one.
+    page_of: Box<[u16]>,
+    pages: Box<[[Option<V>; PAGE_LEN]]>,
     marker: PhantomData<I>,
+}
+
+impl<I: SparseSetIndex, V> ImmutableSparseArray<I, V> {
+    /// # Panics
+    /// - Panics if a key repeats.
+    /// - Panics if the keys fill `u16::MAX` pages.
+    fn new<'a>(entries: impl Iterator<Item = (&'a I, V)>) -> Self
+    where
+        I: 'a,
+    {
+        let mut page_of = Vec::new();
+        let mut pages = vec![[const { None }; PAGE_LEN]];
+        for (index, value) in entries {
+            let index = index.sparse_set_index();
+            let run = index / PAGE_LEN;
+            if run >= page_of.len() {
+                page_of.resize(run + 1, 0);
+            }
+            if page_of[run] == 0 {
+                page_of[run] =
+                    u16::try_from(pages.len()).expect("a set fills at most u16::MAX pages");
+                pages.push([const { None }; PAGE_LEN]);
+            }
+            let repeated = pages[usize::from(page_of[run])][index % PAGE_LEN].replace(value);
+            assert!(repeated.is_none(), "every key may appear once");
+        }
+        Self {
+            page_of: page_of.into_boxed_slice(),
+            pages: pages.into_boxed_slice(),
+            marker: PhantomData,
+        }
+    }
+
+    /// Returns `true` if the collection contains a value for the specified `index`.
+    #[inline]
+    pub fn contains(&self, index: I) -> bool {
+        self.get(index).is_some()
+    }
+
+    /// Returns a reference to the value at `index`.
+    ///
+    /// Returns `None` if `index` does not have a value or if `index` is out of bounds.
+    #[inline]
+    pub fn get(&self, index: I) -> Option<&V> {
+        let index = index.sparse_set_index();
+        let page = usize::from(*self.page_of.get(index / PAGE_LEN)?);
+        // SAFETY: `page_of` only holds indexes of `pages`, and neither changes after `new`.
+        let page = unsafe { self.pages.get_unchecked(page) };
+        page[index % PAGE_LEN].as_ref()
+    }
 }
 
 impl<I: SparseSetIndex, V> Default for SparseArray<I, V> {
@@ -86,7 +135,6 @@ macro_rules! impl_sparse_array {
 }
 
 impl_sparse_array!(SparseArray);
-impl_sparse_array!(ImmutableSparseArray);
 
 impl<I: SparseSetIndex, V> SparseArray<I, V> {
     /// Inserts `value` at `index` in the array.
@@ -593,8 +641,8 @@ pub(crate) struct ImmutableSparseSet<I, V: 'static> {
 
     /// The mapping from keys to dense indexes.
     ///
-    /// Every archetype and every table has one of these, as long as its highest component ID, so
-    /// the indexes are as small as they can be.
+    /// Every table has one of these, and tables are never freed, so it has to stay small even when
+    /// there are thousands of component IDs.
     sparse: ImmutableSparseArray<I, NonMaxU16>,
 }
 
@@ -647,11 +695,6 @@ macro_rules! impl_sparse_set {
             /// Returns an iterator visiting all values mutably in arbitrary order.
             pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
                 self.dense.iter_mut()
-            }
-
-            /// Returns an iterator visiting all key-value pairs in arbitrary order, with references to the values.
-            pub fn iter(&self) -> impl Iterator<Item = (&I, &V)> {
-                self.indices.iter().zip(self.dense.iter())
             }
 
             /// Returns an iterator visiting all key-value pairs in arbitrary order, with mutable references to the values.
@@ -777,6 +820,11 @@ impl<I: SparseSetIndex, V> SparseSet<I, V> {
         self.indices.clear();
         self.sparse.clear();
     }
+
+    /// Returns an iterator visiting all key-value pairs in arbitrary order, with references to the values.
+    pub fn iter(&self) -> impl Iterator<Item = (&I, &V)> {
+        self.indices.iter().zip(self.dense.iter())
+    }
 }
 
 impl<I: SparseSetIndex, V> ImmutableSparseSet<I, V> {
@@ -787,21 +835,14 @@ impl<I: SparseSetIndex, V> ImmutableSparseSet<I, V> {
     /// - Panics if there are more than `u16::MAX` keys.
     pub(crate) fn new(indices: Vec<I>, dense: Vec<V>) -> Self {
         assert_eq!(indices.len(), dense.len(), "every key needs one value");
-        let len = indices.iter().map(|index| index.sparse_set_index() + 1);
-        let mut sparse = vec![None; len.max().unwrap_or(0)];
-        for (dense_index, index) in indices.iter().enumerate() {
-            let dense_index = u16::try_from(dense_index).ok().and_then(NonMaxU16::new);
-            assert!(dense_index.is_some(), "a set holds at most u16::MAX keys");
-            let repeated = core::mem::replace(&mut sparse[index.sparse_set_index()], dense_index);
-            assert!(repeated.is_none(), "every key may appear once");
-        }
+        let sparse = ImmutableSparseArray::new(indices.iter().enumerate().map(|(dense, index)| {
+            let dense = u16::try_from(dense).ok().and_then(NonMaxU16::new);
+            (index, dense.expect("a set holds at most u16::MAX keys"))
+        }));
         Self {
             dense: dense.into_boxed_slice(),
             indices: indices.into_boxed_slice(),
-            sparse: ImmutableSparseArray {
-                values: sparse.into_boxed_slice(),
-                marker: PhantomData,
-            },
+            sparse,
         }
     }
 }
