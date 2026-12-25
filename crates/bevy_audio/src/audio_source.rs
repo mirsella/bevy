@@ -2,6 +2,13 @@ use alloc::sync::Arc;
 use bevy_asset::{io::Reader, Asset, AssetLoader, LoadContext};
 use bevy_reflect::TypePath;
 use std::io::Cursor;
+#[cfg(all(feature = "vorbis", feature = "wav", not(target_arch = "wasm32")))]
+use {
+    alloc::collections::VecDeque,
+    bevy_asset::{AssetEvent, AssetId, Assets},
+    bevy_ecs::prelude::*,
+    bevy_tasks::{futures::check_ready, AsyncComputeTaskPool, Task},
+};
 
 /// A source of audio data
 #[derive(Asset, Debug, Clone, TypePath)]
@@ -74,6 +81,80 @@ impl AssetLoader for AudioLoader {
     }
 }
 
+/// Decodes the short Vorbis clips once they are loaded, one after the other.
+///
+/// Each play opens the file on the app's thread, and opening Vorbis builds all of its Huffman
+/// trees. That takes 15 to 30 ms on a slow phone. A WAV file opens at once, and leaves the output
+/// thread nothing to decode.
+///
+/// Decoding takes even longer, so it must not hold up other files or, with many clips at a time,
+/// the shaders that compile on the same threads. A clip that plays before its turn opens as Vorbis.
+#[cfg(all(feature = "vorbis", feature = "wav", not(target_arch = "wasm32")))]
+pub(crate) fn decode_short_clips(
+    mut events: MessageReader<AssetEvent<AudioSource>>,
+    mut waiting: Local<VecDeque<AssetId<AudioSource>>>,
+    mut running: Local<Option<(AssetId<AudioSource>, Task<Option<Arc<[u8]>>>)>>,
+    mut sources: ResMut<Assets<AudioSource>>,
+) {
+    /// Larger files are music, which plays rarely and would take several megabytes.
+    const MAX_ENCODED: usize = 128 * 1024;
+
+    waiting.extend(events.read().filter_map(|event| match event {
+        AssetEvent::Added { id } => Some(*id),
+        _ => None,
+    }));
+    if let Some((id, task)) = &mut *running {
+        let Some(wav) = check_ready(task) else {
+            return;
+        };
+        if let (Some(wav), Some(mut source)) = (wav, sources.get_mut(*id)) {
+            source.bytes = wav;
+        }
+        *running = None;
+    }
+    while let Some(id) = waiting.pop_front() {
+        if let Some(source) = sources.get(id)
+            && source.bytes.len() <= MAX_ENCODED
+        {
+            let source = source.clone();
+            let task = AsyncComputeTaskPool::get().spawn(async move { vorbis_to_wav(source) });
+            *running = Some((id, task));
+            break;
+        }
+    }
+}
+
+/// Turns a Vorbis file into a 16-bit WAV file.
+#[cfg(all(feature = "vorbis", feature = "wav", not(target_arch = "wasm32")))]
+fn vorbis_to_wav(source: AudioSource) -> Option<Arc<[u8]>> {
+    use rodio::Source;
+
+    let decoder = rodio::Decoder::new_vorbis(Cursor::new(source)).ok()?;
+    let channels = decoder.channels().get();
+    let sample_rate = decoder.sample_rate().get();
+    let samples: Vec<u8> = decoder
+        .flat_map(|sample| ((sample * 32768.) as i16).to_le_bytes())
+        .collect();
+    let size = samples.len() as u32;
+    let frame = channels * 2;
+
+    let mut wav = Vec::with_capacity(44 + samples.len());
+    wav.extend(b"RIFF");
+    wav.extend((36 + size).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes()); // integer samples
+    wav.extend(channels.to_le_bytes());
+    wav.extend(sample_rate.to_le_bytes());
+    wav.extend((sample_rate * u32::from(frame)).to_le_bytes());
+    wav.extend(frame.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(size.to_le_bytes());
+    wav.extend(samples);
+    Some(wav.into())
+}
+
 /// A type implementing this trait can be converted to a [`rodio::Source`] type.
 ///
 /// It must be [`Send`] and [`Sync`] in order to be registered.
@@ -143,4 +224,34 @@ pub trait AddAudioSource {
     where
         T: Decodable + Asset,
         f32: rodio::cpal::FromSample<rodio::Sample>;
+}
+
+#[cfg(all(test, feature = "vorbis", feature = "wav", not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use rodio::Source;
+
+    #[test]
+    fn a_short_clip_sounds_the_same_after_it_was_decoded() {
+        let encoded = include_bytes!("../../../assets/sounds/breakout_collision.ogg");
+        let decoded = vorbis_to_wav(AudioSource {
+            bytes: encoded.as_slice().into(),
+        })
+        .unwrap();
+        let open = |bytes: &[u8]| {
+            AudioSource {
+                bytes: bytes.into(),
+            }
+            .decoder()
+        };
+
+        let (before, after) = (open(encoded), open(&decoded));
+        assert_eq!(before.channels(), after.channels());
+        assert_eq!(before.sample_rate(), after.sample_rate());
+        let (before, after): (Vec<_>, Vec<_>) = (before.collect(), after.collect());
+        assert_eq!(before.len(), after.len());
+        for (before, after) in before.into_iter().zip(after) {
+            assert!((before.clamp(-1., 1.) - after).abs() < 1. / 16384.);
+        }
+    }
 }

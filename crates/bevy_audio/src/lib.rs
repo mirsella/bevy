@@ -109,6 +109,8 @@ impl Plugin for AudioPlugin {
         {
             app.add_audio_source::<AudioSource>();
             app.init_asset_loader::<AudioLoader>();
+            #[cfg(all(feature = "vorbis", feature = "wav", not(target_arch = "wasm32")))]
+            app.add_systems(PostUpdate, decode_short_clips.after(AudioPlaybackSystems));
         }
 
         app.add_audio_source::<Pitch>();
