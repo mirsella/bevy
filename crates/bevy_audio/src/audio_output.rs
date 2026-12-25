@@ -285,13 +285,14 @@ pub(crate) fn play_queued_audio_system<Source: Asset + Decodable>(
                 (right_ear * scale).into(),
             );
 
-            let decoder = audio_source.decoder();
+            // a whole loop opens the file by itself
+            let decoder = || audio_source.decoder();
 
             match settings.mode {
                 PlaybackMode::Loop => match (settings.start_position, settings.duration) {
                     // custom start position and duration
                     (Some(start_position), Some(duration)) => sink.append(
-                        decoder
+                        decoder()
                             .skip_duration(start_position)
                             .take_duration(duration)
                             .repeat_infinite(),
@@ -299,12 +300,12 @@ pub(crate) fn play_queued_audio_system<Source: Asset + Decodable>(
 
                     // custom start position
                     (Some(start_position), None) => {
-                        sink.append(decoder.skip_duration(start_position).repeat_infinite());
+                        sink.append(decoder().skip_duration(start_position).repeat_infinite());
                     }
 
                     // custom duration
                     (None, Some(duration)) => {
-                        sink.append(decoder.take_duration(duration).repeat_infinite());
+                        sink.append(decoder().take_duration(duration).repeat_infinite());
                     }
 
                     // full clip
@@ -313,18 +314,18 @@ pub(crate) fn play_queued_audio_system<Source: Asset + Decodable>(
                 PlaybackMode::Once | PlaybackMode::Despawn | PlaybackMode::Remove => {
                     match (settings.start_position, settings.duration) {
                         (Some(start_position), Some(duration)) => sink.append(
-                            decoder
+                            decoder()
                                 .skip_duration(start_position)
                                 .take_duration(duration),
                         ),
 
                         (Some(start_position), None) => {
-                            sink.append(decoder.skip_duration(start_position));
+                            sink.append(decoder().skip_duration(start_position));
                         }
 
-                        (None, Some(duration)) => sink.append(decoder.take_duration(duration)),
+                        (None, Some(duration)) => sink.append(decoder().take_duration(duration)),
 
-                        (None, None) => sink.append(decoder),
+                        (None, None) => sink.append(decoder()),
                     }
                 }
             }
@@ -364,13 +365,14 @@ pub(crate) fn play_queued_audio_system<Source: Asset + Decodable>(
                 continue;
             };
             let sink = Player::connect_new(mixer);
-            let decoder = audio_source.decoder();
+            // a whole loop opens the file by itself
+            let decoder = || audio_source.decoder();
 
             match settings.mode {
                 PlaybackMode::Loop => match (settings.start_position, settings.duration) {
                     // custom start position and duration
                     (Some(start_position), Some(duration)) => sink.append(
-                        decoder
+                        decoder()
                             .skip_duration(start_position)
                             .take_duration(duration)
                             .repeat_infinite(),
@@ -378,12 +380,12 @@ pub(crate) fn play_queued_audio_system<Source: Asset + Decodable>(
 
                     // custom start position
                     (Some(start_position), None) => {
-                        sink.append(decoder.skip_duration(start_position).repeat_infinite());
+                        sink.append(decoder().skip_duration(start_position).repeat_infinite());
                     }
 
                     // custom duration
                     (None, Some(duration)) => {
-                        sink.append(decoder.take_duration(duration).repeat_infinite());
+                        sink.append(decoder().take_duration(duration).repeat_infinite());
                     }
 
                     // full clip
@@ -392,18 +394,18 @@ pub(crate) fn play_queued_audio_system<Source: Asset + Decodable>(
                 PlaybackMode::Once | PlaybackMode::Despawn | PlaybackMode::Remove => {
                     match (settings.start_position, settings.duration) {
                         (Some(start_position), Some(duration)) => sink.append(
-                            decoder
+                            decoder()
                                 .skip_duration(start_position)
                                 .take_duration(duration),
                         ),
 
                         (Some(start_position), None) => {
-                            sink.append(decoder.skip_duration(start_position));
+                            sink.append(decoder().skip_duration(start_position));
                         }
 
-                        (None, Some(duration)) => sink.append(decoder.take_duration(duration)),
+                        (None, Some(duration)) => sink.append(decoder().take_duration(duration)),
 
-                        (None, None) => sink.append(decoder),
+                        (None, None) => sink.append(decoder()),
                     }
                 }
             }
