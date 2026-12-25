@@ -3,8 +3,8 @@ use bevy_app::prelude::*;
 use bevy_camera::CameraOutputMode;
 use bevy_ecs::prelude::*;
 use bevy_render::{
-    camera::ExtractedCamera, render_resource::*, view::ViewTarget, Render, RenderApp,
-    RenderStartup, RenderSystems,
+    camera::ExtractedCamera, render_resource::*, renderer::ViewQuery, view::ViewTarget, Render,
+    RenderApp, RenderStartup, RenderSystems,
 };
 
 mod node;
@@ -12,6 +12,15 @@ mod node;
 pub use node::upscaling;
 
 pub struct UpscalingPlugin;
+
+/// Marks a camera whose sprites and UI one pass brings to the window at once, instead of the passes
+/// that do it step by step. Only OpenGL ES 2.0 has such a pass, in `bevy_ui_render`.
+#[derive(Component)]
+pub struct MergedOutput;
+
+pub fn has_separate_output(view: ViewQuery<Has<MergedOutput>>) -> bool {
+    !view.into_inner()
+}
 
 impl Plugin for UpscalingPlugin {
     fn build(&self, app: &mut App) {
