@@ -1,4 +1,4 @@
-use crate::ImageLoader;
+use crate::{ImageLoader, StoredPixels};
 
 #[cfg(feature = "basis-universal")]
 use super::basis::*;
@@ -643,6 +643,9 @@ pub struct Image {
     pub asset_usage: RenderAssetUsages,
     /// Whether this image should be copied on the GPU when resized.
     pub copy_on_resize: bool,
+    /// How [`Image::data`] differs from what the descriptor says.
+    #[dependency]
+    pub stored: StoredPixels,
 }
 
 #[cfg(feature = "serialize")]
@@ -1144,6 +1147,7 @@ impl Image {
             texture_view_descriptor: None,
             asset_usage,
             copy_on_resize: false,
+            stored: Default::default(),
         }
     }
 
@@ -1274,6 +1278,7 @@ impl Image {
             }),
             asset_usage: RenderAssetUsages::default(),
             copy_on_resize: true,
+            stored: Default::default(),
         }
     }
 
@@ -1518,6 +1523,7 @@ impl Image {
             texture_view_descriptor: self.texture_view_descriptor.clone(),
             asset_usage: self.asset_usage,
             copy_on_resize: self.copy_on_resize,
+            stored: Default::default(),
         };
 
         Ok(new_image)

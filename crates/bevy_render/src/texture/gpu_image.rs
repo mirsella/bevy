@@ -67,6 +67,13 @@ impl RenderAsset for GpuImage {
         previous_asset: Option<&Self>,
     ) -> Result<Self, PrepareAssetError<Self::SourceAsset>> {
         let had_data = image.data.is_some();
+        let mut stored_descriptor = image.texture_descriptor.clone();
+        stored_descriptor.size = image.stored.extent.unwrap_or(stored_descriptor.size);
+        // What follows compares and fills textures by the image's descriptor.
+        let previous_asset = previous_asset.filter(|previous| {
+            image.stored.extent.is_none()
+                && previous.texture.size() == previous.texture_descriptor.size
+        });
         let texture = if let Some(prev) = previous_asset
             && prev.texture_descriptor == image.texture_descriptor
             && (!had_data
@@ -103,7 +110,7 @@ impl RenderAsset for GpuImage {
         } else if let Some(ref data) = image.data {
             render_device.create_texture_with_data(
                 render_queue,
-                &image.texture_descriptor,
+                &stored_descriptor,
                 image.data_order,
                 data,
             )

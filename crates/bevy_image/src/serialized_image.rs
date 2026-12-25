@@ -144,6 +144,7 @@ impl SerializedImage {
                 .map(SerializedTextureViewDescriptor::into_texture_view_descriptor),
             asset_usage: RenderAssetUsages::RENDER_WORLD,
             copy_on_resize: false,
+            stored: Default::default(),
         }
     }
 }
