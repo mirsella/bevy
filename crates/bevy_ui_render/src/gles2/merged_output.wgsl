@@ -17,13 +17,13 @@ fn display(color: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
-    let below = textureSample(sprites, nearest, in.uv).rgb;
     let above = textureSample(ui, nearest, in.uv);
-    if above.a <= 0.0 {
-        return vec4(display(below), 1.0);
-    }
     if above.a >= 1.0 {
         return vec4(display(above.rgb), 1.0);
+    }
+    let below = textureSampleLevel(sprites, nearest, in.uv, 0.0).rgb;
+    if above.a <= 0.0 {
+        return vec4(display(below), 1.0);
     }
     let light = pow(above.rgb / above.a, vec3(2.2)) * above.a
         + pow(below, vec3(2.2)) * (1.0 - above.a);

@@ -72,6 +72,10 @@ fn vertex(
         select(0.0, 1.0, outlined && shadow),
         0.0,
     );
+#else ifdef IMAGE_RECT
+    // The distance to each edge. That is less work for the fragments, and more exact: their floats
+    // may have 16 bits, which is too few for the difference of a large size and point.
+    out.radius = vec4(0.5 * size + point, 0.5 * size - point);
 #else
     out.radius = radius;
 #endif
@@ -127,9 +131,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
 #ifdef IMAGE_PIXEL_ALIGNED
     return color;
 #else
-    let q = abs(in.point) - 0.5 * in.size;
-    let distance = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0);
-    return vec4(color.rgb, color.a * antialias(distance));
+    let edges = min(in.radius.xy, in.radius.zw);
+    return vec4(color.rgb, color.a * antialias(-min(edges.x, edges.y)));
 #endif
 #else
     if !enabled(in.flags, TEXTURED) {
