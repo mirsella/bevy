@@ -1,12 +1,16 @@
 //! UI surfaces on OpenGL ES 2.0, which has no integer textures to read all paints from: each
-//! surface is a draw of its own that binds its paint as a uniform.
+//! surface is a draw of its own that binds its paint as a uniform. Surfaces with a border or a
+//! gradient are drawn from [pictures](crate::gles2::pictures).
 
 use super::{
-    init_surface_pipeline, prepare_surfaces, ExtractedSurfaces, GpuSurface, SurfacePipeline,
-    SurfaceVertex,
+    init_surface_pipeline, prepare_surfaces, ExtractedSurface, ExtractedSurfaces, GpuSurface,
+    SurfacePipeline, SurfaceShader, SurfaceVertex,
 };
 use crate::{
     clipping::{clip_polygon, rect_without_hole},
+    gles2::pictures::{
+        add_picture_pass, Footprint, Node, NodeUniform, PictureParams, Retained, SetPicture,
+    },
     render_pass::TransparentUi,
     ui_mesh::{UiIndexedBatch, UiMesh},
     QUAD_VERTEX_POSITIONS,
@@ -27,7 +31,7 @@ use bevy_render::{
         SetItemPipeline, TrackedRenderPass, ViewSortedRenderPhases,
     },
     render_resource::{binding_types::uniform_buffer, *},
-    renderer::{RenderDevice, RenderQueue},
+    renderer::{RenderContext, RenderDevice, RenderQueue},
     view::{ViewUniform, ViewUniformOffset, ViewUniforms},
     GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
 };
@@ -41,6 +45,7 @@ const MAX_STOPS: usize = 16;
 const OKLAB: u32 = 2;
 
 type DrawSurfaceCommands = (SetItemPipeline, DrawSurface);
+type DrawSurfacePicture = (SetItemPipeline, SetPicture<Paint>, DrawSurface);
 
 pub(crate) struct Gles2SurfacePlugin;
 
@@ -56,7 +61,9 @@ impl Plugin for Gles2SurfacePlugin {
         };
         render_app
             .init_gpu_resource::<Paints>()
+            .init_gpu_resource::<Retained<Paint>>()
             .add_render_command::<TransparentUi, DrawSurfaceCommands>()
+            .add_render_command::<TransparentUi, DrawSurfacePicture>()
             .add_systems(
                 RenderStartup,
                 bind_paints_as_uniforms
@@ -65,11 +72,13 @@ impl Plugin for Gles2SurfacePlugin {
             )
             .add_systems(
                 Render,
-                prepare_surfaces_with_uniforms
+                (prepare_surfaces_with_uniforms, show_surface_pictures)
+                    .chain()
                     .in_set(RenderSystems::PrepareBindGroups)
                     .before(prepare_surfaces)
                     .run_if(on_gles2),
             );
+        add_picture_pass(render_app, draw_surface_pictures);
     }
 }
 
@@ -146,6 +155,22 @@ impl Paint {
         }
         paint
     }
+
+    fn node(&self, surface: &ExtractedSurface, dynamic_offset: u32) -> Option<Node> {
+        let mut bytes = encase::UniformBuffer::new(Vec::new());
+        bytes.write(self).expect("a vector takes every paint");
+        Some(Node {
+            entity: surface.render_entity,
+            footprint: Footprint::new(surface.transform, surface.size)?,
+            // `SurfaceVertex::surface`
+            attributes: [0.].into_iter().collect(),
+            material: None,
+            uniform: Some(NodeUniform {
+                bytes: bytes.into_inner(),
+                dynamic_offset,
+            }),
+        })
+    }
 }
 
 #[derive(Resource, Default)]
@@ -168,10 +193,7 @@ fn bind_paints_as_uniforms(mut pipeline: ResMut<SurfacePipeline>) {
                     0,
                     uniform_buffer::<ViewUniform>(true).visibility(ShaderStages::VERTEX),
                 ),
-                (
-                    1,
-                    uniform_buffer::<Paint>(true).visibility(ShaderStages::FRAGMENT),
-                ),
+                (1, uniform_buffer::<Paint>(true)),
             ),
         ),
     );
@@ -220,6 +242,7 @@ fn prepare_surfaces_with_uniforms(
     draw_functions: Res<DrawFunctions<TransparentUi>>,
     mut mesh: ResMut<UiMesh<SurfaceVertex>>,
     mut paints: ResMut<Paints>,
+    mut retained: ResMut<Retained<Paint>>,
     mut extracted: ResMut<ExtractedSurfaces>,
     views: Res<ViewUniforms>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
@@ -229,6 +252,7 @@ fn prepare_surfaces_with_uniforms(
     mesh.vertices.clear();
     mesh.indices.clear();
     paints.uniforms.clear();
+    retained.nodes.resize_with(nodes.len(), || None);
     let mut batches = Vec::new();
     for phase in phases.values_mut() {
         for (index, item) in phase.items.iter_mut().enumerate() {
@@ -247,15 +271,20 @@ fn prepare_surfaces_with_uniforms(
                 let vertices = clip_polygon(surface.clip.as_ref(), &corners, Vec2::lerp);
                 mesh.push_triangle_fan(vertices.iter().map(|&(position, point)| SurfaceVertex {
                     position: position.extend(0.).into(),
-                    point: point.into(),
+                    // The uv, from which the shaders of surfaces and of pictures start.
+                    point: (point / surface.size + 0.5).into(),
                     surface: 0,
                 }));
             }
             let range = start..mesh.indices.len() as u32;
             if !range.is_empty() {
                 let paint = Paint::from_texels(texels, surface.paint);
-                let offset = PaintOffset(paints.uniforms.push(&paint));
-                batches.push((surface.render_entity, (UiIndexedBatch { range }, offset)));
+                let offset = paints.uniforms.push(&paint);
+                if surface.shader == SurfaceShader::Full {
+                    retained.nodes[item.index] = paint.node(surface, offset);
+                }
+                let draw = (UiIndexedBatch { range }, PaintOffset(offset));
+                batches.push((surface.render_entity, draw));
                 item.draw_function = draw_function;
                 item.batch_range = index as u32..index as u32 + 1;
             }
@@ -278,6 +307,34 @@ fn prepare_surfaces_with_uniforms(
         &BindGroupEntries::sequential((view, paint)),
     ));
     commands.try_insert_batch(batches);
+}
+
+fn show_surface_pictures(
+    mut retained: ResMut<Retained<Paint>>,
+    mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
+    pipeline: Res<SurfacePipeline>,
+    mut params: PictureParams,
+) {
+    retained.show::<SurfaceVertex, DrawSurfaceCommands, DrawSurfacePicture>(
+        &mut phases,
+        &pipeline.layout,
+        |_| None,
+        &mut params,
+    );
+}
+
+fn draw_surface_pictures(
+    mut retained: ResMut<Retained<Paint>>,
+    mesh: Res<UiMesh<SurfaceVertex>>,
+    views: Query<&ViewUniformOffset>,
+    cache: Res<PipelineCache>,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    mut ctx: RenderContext,
+) {
+    let view = mesh.view_bind_group.as_ref();
+    let pictures = &mut retained.pictures;
+    pictures.draw(view, &views, &cache, &device, &queue, &mut ctx);
 }
 
 #[cfg(test)]

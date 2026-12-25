@@ -2,7 +2,7 @@
 
 mod materials;
 mod merged_output;
-mod pictures;
+pub(crate) mod pictures;
 mod shadows;
 mod text;
 

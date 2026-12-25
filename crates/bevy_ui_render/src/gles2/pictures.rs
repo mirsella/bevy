@@ -28,7 +28,7 @@ use bevy_render::{
     GpuResourceAppExt, RenderApp, RenderStartup,
 };
 use bevy_shader::Shader;
-use core::marker::PhantomData;
+use core::{iter, marker::PhantomData};
 use smallvec::SmallVec;
 use tracing::error;
 
@@ -42,7 +42,7 @@ const KEEP_FRAMES: u32 = 120;
 /// Limit for all pictures.
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 
-pub(super) struct PicturesPlugin;
+pub(crate) struct PicturesPlugin;
 
 impl Plugin for PicturesPlugin {
     fn build(&self, app: &mut App) {
@@ -57,7 +57,7 @@ impl Plugin for PicturesPlugin {
     }
 }
 
-pub(super) fn add_picture_pass<Marker>(
+pub(crate) fn add_picture_pass<Marker>(
     render_app: &mut SubApp,
     pass: impl IntoScheduleConfigs<ScheduleSystem, Marker> + Copy,
 ) {
@@ -156,7 +156,7 @@ impl SpecializedRenderPipeline for PicturePipeline {
 /// The pixels a node covers. A picture keeps the node's place within its first pixel, so nodes
 /// between pixels look the same from their picture.
 #[derive(Clone, Copy)]
-pub(super) struct Footprint {
+pub(crate) struct Footprint {
     /// From the picture's top-left corner to the node's.
     offset: Vec2,
     node: Vec2,
@@ -168,7 +168,7 @@ impl Footprint {
     const STEPS: f32 = 256.;
 
     /// `None` for scaled and rotated nodes, whose pixels do not line up with a picture's.
-    pub(super) fn new(transform: Affine2, node: Vec2) -> Option<Self> {
+    pub(crate) fn new(transform: Affine2, node: Vec2) -> Option<Self> {
         if transform.matrix2 != Mat2::IDENTITY {
             return None;
         }
@@ -183,7 +183,7 @@ impl Footprint {
 
     /// For pictures that are drawn filtered: under any transform and between any pixels. One
     /// picture then serves a node wherever it goes.
-    pub(super) fn filtered(node: Vec2) -> Self {
+    pub(crate) fn filtered(node: Vec2) -> Self {
         Self {
             offset: Vec2::ZERO,
             node,
@@ -200,14 +200,22 @@ impl Footprint {
 }
 
 /// What follows the position and the uv in each vertex of a node.
-pub(super) type Attributes = SmallVec<[f32; 13]>;
+pub(crate) type Attributes = SmallVec<[f32; 13]>;
 
 /// A node that may have a picture.
-pub(super) struct Node {
-    pub(super) entity: Entity,
-    pub(super) footprint: Footprint,
-    pub(super) attributes: Attributes,
-    pub(super) material: Option<UntypedAssetId>,
+pub(crate) struct Node {
+    pub(crate) entity: Entity,
+    pub(crate) footprint: Footprint,
+    pub(crate) attributes: Attributes,
+    pub(crate) material: Option<UntypedAssetId>,
+    pub(crate) uniform: Option<NodeUniform>,
+}
+
+/// A uniform of the node's own, beside the view's.
+#[derive(Clone)]
+pub(crate) struct NodeUniform {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) dynamic_offset: u32,
 }
 
 /// Everything a picture's content depends on. A changed material is prepared again and gets a new
@@ -216,6 +224,7 @@ pub(super) struct Node {
 struct Key {
     pipeline: CachedRenderPipelineId,
     material: Option<BindGroupId>,
+    uniform: Option<Vec<u8>>,
     footprint: [u32; 4],
     attributes: SmallVec<[u32; 13]>,
 }
@@ -233,15 +242,16 @@ struct PendingPicture {
     key: Key,
     view: Entity,
     material: Option<BindGroup>,
+    uniform_offset: Option<u32>,
     target: TextureView,
 }
 
 /// The nodes and the pictures of one kind `T`: of box shadows or of a material.
 #[derive(Resource)]
-pub(super) struct Retained<T> {
+pub(crate) struct Retained<T> {
     /// In the order of the extracted nodes, which is what a phase item's index counts.
-    pub(super) nodes: Vec<Option<Node>>,
-    pub(super) pictures: Pictures,
+    pub(crate) nodes: Vec<Option<Node>>,
+    pub(crate) pictures: Pictures,
     marker: PhantomData<fn() -> T>,
 }
 
@@ -255,7 +265,7 @@ impl<T> Default for Retained<T> {
     }
 }
 
-pub(super) struct Pictures {
+pub(crate) struct Pictures {
     entries: HashMap<Key, Entry>,
     pending: Vec<PendingPicture>,
     /// This frame's pictures by the render entity that draws them. Not a component, because the
@@ -282,7 +292,7 @@ impl Default for Pictures {
 }
 
 #[derive(SystemParam)]
-pub(super) struct PictureParams<'w, 's> {
+pub(crate) struct PictureParams<'w, 's> {
     device: Res<'w, RenderDevice>,
     cache: Res<'w, PipelineCache>,
     pipeline: Res<'w, PicturePipeline>,
@@ -294,7 +304,7 @@ pub(super) struct PictureParams<'w, 's> {
 
 impl<T> Retained<T> {
     /// Lets every node that has a picture draw it instead of `Reference`.
-    pub(super) fn show<Vertex, Reference: 'static, Picture: 'static>(
+    pub(crate) fn show<Vertex, Reference: 'static, Picture: 'static>(
         &mut self,
         phases: &mut ViewSortedRenderPhases<TransparentUi>,
         view_layout: &BindGroupLayoutDescriptor,
@@ -397,6 +407,7 @@ impl Pictures {
         let key = Key {
             pipeline: reference,
             material: material.as_ref().map(BindGroup::id),
+            uniform: node.uniform.as_ref().map(|uniform| uniform.bytes.clone()),
             footprint: [offset.x, offset.y, extent.x, extent.y].map(f32::to_bits),
             attributes: node
                 .attributes
@@ -470,6 +481,7 @@ impl Pictures {
             key,
             view: view_entity,
             material,
+            uniform_offset: node.uniform.as_ref().map(|uniform| uniform.dynamic_offset),
             target,
         });
         true
@@ -477,7 +489,7 @@ impl Pictures {
 
     /// Draws the pictures this frame's UI needs. They blend over a cleared target, which leaves
     /// premultiplied color.
-    pub(super) fn draw(
+    pub(crate) fn draw(
         &mut self,
         view_bind_group: Option<&BindGroup>,
         views: &Query<&ViewUniformOffset>,
@@ -520,7 +532,10 @@ impl Pictures {
                 multiview_mask: None,
             });
             pass.set_render_pipeline(pipeline);
-            pass.set_bind_group(0, view_bind_group, &[view.offset]);
+            let offsets: SmallVec<[u32; 2]> = iter::once(view.offset)
+                .chain(pending.uniform_offset)
+                .collect();
+            pass.set_bind_group(0, view_bind_group, &offsets);
             if let Some(material) = &pending.material {
                 pass.set_bind_group(1, material, &[]);
             }
@@ -557,7 +572,7 @@ fn picture_quad(view: &ExtractedView, node: &Node) -> Vec<f32> {
 }
 
 /// Binds the picture a node draws.
-pub(super) struct SetPicture<T>(PhantomData<T>);
+pub(crate) struct SetPicture<T>(PhantomData<T>);
 
 impl<P: PhaseItem, T: 'static> RenderCommand<P> for SetPicture<T> {
     type Param = SRes<Retained<T>>;

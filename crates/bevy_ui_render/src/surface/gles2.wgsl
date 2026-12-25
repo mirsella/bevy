@@ -21,8 +21,8 @@ struct VertexOutput {
     @location(0) point: vec2<f32>,
 }
 @vertex
-fn vertex(@location(0) position: vec3<f32>, @location(1) point: vec2<f32>) -> VertexOutput {
-    return VertexOutput(view.clip_from_world * vec4(position, 1.0), point);
+fn vertex(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>) -> VertexOutput {
+    return VertexOutput(view.clip_from_world * vec4(position, 1.0), (uv - 0.5) * paint.header.xy);
 }
 
 fn premultiply(color: vec4<f32>) -> vec4<f32> {

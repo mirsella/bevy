@@ -84,6 +84,7 @@ fn remember_shadows(
                 footprint,
                 attributes,
                 material: None,
+                uniform: None,
             })
         }));
 }

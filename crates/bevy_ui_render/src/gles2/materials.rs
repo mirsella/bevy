@@ -89,6 +89,7 @@ fn remember_materials<M: UiMaterial>(
             footprint,
             attributes,
             material: Some(node.material.untyped()),
+            uniform: None,
         })
     }));
 }
