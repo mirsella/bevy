@@ -126,6 +126,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let outline = outline_alpha(texel.r);
     let ink = texel.a * in.radius.x + outline * in.radius.y - texel.a * outline * in.radius.z;
     return vec4(in.color.rgb, in.color.a * ink);
+#else ifdef TEXT_PICTURES
+    return vec4(texel.rgb / max(texel.a, 0.00001), texel.a * in.color.a);
 #else ifdef IMAGE_RECT
     let color = in.color * texel;
 #ifdef IMAGE_PIXEL_ALIGNED

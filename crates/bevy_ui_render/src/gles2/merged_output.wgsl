@@ -9,11 +9,9 @@
 @group(0) @binding(1) var ui: texture_2d<f32>;
 @group(0) @binding(2) var nearest: sampler;
 
-// The sRGB encoding of a gamma 2.2 colour, within 0.6 of one 8-bit level and without `pow`.
+// The sRGB encoding of a gamma 2.2 colour, about one 8-bit level off and without `pow`.
 fn display(color: vec3<f32>) -> vec3<f32> {
-    let dark = min(color, vec3(0.1));
-    let rest = color - dark;
-    return dark * dark * 7.459 + rest * (1.1123 - 0.09558 * rest);
+    return color * (1.128 - 0.09 * color) - 0.82 * min(color, vec3(0.0475));
 }
 
 @fragment
@@ -24,13 +22,15 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     return vec4(srgb_to_linear(sprite.rgb), sprite.a);
 #else
     let above = textureSample(ui, nearest, in.uv);
+    // Most of a battle is without UI.
+    if above.a <= 0.0 {
+        let sprite = textureSampleLevel(sprites, nearest, in.uv, 0.0);
+        return vec4(display(sprite.rgb), sprite.a);
+    }
     if above.a >= 1.0 {
         return vec4(display(above.rgb), 1.0);
     }
     let below = textureSampleLevel(sprites, nearest, in.uv, 0.0);
-    if above.a <= 0.0 {
-        return vec4(display(below.rgb), below.a);
-    }
     let light = pow(above.rgb / above.a, vec3(2.2)) * above.a
         + pow(below.rgb, vec3(2.2)) * (1.0 - above.a);
     return vec4(linear_to_srgb(light), 1.0);
