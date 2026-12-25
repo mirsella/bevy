@@ -137,12 +137,16 @@ impl Screenshot {
 
 struct ScreenshotPreparedState {
     texture: Texture,
+    /// How the picture reads the texture.
+    format: TextureFormat,
     resized_texture: Option<(Texture, TextureView)>,
     buffer: Buffer,
     bind_group: BindGroup,
     pipeline_id: CachedRenderPipelineId,
     size: Extent3d,
     frame_count: u32,
+    /// Frames until the picture is read back.
+    frames_left: u32,
 }
 
 struct RenderScreenshotTarget {
@@ -332,8 +336,20 @@ fn prepare_screenshots(
     windows: Res<ExtractedWindows>,
     manual_texture_views: Res<ManualTextureViews>,
     mut view_target_attachments: ResMut<ViewTargetAttachments>,
+    #[cfg(feature = "gles2")] adapter: Option<Res<crate::renderer::RenderAdapter>>,
 ) {
-    prepared.clear();
+    prepared.retain(|_, state| {
+        let waits = state.frames_left > 0;
+        state.frames_left = state.frames_left.saturating_sub(1);
+        waits
+    });
+    #[cfg(feature = "gles2")]
+    let is_gles2 = crate::gles2::on_gles2(adapter);
+    #[cfg(not(feature = "gles2"))]
+    let is_gles2 = false;
+    // OpenGL ES 2.0 reads back at once, and the game waits until the device has drawn the picture.
+    // The device is up to three frames behind.
+    let frames_left = if is_gles2 { 3 } else { 0 };
     for (entity, request) in targets.iter_mut() {
         let size = match &request.target {
             NormalizedRenderTarget::Window(window) => {
@@ -407,19 +423,28 @@ fn prepare_screenshots(
             request.failed = true;
             continue;
         }
+        // There, a camera that merges its output does so only in the window's own format.
+        let format = if is_gles2 {
+            view_format.remove_srgb_suffix()
+        } else {
+            view_format
+        };
         let texture = render_device.create_texture(&wgpu::TextureDescriptor {
             label: Some("screenshot-capture-rendertarget"),
             size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: view_format,
+            format,
             usage: TextureUsages::RENDER_ATTACHMENT
                 | TextureUsages::COPY_SRC
                 | TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+            view_formats: &[view_format],
         });
-        let texture_view = texture.create_view(&Default::default());
+        let texture_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(view_format),
+            ..default()
+        });
         let resized_texture = (output_size != size).then(|| {
             let texture = render_device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("screenshot-resized-rendertarget"),
@@ -452,12 +477,14 @@ fn prepare_screenshots(
             *entity,
             ScreenshotPreparedState {
                 texture,
+                format: view_format,
                 resized_texture,
                 buffer,
                 bind_group,
                 pipeline_id,
                 size: output_size,
                 frame_count: request.frame_count,
+                frames_left,
             },
         );
         view_target_attachments.insert(
@@ -588,6 +615,23 @@ pub(crate) fn submit_screenshot_commands(world: &World, encoder: &mut CommandEnc
             texture_view.map(|view| &**view),
         );
     }
+    for prepared_state in prepared.values().filter(|state| state.frames_left == 0) {
+        let output_texture = prepared_state
+            .resized_texture
+            .as_ref()
+            .map_or(&prepared_state.texture, |(texture, _)| texture);
+        encoder.copy_texture_to_buffer(
+            output_texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &prepared_state.buffer,
+                layout: gpu_readback::layout_data(
+                    prepared_state.size,
+                    prepared_state.texture.format(),
+                ),
+            },
+            prepared_state.size,
+        );
+    }
 }
 
 fn render_screenshot(
@@ -612,22 +656,6 @@ fn render_screenshot(
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
             );
         }
-
-        let output_texture = prepared_state
-            .resized_texture
-            .as_ref()
-            .map_or(&prepared_state.texture, |(texture, _)| texture);
-        encoder.copy_texture_to_buffer(
-            output_texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &prepared_state.buffer,
-                layout: gpu_readback::layout_data(
-                    prepared_state.size,
-                    prepared_state.texture.format(),
-                ),
-            },
-            prepared_state.size,
-        );
 
         if let Some(texture_view) = texture_view {
             blit_screenshot(
@@ -678,13 +706,13 @@ pub(crate) fn collect_screenshots(world: &mut World) {
     let sender = world.resource::<RenderScreenshotsSender>().0.clone();
     let prepared = world.resource::<RenderScreenshotsPrepared>();
 
-    for (entity, prepared) in prepared.iter() {
+    for (entity, prepared) in prepared.iter().filter(|(_, state)| state.frames_left == 0) {
         let entity = *entity;
         let frame_count = prepared.frame_count;
         let sender = sender.clone();
         let width = prepared.size.width;
         let height = prepared.size.height;
-        let texture_format = prepared.texture.format();
+        let texture_format = prepared.format;
         let Ok(pixel_size) = texture_format.pixel_size() else {
             continue;
         };
