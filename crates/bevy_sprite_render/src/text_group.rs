@@ -15,7 +15,9 @@ use bevy_render::{
     diagnostic::RecordDiagnostics,
     render_asset::RenderAssets,
     render_resource::{binding_types::*, *},
-    renderer::{RenderContext, RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue},
+    renderer::{
+        RenderAdapter, RenderContext, RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue,
+    },
     texture::GpuImage,
     Render, RenderApp, RenderStartup, RenderSystems,
 };
@@ -282,6 +284,8 @@ pub struct TextGroupStats {
 pub struct TextGroupCache {
     groups: EntityHashMap<Group>,
     atlas: Atlas,
+    /// The atlas format of groups with colors above 1.
+    hdr_format: TextureFormat,
     stats: TextGroupStats,
     style_checks: usize,
     style_check_time: Option<Duration>,
@@ -307,6 +311,7 @@ impl TextGroupCache {
                 pages: Vec::new(),
                 page_size,
             },
+            hdr_format: TextureFormat::Rgba16Float,
             stats: Default::default(),
             style_checks: 0,
             style_check_time: None,
@@ -407,7 +412,7 @@ impl TextGroupCache {
                 .iter()
                 .any(|q| q.color.red > 1. || q.color.green > 1. || q.color.blue > 1.)
             {
-                TextureFormat::Rgba16Float
+                self.hdr_format
             } else {
                 TextureFormat::Rgba8Unorm
             };
@@ -717,7 +722,21 @@ struct GpuGroups {
     groups: Vec<Entity>,
 }
 
-fn init_pipeline(mut commands: Commands, assets: Res<AssetServer>, cache: Res<PipelineCache>) {
+fn init_pipeline(
+    mut commands: Commands,
+    assets: Res<AssetServer>,
+    cache: Res<PipelineCache>,
+    adapter: Res<RenderAdapter>,
+    mut groups: ResMut<TextGroupCache>,
+) {
+    let hdr = adapter.get_texture_format_features(TextureFormat::Rgba16Float);
+    if !hdr
+        .allowed_usages
+        .contains(TextureUsages::RENDER_ATTACHMENT)
+    {
+        // Some OpenGL ES 3.1 drivers, like Mali-T720's. Colors are cut off at 1 there.
+        groups.hdr_format = TextureFormat::Rgba8Unorm;
+    }
     let layout = BindGroupLayoutDescriptor::new(
         "text_group_image",
         &BindGroupLayoutEntries::sequential(
@@ -769,7 +788,7 @@ fn init_pipeline(mut commands: Commands, assets: Res<AssetServer>, cache: Res<Pi
         ..Default::default()
     };
     commands.insert_resource(GpuGroups {
-        pipelines: [TextureFormat::Rgba8Unorm, TextureFormat::Rgba16Float].map(|format| {
+        pipelines: [TextureFormat::Rgba8Unorm, groups.hdr_format].map(|format| {
             (
                 cache.queue_render_pipeline(descriptor(false, format)),
                 cache.queue_render_pipeline(descriptor(true, format)),
@@ -799,6 +818,7 @@ fn prepare_groups(
         stats,
         style_checks,
         style_check_time,
+        hdr_format: _,
     } = &mut *cache;
     groups.retain(|_, group| {
         if group.used {
