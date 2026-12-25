@@ -13,6 +13,8 @@ use rodio::{
     mixer::{Mixer, MixerSource},
     ChannelCount, DeviceSinkBuilder, MixerDeviceSink, Player, SampleRate, Source, SpatialPlayer,
 };
+#[cfg(target_os = "ios")]
+use std::thread::JoinHandle;
 use tracing::{error, warn};
 
 #[cfg(target_os = "ios")]
@@ -32,6 +34,9 @@ pub struct AudioOutput {
     device_lost: Arc<AtomicBool>,
     #[cfg(target_os = "ios")]
     ios_stream: Option<IosStream>,
+    /// Opens `ios_stream`. Dropping it closes the stream as soon as it is open.
+    #[cfg(target_os = "ios")]
+    ios_opening: Option<JoinHandle<Result<IosStream, rodio::DeviceSinkError>>>,
 }
 
 impl Default for AudioOutput {
@@ -53,6 +58,8 @@ impl Default for AudioOutput {
             device_lost,
             #[cfg(target_os = "ios")]
             ios_stream: None,
+            #[cfg(target_os = "ios")]
+            ios_opening: None,
         }
     }
 }
@@ -82,16 +89,31 @@ impl AudioOutput {
             manual: None,
             device_lost: Arc::default(),
             ios_stream: None,
+            ios_opening: None,
         }
     }
 
-    /// Open an output stream if closed. An unsuccessful attempt leaves it closed.
+    /// Start opening an output stream if closed. iOS can take 90 ms for it, so a thread of its own
+    /// does it, and sounds wait until [`Self::opened`] has taken the stream over.
     /// Leave callback timing off when the caller only needs render progress.
-    pub fn open(&mut self, measure_callbacks: bool) -> Result<(), rodio::DeviceSinkError> {
-        if self.ios_stream.is_none() && !matches!(self.stream, Some(Some(_))) {
-            self.ios_stream = Some(IosStream::open(measure_callbacks)?);
+    pub fn open(&mut self, measure_callbacks: bool) {
+        if self.ios_stream.is_none()
+            && self.ios_opening.is_none()
+            && !matches!(self.stream, Some(Some(_)))
+        {
+            self.ios_opening = Some(std::thread::spawn(move || {
+                IosStream::open(measure_callbacks)
+            }));
         }
-        Ok(())
+    }
+
+    /// Says once how the last [`Self::open`] ended. An unsuccessful one leaves the output closed.
+    pub fn opened(&mut self) -> Option<Result<(), rodio::DeviceSinkError>> {
+        let opening = self.ios_opening.take_if(|opening| opening.is_finished())?;
+        let stream = opening
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        Some(stream.map(|stream| self.ios_stream = Some(stream)))
     }
 
     /// A counter that advances when an explicitly opened output renders, even when silent.
@@ -109,6 +131,7 @@ impl AudioOutput {
     pub fn close(&mut self) {
         self.stream = Some(None);
         self.ios_stream = None;
+        self.ios_opening = None;
     }
 }
 
@@ -127,6 +150,8 @@ impl AudioOutput {
             device_lost: Arc::default(),
             #[cfg(target_os = "ios")]
             ios_stream: None,
+            #[cfg(target_os = "ios")]
+            ios_opening: None,
         };
         (output, source)
     }
