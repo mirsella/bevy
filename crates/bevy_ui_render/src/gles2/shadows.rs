@@ -1,12 +1,12 @@
-//! Draws box shadows from [pictures](super::pictures).
+//! Draws box shadows from [pictures](crate::pictures).
 
-use super::pictures::{
-    add_picture_pass, Attributes, Footprint, Node, PictureParams, Retained, SetPicture,
-};
 use crate::{
     box_shadow::{
         extract_shadows, prepare_shadows, BoxShadowPipeline, BoxShadowPlugin, BoxShadowVertex,
         DrawBoxShadows, ExtractedBoxShadows,
+    },
+    pictures::{
+        add_picture_pass, Attributes, Footprint, Node, PictureParams, Retained, SetPicture,
     },
     ui_mesh::{DrawUiMesh, UiMesh},
     TransparentUi,
@@ -49,7 +49,7 @@ impl Plugin for ShadowPicturesPlugin {
                     .after(prepare_shadows)
                     .run_if(on_gles2),
             );
-        add_picture_pass(render_app, draw_shadow_pictures);
+        add_picture_pass::<BoxShadowPlugin, _>(render_app, draw_shadow_pictures);
     }
 }
 

@@ -3,6 +3,8 @@
 //! The normal systems extract, queue and prepare every node. Afterwards a node that has a picture
 //! gets the draw function and the pipeline that show it, and keeps the vertices it already has.
 
+pub(crate) mod materials;
+
 use crate::{pipeline::ui_render_target_format, ui_pass, TransparentUi};
 use bevy_app::prelude::*;
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer, Handle, UntypedAssetId};
@@ -17,7 +19,7 @@ use bevy_math::{Affine2, Mat2, UVec2, Vec2, Vec4, Vec4Swizzles};
 use bevy_mesh::VertexBufferLayout;
 use bevy_platform::collections::HashMap;
 use bevy_render::{
-    gles2::on_gles2,
+    error_handler::RenderErrorDetected,
     render_phase::*,
     render_resource::{
         binding_types::{sampler, texture_2d, uniform_buffer},
@@ -27,20 +29,45 @@ use bevy_render::{
     view::{ExtractedView, ViewUniformOffset},
     GpuResourceAppExt, RenderApp, RenderStartup,
 };
+#[cfg(feature = "gles2")]
+use bevy_render::{gles2::is_gles2, renderer::RenderAdapter};
 use bevy_shader::Shader;
 use core::{iter, marker::PhantomData};
 use smallvec::SmallVec;
 use tracing::error;
 
-/// Consecutive frames a node must look the same before it gets a picture, so that animated nodes
-/// do not pay for one they never reuse.
-const STABLE_FRAMES: u32 = 2;
+/// When nodes get their pictures.
+#[derive(Clone, Copy)]
+struct Pace {
+    /// Frames with the same look before a node gets one, so that animated nodes do not pay for one
+    /// they never reuse. Other looks may lie between them, or no node at all, as long as
+    /// [`Entry`] outlives that.
+    stable_frames: u32,
+    /// New pictures per frame and kind. Each is a render pass of its own.
+    new_per_frame: usize,
+    /// Limit for all pictures. A node without one is shaded in every frame.
+    max_bytes: usize,
+}
+
+/// As for [`UiCachedSurfaces`](crate::UiCachedSurfaces): opening a screen must not cost a pass per
+/// node in a single frame.
+const PACE: Pace = Pace {
+    stable_frames: 8,
+    new_per_frame: 4,
+    max_bytes: 15 * 1024 * 1024,
+};
+/// The phones with OpenGL ES 2.0 draw few frames per second and are slow to shade a node, so
+/// waiting costs them more than the passes.
+#[cfg(feature = "gles2")]
+const GLES2_PACE: Pace = Pace {
+    stable_frames: 2,
+    new_per_frame: usize::MAX,
+    max_bytes: 64 * 1024 * 1024,
+};
 /// Frames a picture outlives its last draw at most, so going back and forth between two screens
 /// does not draw it again. It outlives it no longer than it was used, so that a node which keeps
 /// changing leaves no pictures behind.
 const KEEP_FRAMES: u32 = 120;
-/// Limit for all pictures.
-const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) struct PicturesPlugin;
 
@@ -53,27 +80,36 @@ impl Plugin for PicturesPlugin {
         render_app
             .init_gpu_resource::<SpecializedRenderPipelines<PicturePipeline>>()
             .init_gpu_resource::<PictureBytes>()
-            .add_systems(RenderStartup, init_picture_pipeline.run_if(on_gles2));
+            .add_systems(RenderStartup, init_picture_pipeline);
     }
 }
 
-pub(crate) fn add_picture_pass<Marker>(
+/// Adds the pass that draws the pictures of the kind `T`.
+pub(crate) fn add_picture_pass<T: 'static, Marker>(
     render_app: &mut SubApp,
     pass: impl IntoScheduleConfigs<ScheduleSystem, Marker> + Copy,
 ) {
+    render_app.world_mut().add_observer(forget_pictures::<T>);
     render_app
         .add_systems(
             Core2d,
-            pass.after(Core2dSystems::PostProcess)
-                .before(ui_pass)
-                .run_if(on_gles2),
+            pass.after(Core2dSystems::PostProcess).before(ui_pass),
         )
         .add_systems(
             Core3d,
-            pass.after(Core3dSystems::PostProcess)
-                .before(ui_pass)
-                .run_if(on_gles2),
+            pass.after(Core3dSystems::PostProcess).before(ui_pass),
         );
+}
+
+/// The frame that failed may have been the one to draw them. If the app goes on, they would stay
+/// empty.
+fn forget_pictures<T: 'static>(
+    _: On<RenderErrorDetected>,
+    If(mut retained): If<ResMut<Retained<T>>>,
+    If(mut total): If<ResMut<PictureBytes>>,
+) {
+    total.0 -= retained.pictures.bytes;
+    retained.pictures = Pictures::default();
 }
 
 /// The memory of all pictures, of every kind.
@@ -85,14 +121,20 @@ struct PicturePipeline {
     layout: BindGroupLayoutDescriptor,
     sampler: Sampler,
     shader: Handle<Shader>,
+    pace: Pace,
 }
 
 fn init_picture_pipeline(
     mut commands: Commands,
     assets: Res<AssetServer>,
     device: Res<RenderDevice>,
+    #[cfg(feature = "gles2")] adapter: Res<RenderAdapter>,
 ) {
+    let pace = PACE;
+    #[cfg(feature = "gles2")]
+    let pace = if is_gles2(&adapter) { GLES2_PACE } else { pace };
     commands.insert_resource(PicturePipeline {
+        pace,
         layout: BindGroupLayoutDescriptor::new(
             "ui_picture_layout",
             &BindGroupLayoutEntries::sequential(
@@ -183,6 +225,10 @@ impl Footprint {
 
     /// For pictures that are drawn filtered: under any transform and between any pixels. One
     /// picture then serves a node wherever it goes.
+    #[cfg_attr(
+        not(feature = "gles2"),
+        expect(dead_code, reason = "only OpenGL ES 2.0 needs it")
+    )]
     pub(crate) fn filtered(node: Vec2) -> Self {
         Self {
             offset: Vec2::ZERO,
@@ -235,6 +281,7 @@ struct Entry {
     last_frame: u32,
     bytes: usize,
     picture: Option<BindGroup>,
+    texture: Option<Texture>,
 }
 
 /// A picture that this frame's nodes already use, still to be drawn before the UI pass.
@@ -370,13 +417,21 @@ impl Pictures {
         self.drawn.clear();
         // Last frame drew no UI after asking for these.
         for pending in self.pending.drain(..) {
-            self.entries.remove(&pending.key);
+            if let Some(entry) = self.entries.get_mut(&pending.key) {
+                entry.frames = 0;
+            }
         }
         self.vertices.clear();
         self.frame = self.frame.wrapping_add(1);
         let frame = self.frame;
         self.entries.retain(|_, entry| {
-            frame.wrapping_sub(entry.last_frame) <= entry.frames.min(KEEP_FRAMES)
+            let keep = frame.wrapping_sub(entry.last_frame) <= entry.frames.min(KEEP_FRAMES);
+            // Browsers keep the memory of a dropped texture until they collect garbage. The last
+            // frame that used this one is submitted.
+            if !keep && let Some(texture) = &entry.texture {
+                texture.destroy();
+            }
+            keep
         });
         let bytes = self.entries.values().map(|entry| entry.bytes).sum();
         *total -= self.bytes - bytes;
@@ -420,6 +475,7 @@ impl Pictures {
             last_frame: self.frame.wrapping_sub(1),
             bytes: 0,
             picture: None,
+            texture: None,
         });
         if entry.last_frame != self.frame {
             entry.last_frame = self.frame;
@@ -435,28 +491,29 @@ impl Pictures {
             .block_copy_size(None)
             .expect("UI targets are uncompressed color") as usize;
         let bytes = size.element_product() as usize * texel;
-        if entry.frames < STABLE_FRAMES
-            || *total + bytes > MAX_BYTES
+        let pace = params.pipeline.pace;
+        if entry.frames < pace.stable_frames
+            || self.pending.len() >= pace.new_per_frame
+            || *total + bytes > pace.max_bytes
             || cache.get_render_pipeline(reference).is_none()
         {
             return false;
         }
-        let target = device
-            .create_texture(&TextureDescriptor {
-                label: Some("ui_picture"),
-                size: Extent3d {
-                    width: size.x,
-                    height: size.y,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format,
-                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&TextureViewDescriptor::default());
+        let texture = device.create_texture(&TextureDescriptor {
+            label: Some("ui_picture"),
+            size: Extent3d {
+                width: size.x,
+                height: size.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let target = texture.create_view(&TextureViewDescriptor::default());
         let place = device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some("ui_picture_place"),
             contents: bytemuck::bytes_of(&footprint.place().to_array()),
@@ -475,6 +532,7 @@ impl Pictures {
         *total += bytes;
         entry.bytes = bytes;
         entry.picture = Some(picture.clone());
+        entry.texture = Some(texture);
         self.drawn.insert(node.entity, picture);
         self.vertices.extend(picture_quad(view, node));
         self.pending.push(PendingPicture {
@@ -613,7 +671,12 @@ mod tests {
     }
 
     #[test]
-    fn scaled_nodes_have_no_picture() {
-        assert!(Footprint::new(Affine2::from_scale(Vec2::splat(1.1)), Vec2::ONE).is_none());
+    fn scaled_and_turned_nodes_have_no_picture() {
+        for transform in [
+            Affine2::from_scale(Vec2::splat(1.1)),
+            Affine2::from_angle(0.1),
+        ] {
+            assert!(Footprint::new(transform, Vec2::ONE).is_none());
+        }
     }
 }

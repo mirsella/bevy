@@ -1,6 +1,6 @@
 //! UI surfaces on OpenGL ES 2.0, which has no integer textures to read all paints from: each
 //! surface is a draw of its own that binds its paint as a uniform. Surfaces with a border or a
-//! gradient are drawn from [pictures](crate::gles2::pictures).
+//! gradient are drawn from [pictures](crate::pictures).
 
 use super::{
     init_surface_pipeline, prepare_surfaces, ExtractedSurface, ExtractedSurfaces, GpuSurface,
@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     clipping::{clip_polygon, rect_without_hole},
-    gles2::pictures::{
+    pictures::{
         add_picture_pass, Footprint, Node, NodeUniform, PictureParams, Retained, SetPicture,
     },
     render_pass::TransparentUi,
@@ -78,7 +78,7 @@ impl Plugin for Gles2SurfacePlugin {
                     .before(prepare_surfaces)
                     .run_if(on_gles2),
             );
-        add_picture_pass(render_app, draw_surface_pictures);
+        add_picture_pass::<Paint, _>(render_app, draw_surface_pictures);
     }
 }
 

@@ -11,10 +11,10 @@ pub mod box_shadow;
 pub mod clipping;
 #[cfg(feature = "gles2")]
 mod gles2;
+mod pictures;
 mod pipeline;
+pub use pictures::materials::RetainedUiMaterialPlugin;
 pub mod render_pass;
-#[cfg(feature = "gles2")]
-pub use gles2::RetainedUiMaterialPlugin;
 mod surface;
 pub use surface::cache::UiCachedSurfaces;
 mod text;
@@ -382,6 +382,7 @@ impl Plugin for UiRenderPlugin {
         app.add_plugins(UiTextureSlicerPlugin);
         app.add_plugins(SurfacePlugin);
         app.add_plugins(BoxShadowPlugin);
+        app.add_plugins(pictures::PicturesPlugin);
         #[cfg(feature = "gles2")]
         app.add_plugins(gles2::Gles2UiPlugin);
     }

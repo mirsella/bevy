@@ -1,9 +1,7 @@
 //! Draws nodes of the materials that [`RetainedUiMaterialPlugin`] names from
-//! [pictures](super::pictures).
+//! [pictures](super).
 
-use super::pictures::{
-    add_picture_pass, Attributes, Footprint, Node, PictureParams, Retained, SetPicture,
-};
+use super::{add_picture_pass, Attributes, Footprint, Node, PictureParams, Retained, SetPicture};
 use crate::{
     prelude::UiMaterial, DrawUiMaterial, DrawUiMaterialNode, ExtractedUiMaterialNodes,
     PreparedUiMaterial, SetMatUiViewBindGroup, TransparentUi, UiMaterialMeta, UiMaterialPipeline,
@@ -13,7 +11,6 @@ use bevy_app::prelude::*;
 use bevy_asset::Assets;
 use bevy_ecs::prelude::*;
 use bevy_render::{
-    gles2::on_gles2,
     render_asset::RenderAssets,
     render_phase::{AddRenderCommand, SetItemPipeline, ViewSortedRenderPhases},
     render_resource::PipelineCache,
@@ -22,7 +19,7 @@ use bevy_render::{
     Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderSystems,
 };
 
-/// Draws nodes of the material `M` from a picture on OpenGL ES 2.0, as long as they look the same.
+/// Draws nodes of the material `M` from a picture as long as they look the same.
 ///
 /// The function tells whether a material's nodes look the same every frame until the material, the
 /// node's size, its border or its corner radius changes. That does not hold if the shaders read the
@@ -40,18 +37,15 @@ impl<M: UiMaterial> Plugin for RetainedUiMaterialPlugin<M> {
             .add_render_command::<TransparentUi, DrawMaterialPicture<M>>()
             .add_systems(
                 ExtractSchedule,
-                remember_materials::<M>
-                    .after(crate::extract_ui_material_nodes::<M>)
-                    .run_if(on_gles2),
+                remember_materials::<M>.after(crate::extract_ui_material_nodes::<M>),
             )
             .add_systems(
                 Render,
                 show_material_pictures::<M>
                     .in_set(RenderSystems::PrepareBindGroups)
-                    .after(crate::prepare_uimaterial_nodes::<M>)
-                    .run_if(on_gles2),
+                    .after(crate::prepare_uimaterial_nodes::<M>),
             );
-        add_picture_pass(render_app, draw_material_pictures::<M>);
+        add_picture_pass::<M, _>(render_app, draw_material_pictures::<M>);
     }
 }
 

@@ -1,12 +1,8 @@
 //! What the UI needs on OpenGL ES 2.0 and on no other device. See [`bevy_render::gles2`].
 
-mod materials;
 mod merged_output;
-pub(crate) mod pictures;
 mod shadows;
 mod text;
-
-pub use materials::RetainedUiMaterialPlugin;
 
 use bevy_app::prelude::*;
 use bevy_render::gles2::{edit_shader, replace_shader};
@@ -42,7 +38,6 @@ impl Plugin for Gles2UiPlugin {
         }
         app.add_plugins((
             merged_output::MergedOutputPlugin,
-            pictures::PicturesPlugin,
             shadows::ShadowPicturesPlugin,
             text::PlainTextPlugin,
             crate::surface::gles2::Gles2SurfacePlugin,

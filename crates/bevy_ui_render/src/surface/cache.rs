@@ -26,6 +26,7 @@ use bevy_platform::collections::{HashMap, HashSet};
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_render::{
     camera::{ExtractedCamera, TemporalJitter},
+    error_handler::RenderErrorDetected,
     render_phase::{AddRenderCommand, RenderCommand, RenderCommandResult, TrackedRenderPass},
     render_resource::{
         binding_types::{sampler, texture_2d, uniform_buffer},
@@ -54,7 +55,8 @@ use core::{
 ///
 /// The reference draw is also kept on HDR and MSAA targets, with offset or
 /// scaled viewports or temporal jitter, while pipelines compile and once the
-/// cache's memory limit is reached. Custom UI materials are never cached.
+/// cache's memory limit is reached. Custom UI materials are kept by
+/// [`RetainedUiMaterialPlugin`](crate::RetainedUiMaterialPlugin) instead.
 #[derive(Component, Clone, Copy, Debug, Default, Reflect, Eq, PartialEq)]
 #[reflect(Component, Default, PartialEq, Clone)]
 pub struct UiCachedSurfaces;
@@ -85,6 +87,7 @@ impl Plugin for SurfaceCachePlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        render_app.world_mut().add_observer(forget_surfaces);
         render_app
             .init_gpu_resource::<SurfaceCache>()
             .init_gpu_resource::<SpecializedRenderPipelines<CachedPipeline>>()
@@ -108,6 +111,12 @@ impl Plugin for SurfaceCachePlugin {
                     .before(upscaling),
             );
     }
+}
+
+/// The frame that failed may have been the one to rasterize them. If the app goes on, they would
+/// stay empty.
+fn forget_surfaces(_: On<RenderErrorDetected>, If(mut cache): If<ResMut<SurfaceCache>>) {
+    *cache = SurfaceCache::default();
 }
 
 #[derive(Resource)]
