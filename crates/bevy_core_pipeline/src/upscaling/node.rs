@@ -77,9 +77,9 @@ pub fn upscaling(
     };
 
     let Some(pipeline) = pipeline_cache.get_render_pipeline(upscaling_target.0) else {
-        // we need to do some work on the swapchain to avoid uninitialized-drawable
-        // artifacts (a pink/magenta screen) on Metal platforms
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        // The attachment counts as written from here on, so the image is presented. Clear it:
+        // an image nobody wrote to shows as pink on Metal, has undefined content on Vulkan,
+        // and leaves its acquire semaphore signaled there.
         ctx.command_encoder().begin_render_pass(&pass_descriptor);
         return;
     };
