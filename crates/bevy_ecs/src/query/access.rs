@@ -1,10 +1,10 @@
 use crate::world::unsafe_world_cell::UnsafeWorldCell;
 use crate::{component::ComponentId, resource::IS_RESOURCE};
 use alloc::{format, string::String, vec, vec::Vec};
-use core::iter::FusedIterator;
-use core::{fmt, fmt::Debug};
+use core::iter::{Copied, FusedIterator};
+use core::{fmt, fmt::Debug, slice};
 use derive_more::From;
-use fixedbitset::{Difference, FixedBitSet, Intersection, IntoOnes, Ones, Union};
+use smallvec::SmallVec;
 use thiserror::Error;
 
 /// Tracks read and write access to specific elements in a collection.
@@ -68,7 +68,7 @@ impl Access {
     pub(crate) const fn new_read_all() -> Self {
         let mut access = Self::new();
         // Note that we cannot use `read_all()`
-        // because `FixedBitSet::clear()` is not `const`.
+        // because `ComponentIdSet::clear()` is not `const`.
         access.read_and_writes_inverted = true;
         access
     }
@@ -79,7 +79,7 @@ impl Access {
     pub(crate) const fn new_write_all() -> Self {
         let mut access = Self::new();
         // Note that we cannot use `write_all()`
-        // because `FixedBitSet::clear()` is not `const`.
+        // because `ComponentIdSet::clear()` is not `const`.
         access.read_and_writes_inverted = true;
         access.writes_inverted = true;
         access
@@ -620,8 +620,8 @@ impl Access {
 
 /// Performs an in-place union of `other` into `self`, where either set may be inverted.
 ///
-/// Each set corresponds to a `FixedBitSet` if `inverted` is `false`,
-/// or to the infinite (co-finite) complement of the `FixedBitSet` if `inverted` is `true`.
+/// Each set corresponds to a `ComponentIdSet` if `inverted` is `false`,
+/// or to the infinite (co-finite) complement of the `ComponentIdSet` if `inverted` is `true`.
 ///
 /// This updates the `self` set to include any elements in the `other` set.
 /// Note that this may change `self_inverted` to `true` if we add an infinite
@@ -645,8 +645,8 @@ fn invertible_union_with(
 
 /// Performs an in-place set difference of `other` from `self`, where either set may be inverted.
 ///
-/// Each set corresponds to a `FixedBitSet` if `inverted` is `false`,
-/// or to the infinite (co-finite) complement of the `FixedBitSet` if `inverted` is `true`.
+/// Each set corresponds to a `ComponentIdSet` if `inverted` is `false`,
+/// or to the infinite (co-finite) complement of the `ComponentIdSet` if `inverted` is `true`.
 ///
 /// This updates the `self` set to remove any elements in the `other` set.
 /// Note that this may change `self_inverted` to `false` if we remove an
@@ -1282,33 +1282,44 @@ impl FilteredAccessSet {
 }
 
 /// A set of [`ComponentId`]s.
+///
+/// Kept as a sorted list, because an app has thousands of these sets and thousands of components,
+/// and nearly every set holds only a few of them. Up to four take no memory of their own.
 #[derive(Default, Eq, PartialEq, Hash)]
 #[repr(transparent)]
-pub struct ComponentIdSet(FixedBitSet);
+pub struct ComponentIdSet(SmallVec<[u32; 4]>);
 
 impl ComponentIdSet {
     /// Create a new empty `ComponentIdSet`.
     #[inline]
     pub const fn new() -> Self {
-        Self(FixedBitSet::new())
+        Self(SmallVec::new_const())
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_bits(bits: FixedBitSet) -> Self {
-        Self(bits)
+    /// The position of a [`ComponentId`] in the list, or the one it would have.
+    #[inline]
+    fn find(&self, index: ComponentId) -> Result<usize, usize> {
+        self.0.binary_search(&Self::key(index))
+    }
+
+    #[inline]
+    fn key(index: ComponentId) -> u32 {
+        u32::try_from(index.index()).expect("there are fewer than 2^32 components")
     }
 
     /// Adds a [`ComponentId`] to the set.
     #[inline]
     pub fn insert(&mut self, index: ComponentId) {
-        self.0.grow_and_insert(index.index());
+        if let Err(position) = self.find(index) {
+            self.0.insert(position, Self::key(index));
+        }
     }
 
     /// Removes a [`ComponentId`] from the set.
     #[inline]
     pub fn remove(&mut self, index: ComponentId) {
-        if index.index() < self.0.len() {
-            self.0.remove(index.index());
+        if let Ok(position) = self.find(index) {
+            self.0.remove(position);
         }
     }
 
@@ -1321,39 +1332,47 @@ impl ComponentIdSet {
     /// Returns `true` if the [`ComponentId`] is in the set.
     #[inline]
     pub fn contains(&self, index: ComponentId) -> bool {
-        self.0.contains(index.index())
+        self.find(index).is_ok()
     }
 
     /// Returns `true` if `self` has no elements in common with `other`. This
     /// is equivalent to checking for an empty intersection.
     #[inline]
     pub fn is_disjoint(&self, other: &ComponentIdSet) -> bool {
-        self.0.is_disjoint(&other.0)
+        let (few, many) = if self.0.len() <= other.0.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        !few.iter().any(|index| many.contains(index))
     }
 
     /// Returns `true` if the set is a subset of another, i.e. `other` contains
     /// at least all the values in `self`.
     #[inline]
     pub fn is_subset(&self, other: &ComponentIdSet) -> bool {
-        self.0.is_subset(&other.0)
+        self.0.len() <= other.0.len() && self.iter().all(|index| other.contains(index))
     }
 
     /// Returns `true` if the set is empty.
     #[inline]
     pub fn is_clear(&self) -> bool {
-        self.0.is_clear()
+        self.0.is_empty()
     }
 
-    /// Iterates the [`ComponentId`]s in the set.
+    /// Iterates the [`ComponentId`]s in the set, in ascending order.
     #[inline]
-    pub fn iter(&self) -> ComponentIdIter<Ones<'_>> {
-        ComponentIdIter(self.0.ones())
+    pub fn iter(&self) -> ComponentIdIter<Copied<slice::Iter<'_, u32>>> {
+        ComponentIdIter(self.0.iter().copied())
     }
 
     /// Returns a lazy iterator over the union of two [`ComponentIdSet`]s.
     #[inline]
-    pub fn union<'a>(&'a self, other: &'a ComponentIdSet) -> ComponentIdIter<Union<'a>> {
-        ComponentIdIter(self.0.union(&other.0))
+    pub fn union<'a>(
+        &'a self,
+        other: &'a ComponentIdSet,
+    ) -> impl Iterator<Item = ComponentId> + 'a {
+        self.iter().chain(other.difference(self))
     }
 
     /// Returns a lazy iterator over the intersection of two [`ComponentIdSet`]s.
@@ -1361,62 +1380,59 @@ impl ComponentIdSet {
     pub fn intersection<'a>(
         &'a self,
         other: &'a ComponentIdSet,
-    ) -> ComponentIdIter<Intersection<'a>> {
-        ComponentIdIter(self.0.intersection(&other.0))
+    ) -> impl Iterator<Item = ComponentId> + 'a {
+        self.iter().filter(move |index| other.contains(*index))
     }
 
     /// Returns a lazy iterator over the difference of two [`ComponentIdSet`]s.
     #[inline]
-    pub fn difference<'a>(&'a self, other: &'a ComponentIdSet) -> ComponentIdIter<Difference<'a>> {
-        ComponentIdIter(self.0.difference(&other.0))
+    pub fn difference<'a>(
+        &'a self,
+        other: &'a ComponentIdSet,
+    ) -> impl Iterator<Item = ComponentId> + 'a {
+        self.iter().filter(move |index| !other.contains(*index))
     }
 
     /// In-place union of two [`ComponentIdSet`]s.
     #[inline]
     pub fn union_with(&mut self, other: &ComponentIdSet) {
-        self.0.union_with(&other.0);
+        self.extend(other);
     }
 
     /// In-place intersection of two [`ComponentIdSet`]s.
     #[inline]
     pub fn intersect_with(&mut self, other: &ComponentIdSet) {
-        self.0.intersect_with(&other.0);
+        self.0.retain(|index| other.0.binary_search(index).is_ok());
     }
 
     /// In-place difference of two [`ComponentIdSet`]s.
     #[inline]
     pub fn difference_with(&mut self, other: &ComponentIdSet) {
-        self.0.difference_with(&other.0);
+        self.0.retain(|index| other.0.binary_search(index).is_err());
     }
 
     /// In-place reversed difference of two [`ComponentIdSet`]s.
     /// This sets `self` to be `other.difference(self)`.
     #[inline]
     pub fn difference_from(&mut self, other: &ComponentIdSet) {
-        // Calculate `other - self` as `!self & other`
-        // We have to grow here because the new bits are going to get flipped to 1.
-        self.0.grow(other.0.len());
-        self.0.toggle_range(..);
-        self.0.intersect_with(&other.0);
+        *self = other.difference(self).collect();
     }
 }
 
 impl Debug for ComponentIdSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // `FixedBitSet` normally has a `Debug` output like:
-        // FixedBitSet { data: [ 160 ], length: 8 }
-        // Instead, print the list of set values, like:
-        // [ 5, 7 ]
-        // Don't wrap in `ComponentId`, since that would just output:
+        // Don't wrap in `ComponentId`, since that would output:
         // [ ComponentId(5), ComponentId(7) ]
-        f.debug_list().entries(self.0.ones()).finish()
+        // instead of:
+        // [ 5, 7 ]
+        f.debug_list().entries(&self.0).finish()
     }
 }
 
 impl Clone for ComponentIdSet {
     #[inline]
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self(SmallVec::from_slice(&self.0))
     }
 
     #[inline]
@@ -1428,18 +1444,18 @@ impl Clone for ComponentIdSet {
 impl IntoIterator for ComponentIdSet {
     type Item = ComponentId;
 
-    type IntoIter = ComponentIdIter<IntoOnes>;
+    type IntoIter = ComponentIdIter<smallvec::IntoIter<[u32; 4]>>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        ComponentIdIter(self.0.into_ones())
+        ComponentIdIter(self.0.into_iter())
     }
 }
 
 impl<'a> IntoIterator for &'a ComponentIdSet {
     type Item = ComponentId;
 
-    type IntoIter = ComponentIdIter<Ones<'a>>;
+    type IntoIter = ComponentIdIter<Copied<slice::Iter<'a, u32>>>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
@@ -1450,16 +1466,18 @@ impl<'a> IntoIterator for &'a ComponentIdSet {
 impl FromIterator<ComponentId> for ComponentIdSet {
     #[inline]
     fn from_iter<T: IntoIterator<Item = ComponentId>>(iter: T) -> Self {
-        Self(FixedBitSet::from_iter(
-            iter.into_iter().map(ComponentId::index),
-        ))
+        let mut set = Self::new();
+        set.extend(iter);
+        set
     }
 }
 
 impl Extend<ComponentId> for ComponentIdSet {
     #[inline]
     fn extend<T: IntoIterator<Item = ComponentId>>(&mut self, iter: T) {
-        self.0.extend(iter.into_iter().map(ComponentId::index));
+        for index in iter {
+            self.insert(index);
+        }
     }
 }
 
@@ -1470,12 +1488,12 @@ impl Extend<ComponentId> for ComponentIdSet {
 #[repr(transparent)]
 pub struct ComponentIdIter<I>(I);
 
-impl<I: Iterator<Item = usize>> Iterator for ComponentIdIter<I> {
+impl<I: Iterator<Item = u32>> Iterator for ComponentIdIter<I> {
     type Item = ComponentId;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(ComponentId::new)
+        self.0.next().map(|index| ComponentId::new(index as usize))
     }
 
     #[inline]
@@ -1484,14 +1502,16 @@ impl<I: Iterator<Item = usize>> Iterator for ComponentIdIter<I> {
     }
 }
 
-impl<I: DoubleEndedIterator<Item = usize>> DoubleEndedIterator for ComponentIdIter<I> {
+impl<I: DoubleEndedIterator<Item = u32>> DoubleEndedIterator for ComponentIdIter<I> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.0.next_back().map(ComponentId::new)
+        self.0
+            .next_back()
+            .map(|index| ComponentId::new(index as usize))
     }
 }
 
-impl<I: FusedIterator<Item = usize>> FusedIterator for ComponentIdIter<I> {}
+impl<I: FusedIterator<Item = u32>> FusedIterator for ComponentIdIter<I> {}
 
 #[cfg(test)]
 mod tests {
@@ -1504,7 +1524,6 @@ mod tests {
         },
     };
     use alloc::{vec, vec::Vec};
-    use fixedbitset::FixedBitSet;
 
     fn create_sample_access() -> Access {
         let mut access = Access::default();
@@ -1767,15 +1786,12 @@ mod tests {
         // The resulted access is expected to represent `Or<((With<A>, With<B>, With<C>), (With<A>, With<B>, With<D>, Without<E>))>`.
         expected.filter_sets = vec![
             AccessFilters {
-                with: ComponentIdSet::from_bits(FixedBitSet::with_capacity_and_blocks(3, [0b111])),
+                with: id_set([0, 1, 2]),
                 without: ComponentIdSet::default(),
             },
             AccessFilters {
-                with: ComponentIdSet::from_bits(FixedBitSet::with_capacity_and_blocks(4, [0b1011])),
-                without: ComponentIdSet::from_bits(FixedBitSet::with_capacity_and_blocks(
-                    5,
-                    [0b10000],
-                )),
+                with: id_set([0, 1, 3]),
+                without: id_set([4]),
             },
         ];
 
@@ -1842,20 +1858,16 @@ mod tests {
         );
     }
 
-    /// Create a `ComponentIdSet` with a given number of total bits and a given list of bits to set.
-    /// Setting the number of bits is important in tests since the `PartialEq` impl checks that the length matches.
-    fn bit_set(bits: usize, iter: impl IntoIterator<Item = usize>) -> ComponentIdSet {
-        let mut result = FixedBitSet::with_capacity(bits);
-        result.extend(iter);
-        ComponentIdSet::from_bits(result)
+    fn id_set(ids: impl IntoIterator<Item = usize>) -> ComponentIdSet {
+        ids.into_iter().map(ComponentId::new).collect()
     }
 
     #[test]
     fn invertible_union_with_tests() {
         let invertible_union = |mut self_inverted: bool, other_inverted: bool| {
             // Check all four possible bit states: In both sets, the first, the second, or neither
-            let mut self_set = bit_set(4, [0, 1]);
-            let other_set = bit_set(4, [0, 2]);
+            let mut self_set = id_set([0, 1]);
+            let other_set = id_set([0, 2]);
             invertible_union_with(
                 &mut self_set,
                 &mut self_inverted,
@@ -1868,30 +1880,28 @@ mod tests {
         // Check each combination of `inverted` flags
         let (s, i) = invertible_union(false, false);
         // [0, 1] | [0, 2] = [0, 1, 2]
-        assert_eq!((s, i), (bit_set(4, [0, 1, 2]), false));
+        assert_eq!((s, i), (id_set([0, 1, 2]), false));
 
         let (s, i) = invertible_union(false, true);
         // [0, 1] | [1, 3, ...] = [0, 1, 3, ...]
-        assert_eq!((s, i), (bit_set(4, [2]), true));
+        assert_eq!((s, i), (id_set([2]), true));
 
         let (s, i) = invertible_union(true, false);
         // [2, 3, ...] | [0, 2] = [0, 2, 3, ...]
-        assert_eq!((s, i), (bit_set(4, [1]), true));
+        assert_eq!((s, i), (id_set([1]), true));
 
         let (s, i) = invertible_union(true, true);
         // [2, 3, ...] | [1, 3, ...] = [1, 2, 3, ...]
-        assert_eq!((s, i), (bit_set(4, [0]), true));
+        assert_eq!((s, i), (id_set([0]), true));
     }
 
     #[test]
     fn invertible_union_with_different_lengths() {
         // When adding a large inverted set to a small normal set,
-        // make sure we invert the bits beyond the original length.
-        // Failing to call `grow` before `toggle_range` would cause bit 1 to be zero,
-        // which would incorrectly treat it as included in the output set.
-        let mut self_set = bit_set(1, [0]);
+        // the elements beyond the small set must stay excluded from the output set.
+        let mut self_set = id_set([0]);
         let mut self_inverted = false;
-        let other_set = bit_set(3, [0, 1]);
+        let other_set = id_set([0, 1]);
         let other_inverted = true;
         invertible_union_with(
             &mut self_set,
@@ -1901,15 +1911,15 @@ mod tests {
         );
 
         // [0] | [2, ...] = [0, 2, ...]
-        assert_eq!((self_set, self_inverted), (bit_set(3, [1]), true));
+        assert_eq!((self_set, self_inverted), (id_set([1]), true));
     }
 
     #[test]
     fn invertible_difference_with_tests() {
         let invertible_difference = |mut self_inverted: bool, other_inverted: bool| {
             // Check all four possible bit states: In both sets, the first, the second, or neither
-            let mut self_set = bit_set(4, [0, 1]);
-            let other_set = bit_set(4, [0, 2]);
+            let mut self_set = id_set([0, 1]);
+            let other_set = id_set([0, 2]);
             invertible_difference_with(
                 &mut self_set,
                 &mut self_inverted,
@@ -1922,19 +1932,19 @@ mod tests {
         // Check each combination of `inverted` flags
         let (s, i) = invertible_difference(false, false);
         // [0, 1] - [0, 2] = [1]
-        assert_eq!((s, i), (bit_set(4, [1]), false));
+        assert_eq!((s, i), (id_set([1]), false));
 
         let (s, i) = invertible_difference(false, true);
         // [0, 1] - [1, 3, ...] = [0]
-        assert_eq!((s, i), (bit_set(4, [0]), false));
+        assert_eq!((s, i), (id_set([0]), false));
 
         let (s, i) = invertible_difference(true, false);
         // [2, 3, ...] - [0, 2] = [3, ...]
-        assert_eq!((s, i), (bit_set(4, [0, 1, 2]), true));
+        assert_eq!((s, i), (id_set([0, 1, 2]), true));
 
         let (s, i) = invertible_difference(true, true);
         // [2, 3, ...] - [1, 3, ...] = [2]
-        assert_eq!((s, i), (bit_set(4, [2]), false));
+        assert_eq!((s, i), (id_set([2]), false));
     }
 
     #[test]
