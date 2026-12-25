@@ -279,13 +279,22 @@ impl PipelineCache {
             device.limits().max_storage_buffers_per_shader_stage,
         ));
 
+        let shader_cache = Arc::new(Mutex::new(ShaderCache::new(
+            (device.clone(), render_adapter.get_info().backend),
+            device.features(),
+            render_adapter.get_downlevel_capabilities().flags,
+            load_module,
+        )));
+        // Beside the rest of the app's start. Without a pool the first pipeline does it.
+        #[cfg(feature = "multi_threaded")]
+        if let Some(pool) = bevy_tasks::AsyncComputeTaskPool::try_get() {
+            let shader_cache = shader_cache.clone();
+            pool.spawn(async move { shader_cache.lock().unwrap().prepare_composer() })
+                .detach();
+        }
+
         Self {
-            shader_cache: Arc::new(Mutex::new(ShaderCache::new(
-                (device.clone(), render_adapter.get_info().backend),
-                device.features(),
-                render_adapter.get_downlevel_capabilities().flags,
-                load_module,
-            ))),
+            shader_cache,
             device,
             layout_cache: default(),
             bindgroup_layout_cache: default(),

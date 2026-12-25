@@ -1,8 +1,9 @@
 use crate::shader::*;
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 use bevy_asset::AssetId;
 use bevy_platform::collections::{hash_map::EntryRef, HashMap, HashSet};
 use core::hash::Hash;
+use std::sync::LazyLock;
 use thiserror::Error;
 use tracing::debug;
 use wgpu_types::{DownlevelFlags, Features};
@@ -78,8 +79,10 @@ pub struct ShaderCache<ShaderModule, RenderDevice> {
     waiting_on_import: HashMap<ShaderImport, Vec<AssetId<Shader>>>,
     // The naga composer is only public for providing error messages and should not be touched.
     #[doc(hidden)]
-    pub composer: naga_oil::compose::Composer,
+    pub composer: LazyLock<naga_oil::compose::Composer, NewComposer>,
 }
+
+type NewComposer = Box<dyn FnOnce() -> naga_oil::compose::Composer + Send>;
 
 /// A compile time shader value definition to be inlined into the shader source.
 /// Variant tuples contain the name of the definition, and the value.
@@ -129,16 +132,18 @@ impl<ShaderModule, RenderDevice> ShaderCache<ShaderModule, RenderDevice> {
         ) -> Result<ShaderModule, ShaderCacheError>,
     ) -> Self {
         let capabilities = wgpu_naga_bridge::features_to_naga_capabilities(features, downlevel);
-        #[cfg(debug_assertions)]
-        let composer = naga_oil::compose::Composer::default();
-        #[cfg(not(debug_assertions))]
-        let composer = naga_oil::compose::Composer::non_validating();
+        let new_composer = move || {
+            #[cfg(debug_assertions)]
+            let composer = naga_oil::compose::Composer::default();
+            #[cfg(not(debug_assertions))]
+            let composer = naga_oil::compose::Composer::non_validating();
 
-        let composer = composer.with_capabilities(capabilities);
+            composer.with_capabilities(capabilities)
+        };
 
         Self {
             device,
-            composer,
+            composer: LazyLock::new(Box::new(new_composer)),
             load_module,
             data: Default::default(),
             #[cfg(feature = "shader_format_wesl")]
@@ -147,6 +152,12 @@ impl<ShaderModule, RenderDevice> ShaderCache<ShaderModule, RenderDevice> {
             import_path_shaders: Default::default(),
             waiting_on_import: Default::default(),
         }
+    }
+
+    /// Makes the composer now instead of for the first shader. It compiles about 20 regular
+    /// expressions, which takes 0.2 s on slow phones.
+    pub fn prepare_composer(&self) {
+        LazyLock::force(&self.composer);
     }
 
     fn add_import_to_composer(
