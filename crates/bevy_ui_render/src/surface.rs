@@ -41,6 +41,8 @@ use bytemuck::{Pod, Zeroable};
 use core::ops::Range;
 
 pub(crate) mod cache;
+#[cfg(feature = "gles2")]
+pub(crate) mod gles2;
 pub(crate) mod gradient;
 use gradient::GradientExtractor;
 

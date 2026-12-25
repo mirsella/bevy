@@ -9,8 +9,12 @@
 
 pub mod box_shadow;
 pub mod clipping;
+#[cfg(feature = "gles2")]
+mod gles2;
 mod pipeline;
 pub mod render_pass;
+#[cfg(feature = "gles2")]
+pub use gles2::RetainedUiMaterialPlugin;
 mod surface;
 pub use surface::cache::UiCachedSurfaces;
 mod text;
@@ -46,7 +50,7 @@ use bevy_app::prelude::*;
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetEvent, AssetId, Assets, Handle};
 use bevy_color::{Alpha, ColorToComponents, LinearRgba};
 use bevy_core_pipeline::schedule::{Core2d, Core2dSystems, Core3d, Core3dSystems};
-use bevy_core_pipeline::upscaling::upscaling;
+use bevy_core_pipeline::upscaling::{has_separate_output, upscaling};
 use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::IntoScheduleConfigs;
 use bevy_ecs::system::SystemParam;
@@ -362,7 +366,7 @@ impl Plugin for UiRenderPlugin {
             )
             .add_systems(
                 Core2d,
-                (ui_pass, srgb_ui_composite_pass)
+                (ui_pass, srgb_ui_composite_pass.run_if(has_separate_output))
                     .chain()
                     .after(Core2dSystems::PostProcess)
                     .before(upscaling),
@@ -378,6 +382,8 @@ impl Plugin for UiRenderPlugin {
         app.add_plugins(UiTextureSlicerPlugin);
         app.add_plugins(SurfacePlugin);
         app.add_plugins(BoxShadowPlugin);
+        #[cfg(feature = "gles2")]
+        app.add_plugins(gles2::Gles2UiPlugin);
     }
 }
 

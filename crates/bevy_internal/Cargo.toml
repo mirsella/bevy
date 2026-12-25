@@ -189,6 +189,13 @@ pbr_specular_textures = [
   "bevy_gltf?/pbr_specular_textures",
 ]
 
+# Support phones that only have OpenGL ES 2.0
+gles2 = [
+  "bevy_render?/gles2",
+  "bevy_sprite_render?/gles2",
+  "bevy_ui_render?/gles2",
+]
+
 # Optimise for WebGL2
 webgl = [
   "bevy_core_pipeline?/webgl",

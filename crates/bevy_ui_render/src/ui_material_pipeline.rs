@@ -99,7 +99,7 @@ impl RenderAssetDependency for UiMaterialDependencies {
 #[derive(Resource)]
 pub struct UiMaterialMeta<M: UiMaterial> {
     vertices: RawBufferVec<UiMaterialVertex>,
-    view_bind_group: Option<BindGroup>,
+    pub(crate) view_bind_group: Option<BindGroup>,
     marker: PhantomData<M>,
 }
 

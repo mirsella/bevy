@@ -45,6 +45,7 @@ smallvec = { version = "1", default-features = false }
 
 [features]
 default = ["bevy_ui_debug"]
+gles2 = ["bevy_render/gles2", "bevy_sprite_render/gles2"]
 serialize = ["bevy_math/serialize", "bevy_platform/serialize"]
 bevy_ui_debug = []
 

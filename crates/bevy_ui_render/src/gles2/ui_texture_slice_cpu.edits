@@ -1,0 +1,12 @@
+Works in gamma 2.2, as the texture does.
+
+--- replace
+    out.color = color;
+--- with
+    out.color = vec4(pow(max(color.rgb, vec3(0.0)), vec3(1.0 / 2.2)), color.a);
+--- end
+--- replace
+    return vec4(pow(max(color.rgb, vec3(0.0)), vec3(1.0 / 2.2)), color.a);
+--- with
+    return color;
+--- end

@@ -1,0 +1,12 @@
+Works in gamma 2.2, as the texture does.
+
+--- replace
+    out.color = vertex_color;
+--- with
+    out.color = vec4(linear_to_gamma_2_2(vertex_color.rgb), vertex_color.a);
+--- end
+--- replace
+    return vec4(linear_to_gamma_2_2(color.rgb), color.a);
+--- with
+    return color;
+--- end

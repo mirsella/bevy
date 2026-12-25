@@ -1,0 +1,604 @@
+//! Pictures of UI nodes: draws a costly node once and then reuses the picture.
+//!
+//! The normal systems extract, queue and prepare every node. Afterwards a node that has a picture
+//! gets the draw function and the pipeline that show it, and keeps the vertices it already has.
+
+use crate::{pipeline::ui_render_target_format, ui_pass, TransparentUi};
+use bevy_app::prelude::*;
+use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer, Handle, UntypedAssetId};
+use bevy_color::LinearRgba;
+use bevy_core_pipeline::schedule::{Core2d, Core2dSystems, Core3d, Core3dSystems};
+use bevy_ecs::{
+    entity::EntityHashMap,
+    prelude::*,
+    system::{lifetimeless::SRes, ScheduleSystem, SystemParam, SystemParamItem},
+};
+use bevy_math::{Affine2, Mat2, UVec2, Vec2, Vec4, Vec4Swizzles};
+use bevy_mesh::VertexBufferLayout;
+use bevy_platform::collections::HashMap;
+use bevy_render::{
+    gles2::on_gles2,
+    render_phase::*,
+    render_resource::{
+        binding_types::{sampler, texture_2d, uniform_buffer},
+        *,
+    },
+    renderer::{RenderContext, RenderDevice, RenderQueue},
+    view::{ExtractedView, ViewUniformOffset},
+    GpuResourceAppExt, RenderApp, RenderStartup,
+};
+use bevy_shader::Shader;
+use core::marker::PhantomData;
+use smallvec::SmallVec;
+use tracing::error;
+
+/// Consecutive frames a node must look the same before it gets a picture, so that animated nodes
+/// do not pay for one they never reuse.
+const STABLE_FRAMES: u32 = 2;
+/// Frames a picture outlives its last draw at most, so going back and forth between two screens
+/// does not draw it again. It outlives it no longer than it was used, so that a node which keeps
+/// changing leaves no pictures behind.
+const KEEP_FRAMES: u32 = 120;
+/// Limit for all pictures.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+pub(super) struct PicturesPlugin;
+
+impl Plugin for PicturesPlugin {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "picture.wgsl");
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        render_app
+            .init_gpu_resource::<SpecializedRenderPipelines<PicturePipeline>>()
+            .init_gpu_resource::<PictureBytes>()
+            .add_systems(RenderStartup, init_picture_pipeline.run_if(on_gles2));
+    }
+}
+
+pub(super) fn add_picture_pass<Marker>(
+    render_app: &mut SubApp,
+    pass: impl IntoScheduleConfigs<ScheduleSystem, Marker> + Copy,
+) {
+    render_app
+        .add_systems(
+            Core2d,
+            pass.after(Core2dSystems::PostProcess)
+                .before(ui_pass)
+                .run_if(on_gles2),
+        )
+        .add_systems(
+            Core3d,
+            pass.after(Core3dSystems::PostProcess)
+                .before(ui_pass)
+                .run_if(on_gles2),
+        );
+}
+
+/// The memory of all pictures, of every kind.
+#[derive(Resource, Default)]
+struct PictureBytes(usize);
+
+#[derive(Resource)]
+struct PicturePipeline {
+    layout: BindGroupLayoutDescriptor,
+    sampler: Sampler,
+    shader: Handle<Shader>,
+}
+
+fn init_picture_pipeline(
+    mut commands: Commands,
+    assets: Res<AssetServer>,
+    device: Res<RenderDevice>,
+) {
+    commands.insert_resource(PicturePipeline {
+        layout: BindGroupLayoutDescriptor::new(
+            "ui_picture_layout",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::FRAGMENT,
+                (
+                    texture_2d(TextureSampleType::Float { filterable: true }),
+                    sampler(SamplerBindingType::Filtering),
+                    uniform_buffer::<Vec4>(false).visibility(ShaderStages::VERTEX),
+                ),
+            ),
+        ),
+        sampler: device.create_sampler(&SamplerDescriptor {
+            label: Some("ui_picture_sampler"),
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        }),
+        shader: load_embedded_asset!(assets.as_ref(), "picture.wgsl"),
+    });
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PicturePipelineKey {
+    format: TextureFormat,
+    view_layout: BindGroupLayoutDescriptor,
+    vertex_stride: u64,
+}
+
+impl SpecializedRenderPipeline for PicturePipeline {
+    type Key = PicturePipelineKey;
+
+    fn specialize(&self, key: Self::Key) -> RenderPipelineDescriptor {
+        RenderPipelineDescriptor {
+            label: Some("ui_picture_pipeline".into()),
+            layout: vec![key.view_layout, self.layout.clone()],
+            vertex: VertexState {
+                shader: self.shader.clone(),
+                buffers: vec![VertexBufferLayout {
+                    array_stride: key.vertex_stride,
+                    ..VertexBufferLayout::from_vertex_formats(
+                        VertexStepMode::Vertex,
+                        [VertexFormat::Float32x3, VertexFormat::Float32x2],
+                    )
+                }],
+                ..Default::default()
+            },
+            fragment: Some(FragmentState {
+                shader: self.shader.clone(),
+                targets: vec![Some(ColorTargetState {
+                    format: key.format,
+                    blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: ColorWrites::ALL,
+                })],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+}
+
+/// The pixels a node covers. A picture keeps the node's place within its first pixel, so nodes
+/// between pixels look the same from their picture.
+#[derive(Clone, Copy)]
+pub(super) struct Footprint {
+    /// From the picture's top-left corner to the node's.
+    offset: Vec2,
+    node: Vec2,
+    picture: UVec2,
+}
+
+impl Footprint {
+    /// Fractions of a pixel told apart. Rounding errors must not ask for a new picture.
+    const STEPS: f32 = 256.;
+
+    /// `None` for scaled and rotated nodes, whose pixels do not line up with a picture's.
+    pub(super) fn new(transform: Affine2, node: Vec2) -> Option<Self> {
+        if transform.matrix2 != Mat2::IDENTITY {
+            return None;
+        }
+        let min = ((transform.translation - 0.5 * node) * Self::STEPS).round() / Self::STEPS;
+        let offset = min - min.floor();
+        Some(Self {
+            offset,
+            node,
+            picture: (offset + node).ceil().as_uvec2(),
+        })
+    }
+
+    /// For pictures that are drawn filtered: under any transform and between any pixels. One
+    /// picture then serves a node wherever it goes.
+    pub(super) fn filtered(node: Vec2) -> Self {
+        Self {
+            offset: Vec2::ZERO,
+            node,
+            picture: node.ceil().as_uvec2(),
+        }
+    }
+
+    /// The scale and the offset from the node's uv to the picture's.
+    fn place(&self) -> Vec4 {
+        let picture = self.picture.as_vec2();
+        let (scale, offset) = (self.node / picture, self.offset / picture);
+        Vec4::new(scale.x, scale.y, offset.x, offset.y)
+    }
+}
+
+/// What follows the position and the uv in each vertex of a node.
+pub(super) type Attributes = SmallVec<[f32; 13]>;
+
+/// A node that may have a picture.
+pub(super) struct Node {
+    pub(super) entity: Entity,
+    pub(super) footprint: Footprint,
+    pub(super) attributes: Attributes,
+    pub(super) material: Option<UntypedAssetId>,
+}
+
+/// Everything a picture's content depends on. A changed material is prepared again and gets a new
+/// bind group.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Key {
+    pipeline: CachedRenderPipelineId,
+    material: Option<BindGroupId>,
+    footprint: [u32; 4],
+    attributes: SmallVec<[u32; 13]>,
+}
+
+struct Entry {
+    /// How many frames used it.
+    frames: u32,
+    last_frame: u32,
+    bytes: usize,
+    picture: Option<BindGroup>,
+}
+
+/// A picture that this frame's nodes already use, still to be drawn before the UI pass.
+struct PendingPicture {
+    key: Key,
+    view: Entity,
+    material: Option<BindGroup>,
+    target: TextureView,
+}
+
+/// The nodes and the pictures of one kind `T`: of box shadows or of a material.
+#[derive(Resource)]
+pub(super) struct Retained<T> {
+    /// In the order of the extracted nodes, which is what a phase item's index counts.
+    pub(super) nodes: Vec<Option<Node>>,
+    pub(super) pictures: Pictures,
+    marker: PhantomData<fn() -> T>,
+}
+
+impl<T> Default for Retained<T> {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            pictures: Pictures::default(),
+            marker: PhantomData,
+        }
+    }
+}
+
+pub(super) struct Pictures {
+    entries: HashMap<Key, Entry>,
+    pending: Vec<PendingPicture>,
+    /// This frame's pictures by the render entity that draws them. Not a component, because the
+    /// entities are reused and would keep pictures in memory long after their last draw.
+    drawn: EntityHashMap<BindGroup>,
+    /// The quads of `pending`.
+    vertices: RawBufferVec<f32>,
+    /// The part of [`PictureBytes`] that is this kind's.
+    bytes: usize,
+    frame: u32,
+}
+
+impl Default for Pictures {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::default(),
+            pending: Vec::new(),
+            drawn: EntityHashMap::default(),
+            vertices: RawBufferVec::new(BufferUsages::VERTEX),
+            bytes: 0,
+            frame: 0,
+        }
+    }
+}
+
+#[derive(SystemParam)]
+pub(super) struct PictureParams<'w, 's> {
+    device: Res<'w, RenderDevice>,
+    cache: Res<'w, PipelineCache>,
+    pipeline: Res<'w, PicturePipeline>,
+    pipelines: ResMut<'w, SpecializedRenderPipelines<PicturePipeline>>,
+    draw_functions: Res<'w, DrawFunctions<TransparentUi>>,
+    total: ResMut<'w, PictureBytes>,
+    views: Query<'w, 's, (Entity, &'static ExtractedView)>,
+}
+
+impl<T> Retained<T> {
+    /// Lets every node that has a picture draw it instead of `Reference`.
+    pub(super) fn show<Vertex, Reference: 'static, Picture: 'static>(
+        &mut self,
+        phases: &mut ViewSortedRenderPhases<TransparentUi>,
+        view_layout: &BindGroupLayoutDescriptor,
+        material: impl Fn(UntypedAssetId) -> Option<BindGroup>,
+        params: &mut PictureParams,
+    ) {
+        self.pictures.begin_frame(&mut params.total.0);
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut total = params.total.0;
+        let (reference, picture) = {
+            let functions = params.draw_functions.read();
+            (functions.id::<Reference>(), functions.id::<Picture>())
+        };
+        for (view_entity, view) in &params.views {
+            let Some(phase) = phases.get_mut(&view.retained_view_entity) else {
+                continue;
+            };
+            let key = PicturePipelineKey {
+                format: ui_render_target_format(view.target_format),
+                view_layout: view_layout.clone(),
+                vertex_stride: size_of::<Vertex>() as u64,
+            };
+            let pipeline = params
+                .pipelines
+                .specialize(&params.cache, &params.pipeline, key);
+            if params.cache.get_render_pipeline(pipeline).is_none() {
+                continue;
+            }
+            for item in phase.items.iter_mut() {
+                // A draw of several nodes stays as it is, because they seldom share a picture.
+                if item.draw_function != reference || item.batch_range.len() != 1 {
+                    continue;
+                }
+                let Some(Some(node)) = self.nodes.get(item.index) else {
+                    continue;
+                };
+                if node.entity != item.entity() {
+                    continue;
+                }
+                let bind_group = node.material.and_then(&material);
+                if node.material.is_some() && bind_group.is_none() {
+                    continue;
+                }
+                let view = (view_entity, view);
+                if self
+                    .pictures
+                    .prepare(node, item.pipeline, bind_group, view, params, &mut total)
+                {
+                    item.draw_function = picture;
+                    item.pipeline = pipeline;
+                }
+            }
+        }
+        self.nodes.clear();
+        params.total.0 = total;
+    }
+}
+
+impl Pictures {
+    fn begin_frame(&mut self, total: &mut usize) {
+        self.drawn.clear();
+        // Last frame drew no UI after asking for these.
+        for pending in self.pending.drain(..) {
+            self.entries.remove(&pending.key);
+        }
+        self.vertices.clear();
+        self.frame = self.frame.wrapping_add(1);
+        let frame = self.frame;
+        self.entries.retain(|_, entry| {
+            frame.wrapping_sub(entry.last_frame) <= entry.frames.min(KEEP_FRAMES)
+        });
+        let bytes = self.entries.values().map(|entry| entry.bytes).sum();
+        *total -= self.bytes - bytes;
+        self.bytes = bytes;
+    }
+
+    /// Whether `node`, which is queued with the pipeline `reference`, has a picture to show.
+    fn prepare(
+        &mut self,
+        node: &Node,
+        reference: CachedRenderPipelineId,
+        material: Option<BindGroup>,
+        (view_entity, view): (Entity, &ExtractedView),
+        params: &PictureParams,
+        total: &mut usize,
+    ) -> bool {
+        let (device, cache) = (&params.device, &params.cache);
+        let footprint = node.footprint;
+        let size = footprint.picture;
+        if size.min_element() == 0
+            || size.element_product() > view.viewport.z * view.viewport.w
+            || size.max_element() > device.limits().max_texture_dimension_2d
+        {
+            return false;
+        }
+
+        let [offset, extent] = [footprint.offset, footprint.node];
+        let key = Key {
+            pipeline: reference,
+            material: material.as_ref().map(BindGroup::id),
+            footprint: [offset.x, offset.y, extent.x, extent.y].map(f32::to_bits),
+            attributes: node
+                .attributes
+                .iter()
+                .map(|value| value.to_bits())
+                .collect(),
+        };
+        let entry = self.entries.entry(key.clone()).or_insert(Entry {
+            frames: 0,
+            last_frame: self.frame.wrapping_sub(1),
+            bytes: 0,
+            picture: None,
+        });
+        if entry.last_frame != self.frame {
+            entry.last_frame = self.frame;
+            entry.frames += 1;
+        }
+        if let Some(picture) = &entry.picture {
+            self.drawn.insert(node.entity, picture.clone());
+            return true;
+        }
+
+        let format = ui_render_target_format(view.target_format);
+        let texel = format
+            .block_copy_size(None)
+            .expect("UI targets are uncompressed color") as usize;
+        let bytes = size.element_product() as usize * texel;
+        if entry.frames < STABLE_FRAMES
+            || *total + bytes > MAX_BYTES
+            || cache.get_render_pipeline(reference).is_none()
+        {
+            return false;
+        }
+        let target = device
+            .create_texture(&TextureDescriptor {
+                label: Some("ui_picture"),
+                size: Extent3d {
+                    width: size.x,
+                    height: size.y,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&TextureViewDescriptor::default());
+        let place = device.create_buffer_with_data(&BufferInitDescriptor {
+            label: Some("ui_picture_place"),
+            contents: bytemuck::bytes_of(&footprint.place().to_array()),
+            usage: BufferUsages::UNIFORM,
+        });
+        let picture = device.create_bind_group(
+            "ui_picture",
+            &cache.get_bind_group_layout(&params.pipeline.layout),
+            &BindGroupEntries::sequential((
+                &target,
+                &params.pipeline.sampler,
+                place.as_entire_binding(),
+            )),
+        );
+        self.bytes += bytes;
+        *total += bytes;
+        entry.bytes = bytes;
+        entry.picture = Some(picture.clone());
+        self.drawn.insert(node.entity, picture);
+        self.vertices.extend(picture_quad(view, node));
+        self.pending.push(PendingPicture {
+            key,
+            view: view_entity,
+            material,
+            target,
+        });
+        true
+    }
+
+    /// Draws the pictures this frame's UI needs. They blend over a cleared target, which leaves
+    /// premultiplied color.
+    pub(super) fn draw(
+        &mut self,
+        view_bind_group: Option<&BindGroup>,
+        views: &Query<&ViewUniformOffset>,
+        cache: &PipelineCache,
+        device: &RenderDevice,
+        queue: &RenderQueue,
+        ctx: &mut RenderContext,
+    ) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.vertices.write_buffer(device, queue);
+        let (Some(view_bind_group), Some(vertices)) = (view_bind_group, self.vertices.buffer())
+        else {
+            return;
+        };
+        for (first_vertex, pending) in (0..).step_by(6).zip(self.pending.drain(..)) {
+            let (Ok(view), Some(pipeline)) = (
+                views.get(pending.view),
+                cache.get_render_pipeline(pending.key.pipeline),
+            ) else {
+                error!("A UI picture lost its view or pipeline before it was drawn");
+                self.entries.remove(&pending.key);
+                continue;
+            };
+            let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+                label: Some("ui_picture"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &pending.target,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(LinearRgba::NONE.into()),
+                        store: StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_render_pipeline(pipeline);
+            pass.set_bind_group(0, view_bind_group, &[view.offset]);
+            if let Some(material) = &pending.material {
+                pass.set_bind_group(1, material, &[]);
+            }
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.draw(first_vertex..first_vertex + 6, 0..1);
+        }
+    }
+}
+
+/// The vertices of `node` in its picture, under the projection of `view`.
+fn picture_quad(view: &ExtractedView, node: &Node) -> Vec<f32> {
+    let world_from_clip = view
+        .clip_from_world
+        .unwrap_or_else(|| view.clip_from_view * view.world_from_view.to_matrix().inverse())
+        .inverse();
+    let place = node.footprint.place();
+    let mut quad = Vec::with_capacity(6 * (5 + node.attributes.len()));
+    for uv in [
+        Vec2::ZERO,
+        Vec2::X,
+        Vec2::ONE,
+        Vec2::ZERO,
+        Vec2::ONE,
+        Vec2::Y,
+    ] {
+        let at = uv * place.xy() + place.zw();
+        let clip = Vec2::new(2. * at.x - 1., 1. - 2. * at.y);
+        // UI projections are orthographic, so any depth gives the same position.
+        let world = world_from_clip.project_point3(clip.extend(0.5));
+        quad.extend([world.x, world.y, 1., uv.x, uv.y]);
+        quad.extend_from_slice(&node.attributes);
+    }
+    quad
+}
+
+/// Binds the picture a node draws.
+pub(super) struct SetPicture<T>(PhantomData<T>);
+
+impl<P: PhaseItem, T: 'static> RenderCommand<P> for SetPicture<T> {
+    type Param = SRes<Retained<T>>;
+    type ViewQuery = ();
+    type ItemQuery = ();
+
+    fn render<'w>(
+        item: &P,
+        _view: (),
+        _entity: Option<()>,
+        retained: SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        let Some(picture) = retained.into_inner().pictures.drawn.get(&item.entity()) else {
+            return RenderCommandResult::Failure("UI node without its picture");
+        };
+        pass.set_bind_group(1, picture, &[]);
+        RenderCommandResult::Success
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nodes_between_pixels_read_whole_texels() {
+        let (min, node) = (Vec2::new(10.75, 3.25), Vec2::new(20.5, 7.));
+        let footprint = Footprint::new(Affine2::from_translation(min + 0.5 * node), node).unwrap();
+        assert_eq!(footprint.picture, UVec2::new(22, 8));
+
+        let place = footprint.place();
+        for pixel in [Vec2::new(11.5, 3.5), Vec2::new(30.5, 9.5)] {
+            let uv = (pixel - min) / node * place.xy() + place.zw();
+            let texel = uv * footprint.picture.as_vec2();
+            assert!(texel.distance(pixel - min.floor()) < 1e-3);
+        }
+    }
+
+    #[test]
+    fn scaled_nodes_have_no_picture() {
+        assert!(Footprint::new(Affine2::from_scale(Vec2::splat(1.1)), Vec2::ONE).is_none());
+    }
+}
