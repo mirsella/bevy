@@ -472,6 +472,14 @@ impl Plugin for RenderPlugin {
             );
         }
     }
+
+    // Before the first frame, whose main schedule then takes in the shaders that `RenderStartup`
+    // asks for. Asked for after it, they would keep the first pipelines waiting for another frame.
+    fn cleanup(&self, app: &mut App) {
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            error_handler::run_render_startup(render_app.world_mut());
+        }
+    }
 }
 
 fn renderer_is_ready(state: Res<RenderState>) -> bool {

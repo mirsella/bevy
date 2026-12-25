@@ -740,8 +740,22 @@ impl PipelineCache {
     }
 
     fn process_pipeline(&mut self, cached_pipeline: &mut CachedPipeline, id: usize) {
-        match &mut cached_pipeline.state {
-            CachedPipelineState::Queued => {
+        if let CachedPipelineState::Creating(task) = &mut cached_pipeline.state
+            && let Some(result) = bevy_tasks::futures::check_ready(task)
+        {
+            cached_pipeline.state = match result {
+                Ok(pipeline) => CachedPipelineState::Ok(pipeline),
+                Err(err) => CachedPipelineState::Err(err),
+            };
+        }
+
+        match &cached_pipeline.state {
+            // A shader that was missing the last time may be here now.
+            CachedPipelineState::Queued
+            | CachedPipelineState::Err(
+                ShaderCacheError::ShaderNotLoaded(_)
+                | ShaderCacheError::ShaderImportNotYetAvailable,
+            ) => {
                 cached_pipeline.state = match &cached_pipeline.descriptor {
                     PipelineDescriptor::RenderPipelineDescriptor(descriptor) => {
                         self.start_create_render_pipeline(id, *descriptor.clone())
@@ -752,48 +766,32 @@ impl PipelineCache {
                 };
             }
 
-            CachedPipelineState::Creating(task) => match bevy_tasks::futures::check_ready(task) {
-                Some(Ok(pipeline)) => {
-                    cached_pipeline.state = CachedPipelineState::Ok(pipeline);
-                    return;
-                }
-                Some(Err(err)) => cached_pipeline.state = CachedPipelineState::Err(err),
-                _ => (),
-            },
-
-            CachedPipelineState::Err(err) => match err {
-                // Retry
-                ShaderCacheError::ShaderNotLoaded(_)
-                | ShaderCacheError::ShaderImportNotYetAvailable => {
-                    cached_pipeline.state = CachedPipelineState::Queued;
-                }
-
-                // Shader could not be processed ... retrying won't help
-                ShaderCacheError::ProcessShaderError(err) => {
-                    let error_detail =
-                        err.emit_to_string(&self.shader_cache.lock().unwrap().composer);
-                    if std::env::var("VERBOSE_SHADER_ERROR")
-                        .is_ok_and(|v| !(v.is_empty() || v == "0" || v == "false"))
-                    {
-                        error!("{}", pipeline_error_context(cached_pipeline));
-                    }
-                    error!("failed to process shader error:\n{}", error_detail);
-                    return;
-                }
-                ShaderCacheError::CreateShaderModule(description) => {
-                    error!("failed to create shader module: {}", description);
-                    return;
-                }
-                ShaderCacheError::CreatePipeline(description) => {
-                    error!("the driver refused a pipeline: {}", description);
-                    return;
-                }
-            },
+            CachedPipelineState::Creating(_) => {}
 
             CachedPipelineState::Ok(_) => return,
+
+            // Shader could not be processed ... retrying won't help
+            CachedPipelineState::Err(ShaderCacheError::ProcessShaderError(err)) => {
+                let error_detail = err.emit_to_string(&self.shader_cache.lock().unwrap().composer);
+                if std::env::var("VERBOSE_SHADER_ERROR")
+                    .is_ok_and(|v| !(v.is_empty() || v == "0" || v == "false"))
+                {
+                    error!("{}", pipeline_error_context(cached_pipeline));
+                }
+                error!("failed to process shader error:\n{}", error_detail);
+                return;
+            }
+            CachedPipelineState::Err(ShaderCacheError::CreateShaderModule(description)) => {
+                error!("failed to create shader module: {}", description);
+                return;
+            }
+            CachedPipelineState::Err(ShaderCacheError::CreatePipeline(description)) => {
+                error!("the driver refused a pipeline: {}", description);
+                return;
+            }
         }
 
-        // Retry
+        // Look at it again next time
         self.waiting_pipelines.insert(id);
     }
 

@@ -231,10 +231,17 @@ impl DeviceErrorHandler {
     }
 }
 
+/// Initializes the render world with the current [`RenderDevice`].
+pub(crate) fn run_render_startup(render_world: &mut World) {
+    render_world.run_schedule(RenderStartup);
+    render_world.insert_resource(RenderState::Ready);
+}
+
 /// Updates the state machine that handles the renderer and device lifecycle.
 /// Polls the [`DeviceErrorHandler`] and fires the [`RenderErrorHandler`] if needed.
 ///
-/// Runs [`crate::RenderStartup`] after every time a [`RenderDevice`] is acquired.
+/// Runs [`crate::RenderStartup`] every time another [`RenderDevice`] is acquired. For the first one,
+/// `RenderPlugin` has already done it.
 ///
 /// We need both the main and render world to properly handle errors, so we wedge ourselves into [extract](bevy_app::SubApp::set_extract).
 pub(crate) fn update_state(main_world: &mut World, render_world: &mut World) {
@@ -246,10 +253,7 @@ pub(crate) fn update_state(main_world: &mut World, render_world: &mut World) {
     let state = render_world.remove_resource::<RenderState>().unwrap();
 
     match &state {
-        RenderState::Initializing => {
-            render_world.run_schedule(RenderStartup);
-            render_world.insert_resource(RenderState::Ready);
-        }
+        RenderState::Initializing => run_render_startup(render_world),
         RenderState::Ready => {
             // all is well
         }
