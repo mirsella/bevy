@@ -49,19 +49,24 @@ pub struct CorePipelinePlugin {
     /// Prevents [`MipGenerationPlugin`] from being added. It parses its shader once for
     /// every texture format at startup, and only `bevy_pbr` and direct users need it.
     pub disable_mip_generation: bool,
+    /// Prevents [`CopyDeferredLightingIdPlugin`] from being added. It makes its pipeline at
+    /// startup, and only deferred rendering in `bevy_pbr` needs it.
+    pub disable_deferred_lighting_id: bool,
 }
 
 impl Plugin for CorePipelinePlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "fullscreen_vertex_shader/fullscreen.wgsl");
 
-        app.add_plugins((Core2dPlugin, Core3dPlugin, CopyDeferredLightingIdPlugin))
-            .add_plugins((
-                BlitPlugin,
-                TonemappingPlugin,
-                UpscalingPlugin,
-                BackgroundMotionVectorsPlugin,
-            ));
+        app.add_plugins((Core2dPlugin, Core3dPlugin)).add_plugins((
+            BlitPlugin,
+            TonemappingPlugin,
+            UpscalingPlugin,
+            BackgroundMotionVectorsPlugin,
+        ));
+        if !self.disable_deferred_lighting_id {
+            app.add_plugins(CopyDeferredLightingIdPlugin);
+        }
         if !self.disable_mip_generation {
             app.add_plugins(MipGenerationPlugin);
         }
