@@ -3380,6 +3380,16 @@ impl World {
         self.entity_allocator.restart();
     }
 
+    /// Frees the memory of every table that holds no entity.
+    ///
+    /// A table exists for each combination of components that an entity ever had, and it keeps the
+    /// memory of its rows after the last one left. Calling this after many entities were despawned,
+    /// for example at the end of a level, gives that memory back. A table allocates again with its
+    /// next entity.
+    pub fn release_empty_tables(&mut self) {
+        self.storages.tables.release_empty();
+    }
+
     /// Clears all resources in this [`World`].
     ///
     /// **Note:** Any resource fetch to this [`World`] will fail unless they are re-initialized,

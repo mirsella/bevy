@@ -583,6 +583,20 @@ impl Table {
         }
     }
 
+    /// Frees the columns of a [`Table`] without entities. The next entity allocates them anew.
+    fn release_if_empty(&mut self) {
+        let capacity = self.capacity();
+        if !self.is_empty() {
+            return;
+        }
+        // A capacity of 0 makes `reserve` allocate the columns before it writes to them again.
+        self.entities = Vec::new();
+        for column in self.columns.values_mut() {
+            // SAFETY: the columns hold `capacity` rows, none of them initialized, and see above.
+            unsafe { column.drop(capacity, 0) };
+        }
+    }
+
     /// Moves component data out of the [`Table`].
     ///
     /// This function leaves the underlying memory unchanged, but the component behind
@@ -725,6 +739,13 @@ impl Tables {
             table.clear();
         }
         self.occupied.clear();
+    }
+
+    /// Frees the columns of every [`Table`] without entities.
+    pub(crate) fn release_empty(&mut self) {
+        for table in &mut self.tables {
+            table.release_if_empty();
+        }
     }
 
     /// Allocates a row for `entity` in the table `id`.
@@ -897,11 +918,12 @@ impl Drop for Table {
 #[cfg(test)]
 mod tests {
     use crate::{
-        change_detection::{MaybeLocation, Tick},
+        change_detection::{DetectChanges, MaybeLocation, Tick},
         component::{Component, ComponentIds, Components, ComponentsRegistrator},
         entity::{Entity, EntityIndex},
         ptr::OwningPtr,
         storage::{TableBuilder, TableId, TableRow, Tables},
+        world::World,
     };
     use alloc::vec::Vec;
 
@@ -953,5 +975,37 @@ mod tests {
 
         assert_eq!(table.entity_capacity(), 256);
         assert_eq!(table.entity_count(), 200);
+    }
+
+    #[test]
+    fn an_empty_table_frees_its_columns_and_can_be_used_again() {
+        #[derive(Component, Debug, PartialEq)]
+        struct Name(alloc::string::String);
+        #[derive(Component)]
+        struct Marker;
+
+        let mut world = World::new();
+        let gone = world.spawn((Name("gone".into()), Marker)).id();
+        let stays = world.spawn(Name("stays".into())).id();
+        let table_of = |world: &World, entity: Entity| world.entity(entity).archetype().table_id();
+        let (emptied, kept) = (table_of(&world, gone), table_of(&world, stays));
+        world.despawn(gone);
+
+        world.release_empty_tables();
+        let tables = &world.storages().tables;
+        assert_eq!(tables[emptied].entity_capacity(), 0);
+        assert_ne!(tables[kept].entity_capacity(), 0);
+        assert_eq!(world.get(stays), Some(&Name("stays".into())));
+
+        // Once more, now that there is nothing left to free.
+        world.release_empty_tables();
+        let entities = [(); 9].map(|()| world.spawn((Name("new".into()), Marker)).id());
+        assert_eq!(table_of(&world, entities[0]), emptied);
+        for entity in entities {
+            assert_eq!(world.get(entity), Some(&Name("new".into())));
+            assert!(world.entity(entity).get_ref::<Name>().unwrap().is_added());
+        }
+        world.despawn(entities[4]);
+        assert_eq!(world.query::<(&Name, &Marker)>().iter(&world).count(), 8);
     }
 }
