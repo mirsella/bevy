@@ -498,6 +498,8 @@ pub enum ShaderCacheError {
     ShaderImportNotYetAvailable,
     #[error("Could not create shader module: {0}")]
     CreateShaderModule(String),
+    #[error("The driver refused the pipeline: {0}")]
+    CreatePipeline(String),
 }
 
 /// Opt-in backend precision experiment for sampled colors and named gamma

@@ -643,9 +643,9 @@ impl PipelineCache {
                     cache: driver_cache.as_ref(),
                 };
 
-                Ok(Pipeline::RenderPipeline(
-                    device.create_render_pipeline(&descriptor),
-                ))
+                create_pipeline(&device, || {
+                    Pipeline::RenderPipeline(device.create_render_pipeline(&descriptor))
+                })
             },
             self.synchronous_pipeline_compilation,
         )
@@ -702,9 +702,9 @@ impl PipelineCache {
                     cache: driver_cache.as_ref(),
                 };
 
-                Ok(Pipeline::ComputePipeline(
-                    device.create_compute_pipeline(&descriptor),
-                ))
+                create_pipeline(&device, || {
+                    Pipeline::ComputePipeline(device.create_compute_pipeline(&descriptor))
+                })
             },
             self.synchronous_pipeline_compilation,
         )
@@ -784,6 +784,10 @@ impl PipelineCache {
                     error!("failed to create shader module: {}", description);
                     return;
                 }
+                ShaderCacheError::CreatePipeline(description) => {
+                    error!("the driver refused a pipeline: {}", description);
+                    return;
+                }
             },
 
             CachedPipelineState::Ok(_) => return,
@@ -836,6 +840,28 @@ impl PipelineCache {
                 }
             }
         }
+    }
+}
+
+/// A driver can refuse a single pipeline. That is an internal error, and only what draws with the
+/// pipeline goes missing. A validation error is our own mistake and stays with the device's handler.
+fn create_pipeline(
+    device: &RenderDevice,
+    create: impl FnOnce() -> Pipeline,
+) -> Result<Pipeline, ShaderCacheError> {
+    // Browsers answer later than we could ask, so there the device's handler keeps every error.
+    if cfg!(target_arch = "wasm32") {
+        return Ok(create());
+    }
+    let scope = device
+        .wgpu_device()
+        .push_error_scope(wgpu::ErrorFilter::Internal);
+    let pipeline = create();
+    match bevy_tasks::futures::now_or_never(scope.pop()) {
+        Some(Some(wgpu::Error::Internal { description, .. })) => {
+            Err(ShaderCacheError::CreatePipeline(description))
+        }
+        _ => Ok(pipeline),
     }
 }
 
