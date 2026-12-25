@@ -1063,6 +1063,12 @@ where
     }
 }
 
+/// The number of regions, used and free, that one slab can keep track of.
+///
+/// The allocator reserves 32 bytes for each of them up front, so its own default of 131,072 costs
+/// 4 MB per slab. Once a slab has none left, the next object goes into a new slab.
+const MAX_SLAB_NODES: u32 = 8 * 1024;
+
 /// The results of [`GeneralSlab::grow_if_necessary`].
 enum SlabGrowthResult {
     /// The data already fits in the slab; the slab doesn't need to grow.
@@ -1096,7 +1102,7 @@ where
             .max(offset_allocator::ext::min_allocator_size(data_slot_count));
 
         let mut new_slab = GeneralSlab {
-            allocator: Allocator::new(max_slab_slot_capacity),
+            allocator: Allocator::with_max_allocs(max_slab_slot_capacity, MAX_SLAB_NODES),
             buffer: None,
             resident_allocations: HashMap::default(),
             pending_allocations: HashMap::default(),
