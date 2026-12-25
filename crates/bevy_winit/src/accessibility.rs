@@ -1,7 +1,7 @@
 //! Helpers for mapping window entities to accessibility types
 
 use alloc::{collections::VecDeque, sync::Arc};
-use bevy_input_focus::InputFocus;
+use bevy_input_focus::{tab_navigation::TabGroup, InputFocus};
 use core::{
     cell::RefCell,
     sync::atomic::{AtomicBool, Ordering},
@@ -270,6 +270,7 @@ fn update_accessibility_nodes(
     nodes: Query<(Entity, &AccessibilityNode)>,
     parents: Query<&ChildOf>,
     children: Query<&Children>,
+    tab_groups: Query<&TabGroup>,
     mut changes: TreeChanges,
     mut sync: Local<TreeSync>,
     _non_send_marker: NonSendMarker,
@@ -327,6 +328,7 @@ fn update_accessibility_nodes(
                     nodes,
                     parents,
                     children,
+                    tab_groups,
                     primary_window,
                     primary_window_id,
                     focus,
@@ -350,6 +352,7 @@ fn update_adapter(
     nodes: Query<(Entity, &AccessibilityNode)>,
     parents: Query<&ChildOf>,
     children: Query<&Children>,
+    tab_groups: Query<&TabGroup>,
     primary_window: &Window,
     primary_window_id: Entity,
     focus: Res<InputFocus>,
@@ -361,17 +364,29 @@ fn update_adapter(
             .iter_ancestors(entity)
             .any(|parent| nodes.contains(parent))
         {
-            window_children.push(NodeId(entity.to_bits()));
+            let order = core::iter::once(entity)
+                .chain(parents.iter_ancestors(entity))
+                .find_map(|entity| tab_groups.get(entity).ok())
+                .map_or(0, |group| group.order);
+            window_children.push((order, NodeId(entity.to_bits())));
         }
         to_update.push(tree_node(entity, node, &children, &nodes));
     }
+    // Screen readers and the browser's Tab key follow the tree, and the ECS keeps roots in no
+    // meaningful order, so list them as `TabNavigation` visits them.
+    window_children.sort_by_key(|(order, _)| *order);
     let mut window_node = window_node(
         primary_window
             .focused
             .then_some(primary_window.title.as_str()),
         window_bounds(primary_window),
     );
-    window_node.set_children(window_children);
+    window_node.set_children(
+        window_children
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect::<Vec<_>>(),
+    );
     let node_id = NodeId(primary_window_id.to_bits());
     let window_update = (node_id, window_node);
     to_update.insert(0, window_update);
@@ -498,6 +513,14 @@ mod tests {
         let button = world
             .spawn((AccessibilityNode(Node::new(Role::Button)), ChildOf(layout)))
             .id();
+        // Drawn after the root, but reached first.
+        let bar_layout = world.spawn(TabGroup::new(-1)).id();
+        let bar = world
+            .spawn((
+                AccessibilityNode(Node::new(Role::TabList)),
+                ChildOf(bar_layout),
+            ))
+            .id();
         let window = world.spawn(Window::default()).id();
         world.insert_resource(InputFocus::default());
         world
@@ -508,8 +531,17 @@ mod tests {
                 move |nodes: Query<(Entity, &AccessibilityNode)>,
                       parents: Query<&ChildOf>,
                       children: Query<&Children>,
+                      tab_groups: Query<&TabGroup>,
                       focus: Res<InputFocus>| {
-                    update_adapter(nodes, parents, children, &Window::default(), window, focus)
+                    update_adapter(
+                        nodes,
+                        parents,
+                        children,
+                        tab_groups,
+                        &Window::default(),
+                        window,
+                        focus,
+                    )
                 },
             )
             .unwrap();
@@ -528,7 +560,7 @@ mod tests {
                 .map(|entity| NodeId(entity.to_bits()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(children(window), ids(&[root]));
+        assert_eq!(children(window), ids(&[bar, root]));
         assert_eq!(update.focus, NodeId(window.to_bits()));
         assert_eq!(children(root), ids(&[list, panel]));
         assert_eq!(children(list), ids(&[first, second]));
