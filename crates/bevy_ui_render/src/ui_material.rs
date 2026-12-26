@@ -122,6 +122,19 @@ pub trait UiMaterial: AsBindGroup + Asset + Clone + Sized {
     )]
     #[inline]
     fn specialize(descriptor: &mut RenderPipelineDescriptor, key: UiMaterialKey<Self>) {}
+
+    /// Returns the data of a more general pipeline that draws `data`'s materials too, to use
+    /// while the pipeline for `data` compiles. Nodes without one stay hidden until then.
+    ///
+    /// The fallback is compiled along with the first material that names it.
+    #[expect(
+        unused_variables,
+        reason = "The parameters here are intentionally unused by the default implementation; however, putting underscores here will result in the underscores being copied by rust-analyzer's tab completion."
+    )]
+    #[inline]
+    fn fallback_data(data: &Self::Data) -> Option<Self::Data> {
+        None
+    }
 }
 
 pub struct UiMaterialKey<M: UiMaterial> {
