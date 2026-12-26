@@ -447,24 +447,6 @@ pub fn prepare_uimaterial_nodes<M: UiMaterial>(
                     .get(item.index)
                     .filter(|n| item.entity() == n.render_entity)
                 {
-                    let mut existing_batch = batches
-                        .last_mut()
-                        .filter(|_| batch_shader_handle == Some(extracted_uinode.material));
-
-                    if existing_batch.is_none() {
-                        batch_item_index = item_index;
-                        batch_shader_handle = Some(extracted_uinode.material);
-
-                        let new_batch = UiMaterialBatch {
-                            range: index..index,
-                            material: extracted_uinode.material,
-                        };
-
-                        batches.push((item.entity(), new_batch));
-
-                        existing_batch = batches.last_mut();
-                    }
-
                     let uinode_rect = extracted_uinode.rect;
 
                     let rect_size = uinode_rect.size();
@@ -488,8 +470,27 @@ pub fn prepare_uimaterial_nodes<M: UiMaterial>(
                     ];
                     let clipped_polygon =
                         clip_polygon(extracted_uinode.clip.as_ref(), &polygon, Vec2::lerp);
+                    // Before the batch, whose first item has to be one that draws.
                     if clipped_polygon.is_empty() {
                         continue;
+                    }
+
+                    let mut existing_batch = batches
+                        .last_mut()
+                        .filter(|_| batch_shader_handle == Some(extracted_uinode.material));
+
+                    if existing_batch.is_none() {
+                        batch_item_index = item_index;
+                        batch_shader_handle = Some(extracted_uinode.material);
+
+                        let new_batch = UiMaterialBatch {
+                            range: index..index,
+                            material: extracted_uinode.material,
+                        };
+
+                        batches.push((item.entity(), new_batch));
+
+                        existing_batch = batches.last_mut();
                     }
 
                     let Some(existing_batch) = existing_batch else {
