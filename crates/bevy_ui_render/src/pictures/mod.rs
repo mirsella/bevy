@@ -265,10 +265,10 @@ pub(crate) struct NodeUniform {
 }
 
 /// Everything a picture's content depends on. A changed material is prepared again and gets a new
-/// bind group.
+/// bind group, and a changed shader gets a new pipeline.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
-    pipeline: CachedRenderPipelineId,
+    pipeline: RenderPipelineId,
     material: Option<BindGroupId>,
     uniform: Option<Vec<u8>>,
     footprint: [u32; 4],
@@ -287,6 +287,7 @@ struct Entry {
 /// A picture that this frame's nodes already use, still to be drawn before the UI pass.
 struct PendingPicture {
     key: Key,
+    pipeline: CachedRenderPipelineId,
     view: Entity,
     material: Option<BindGroup>,
     uniform_offset: Option<u32>,
@@ -458,9 +459,12 @@ impl Pictures {
             return false;
         }
 
+        let Some(pipeline) = cache.get_render_pipeline(reference) else {
+            return false;
+        };
         let [offset, extent] = [footprint.offset, footprint.node];
         let key = Key {
-            pipeline: reference,
+            pipeline: pipeline.id(),
             material: material.as_ref().map(BindGroup::id),
             uniform: node.uniform.as_ref().map(|uniform| uniform.bytes.clone()),
             footprint: [offset.x, offset.y, extent.x, extent.y].map(f32::to_bits),
@@ -495,7 +499,6 @@ impl Pictures {
         if entry.frames < pace.stable_frames
             || self.pending.len() >= pace.new_per_frame
             || *total + bytes > pace.max_bytes
-            || cache.get_render_pipeline(reference).is_none()
         {
             return false;
         }
@@ -537,6 +540,7 @@ impl Pictures {
         self.vertices.extend(picture_quad(view, node));
         self.pending.push(PendingPicture {
             key,
+            pipeline: reference,
             view: view_entity,
             material,
             uniform_offset: node.uniform.as_ref().map(|uniform| uniform.dynamic_offset),
@@ -567,7 +571,7 @@ impl Pictures {
         for (first_vertex, pending) in (0..).step_by(6).zip(self.pending.drain(..)) {
             let (Ok(view), Some(pipeline)) = (
                 views.get(pending.view),
-                cache.get_render_pipeline(pending.key.pipeline),
+                cache.get_render_pipeline(pending.pipeline),
             ) else {
                 error!("A UI picture lost its view or pipeline before it was drawn");
                 self.entries.remove(&pending.key);

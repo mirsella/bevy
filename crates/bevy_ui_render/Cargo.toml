@@ -50,6 +50,10 @@ serialize = ["bevy_math/serialize", "bevy_platform/serialize"]
 bevy_ui_debug = []
 
 [dev-dependencies]
+bevy_internal = { path = "../bevy_internal", version = "0.19.1", default-features = false, features = [
+  "std",
+  "bevy_ui_render",
+] }
 bevy_tasks = { path = "../bevy_tasks", version = "0.19.1" }
 naga_oil = "0.22"
 naga = { version = "29", features = ["msl-out"] }
