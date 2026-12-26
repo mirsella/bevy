@@ -27,7 +27,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
     event,
-    event::{DeviceEvent, DeviceId, StartCause, WindowEvent},
+    event::{DeviceEvent, DeviceId, StartCause, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::WindowId,
 };
@@ -61,6 +61,8 @@ pub(crate) struct WinitAppRunnerState {
     update_mode: UpdateMode,
     /// Is `true` if a new [`WindowEvent`] event has been received since the last update.
     window_event_received: bool,
+    /// Is `true` if a finger, key or mouse button went down since the last update.
+    press_received: bool,
     /// Is `true` if a new [`DeviceEvent`] event has been received since the last update.
     device_event_received: bool,
     /// Is `true` if a new `T` event has been received since the last update.
@@ -117,6 +119,7 @@ impl WinitAppRunnerState {
             app_exit: None,
             update_mode: UpdateMode::Continuous,
             window_event_received: false,
+            press_received: false,
             device_event_received: false,
             user_event_received: false,
             redraw_requested: false,
@@ -133,8 +136,14 @@ impl WinitAppRunnerState {
 
     fn reset_on_update(&mut self) {
         self.window_event_received = false;
+        self.press_received = false;
         self.device_event_received = false;
         self.user_event_received = false;
+    }
+
+    fn note_window_event(&mut self, event: &WindowEvent) {
+        self.window_event_received = true;
+        self.press_received |= is_press(event);
     }
 
     fn world(&self) -> &World {
@@ -261,7 +270,7 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
         window_id: WindowId,
         event: WindowEvent,
     ) {
-        self.window_event_received = true;
+        self.note_window_event(&event);
 
         #[cfg_attr(
             not(target_os = "windows"),
@@ -775,12 +784,14 @@ impl WinitAppRunnerState {
                 react_to_device_events,
                 react_to_user_events,
                 react_to_window_events,
+                react_to_presses,
                 ..
             } => {
                 self.wait_elapsed
                     || (react_to_device_events && self.device_event_received)
                     || (react_to_user_events && self.user_event_received)
                     || (react_to_window_events && self.window_event_received)
+                    || (react_to_presses && self.press_received)
             }
         };
 
@@ -1007,6 +1018,20 @@ pub fn winit_runner(mut app: App, event_loop: EventLoop<WinitUserEvent>) -> AppE
     }
 }
 
+/// Whether a finger, key or mouse button went down.
+fn is_press(event: &WindowEvent) -> bool {
+    match event {
+        WindowEvent::Touch(touch) => touch.phase == TouchPhase::Started,
+        WindowEvent::MouseInput { state, .. } => state.is_pressed(),
+        WindowEvent::KeyboardInput {
+            event,
+            is_synthetic: false,
+            ..
+        } => event.state.is_pressed() && !event.repeat,
+        _ => false,
+    }
+}
+
 pub(crate) fn react_to_resize(
     window_entity: Entity,
     window: &mut Window,
@@ -1105,6 +1130,69 @@ mod tests {
                 vec![AppLifecycle::Suspended],
             ]
         );
+    }
+
+    #[test]
+    fn a_press_starts_one_update_between_paced_ones() {
+        use core::time::Duration;
+        use winit::{
+            dpi::PhysicalPosition,
+            event::{ElementState, MouseButton, Touch},
+        };
+
+        let paced = |react_to_presses| UpdateMode::Reactive {
+            wait: Duration::MAX,
+            react_to_device_events: false,
+            react_to_user_events: true,
+            react_to_window_events: false,
+            react_to_presses,
+        };
+        let touch = |phase| {
+            WindowEvent::Touch(Touch {
+                device_id: DeviceId::dummy(),
+                phase,
+                location: PhysicalPosition::new(1.0, 1.0),
+                force: None,
+                id: 0,
+            })
+        };
+        let click = |state| WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state,
+            button: MouseButton::Left,
+        };
+
+        let mut app = App::new();
+        app.add_message::<BevyWindowEvent>();
+        app.finish();
+        app.cleanup();
+        let mut state = WinitAppRunnerState::new(app);
+        state.lifecycle = AppLifecycle::Running;
+        state.previous_lifecycle = AppLifecycle::Running;
+
+        for event in [
+            WindowEvent::RedrawRequested,
+            touch(TouchPhase::Moved),
+            touch(TouchPhase::Ended),
+            click(ElementState::Released),
+        ] {
+            state.note_window_event(&event);
+            assert!(!state.should_update(paced(true)), "{event:?}");
+        }
+        for press in [touch(TouchPhase::Started), click(ElementState::Pressed)] {
+            state.note_window_event(&press);
+            state.note_window_event(&press);
+            assert!(state.should_update(paced(true)), "{press:?}");
+            assert!(!state.should_update(paced(false)), "{press:?}");
+            state.run_app_update();
+            state.note_window_event(&WindowEvent::RedrawRequested);
+            assert!(
+                !state.should_update(paced(true)),
+                "a second update for {press:?}"
+            );
+        }
+        state.user_event_received = true;
+        assert!(state.should_update(paced(true)));
     }
 
     #[test]
