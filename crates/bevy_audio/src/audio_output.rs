@@ -3,7 +3,7 @@ use crate::{
     SpatialAudioSink, SpatialListener,
 };
 use alloc::sync::Arc;
-use bevy_asset::{Asset, Assets};
+use bevy_asset::{Asset, AssetId, Assets};
 use bevy_ecs::{prelude::*, system::SystemParam};
 use bevy_math::Vec3;
 use bevy_transform::prelude::GlobalTransform;
@@ -13,8 +13,7 @@ use rodio::{
     mixer::{Mixer, MixerSource},
     ChannelCount, DeviceSinkBuilder, MixerDeviceSink, Player, SampleRate, Source, SpatialPlayer,
 };
-#[cfg(target_os = "ios")]
-use std::thread::JoinHandle;
+use std::{panic::resume_unwind, thread::JoinHandle};
 use tracing::{error, warn};
 
 #[cfg(target_os = "ios")]
@@ -110,9 +109,7 @@ impl AudioOutput {
     /// Says once how the last [`Self::open`] ended. An unsuccessful one leaves the output closed.
     pub fn opened(&mut self) -> Option<Result<(), rodio::DeviceSinkError>> {
         let opening = self.ios_opening.take_if(|opening| opening.is_finished())?;
-        let stream = opening
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let stream = opening.join().unwrap_or_else(|panic| resume_unwind(panic));
         Some(stream.map(|stream| self.ios_stream = Some(stream)))
     }
 
@@ -213,6 +210,13 @@ pub struct PlaybackDespawnMarker;
 #[derive(Component, Default)]
 pub struct PlaybackRemoveMarker;
 
+/// The file of a sound that starts once this has opened it, see [`Decodable::open_looped`].
+#[derive(Component)]
+pub(crate) struct OpeningSound<T: Asset> {
+    id: AssetId<T>,
+    thread: Option<JoinHandle<Box<dyn Source + Send>>>,
+}
+
 #[derive(SystemParam)]
 pub(crate) struct EarPositions<'w, 's> {
     pub(crate) query: Query<'w, 's, (Entity, &'static GlobalTransform, &'static SpatialListener)>,
@@ -258,12 +262,13 @@ pub(crate) fn play_queued_audio_system<Source: Asset + Decodable>(
     mut audio_output: ResMut<AudioOutput>,
     audio_sources: Res<Assets<Source>>,
     global_volume: Res<GlobalVolume>,
-    query_nonplaying: Query<
+    mut query_nonplaying: Query<
         (
             Entity,
             &AudioPlayer<Source>,
             &PlaybackSettings,
             Option<&GlobalTransform>,
+            Option<&mut OpeningSound<Source>>,
         ),
         (Without<AudioSink>, Without<SpatialAudioSink>),
     >,
@@ -273,7 +278,8 @@ pub(crate) fn play_queued_audio_system<Source: Asset + Decodable>(
 ) where
     f32: rodio::cpal::FromSample<rodio::Sample>,
 {
-    for (entity, source_handle, settings, maybe_emitter_transform) in &query_nonplaying {
+    for (entity, source_handle, settings, maybe_emitter_transform, opening) in &mut query_nonplaying
+    {
         let Some(audio_source) = audio_sources.get(&source_handle.0) else {
             continue;
         };
@@ -389,6 +395,29 @@ pub(crate) fn play_queued_audio_system<Source: Asset + Decodable>(
                 // audio output unavailable; cannot play sound
                 continue;
             };
+            let mut opened = None;
+            if let PlaybackSettings {
+                mode: PlaybackMode::Loop,
+                start_position: None,
+                duration: None,
+                ..
+            } = settings
+            {
+                let id = source_handle.0.id();
+                if let Some(mut opening) = opening.filter(|opening| opening.id == id) {
+                    let Some(thread) = opening.thread.take_if(|thread| thread.is_finished()) else {
+                        continue;
+                    };
+                    opened = Some(thread.join().unwrap_or_else(|panic| resume_unwind(panic)));
+                    commands.entity(entity).remove::<OpeningSound<Source>>();
+                } else if let Some(thread) = audio_source.open_looped() {
+                    commands.entity(entity).insert(OpeningSound {
+                        id,
+                        thread: Some(thread),
+                    });
+                    continue;
+                }
+            }
             let sink = Player::connect_new(mixer);
             // a whole loop opens the file by itself
             let decoder = || audio_source.decoder();
@@ -414,7 +443,10 @@ pub(crate) fn play_queued_audio_system<Source: Asset + Decodable>(
                     }
 
                     // full clip
-                    (None, None) => sink.append(audio_source.looped_decoder()),
+                    (None, None) => match opened {
+                        Some(opened) => sink.append(opened),
+                        None => sink.append(audio_source.looped_decoder()),
+                    },
                 },
                 PlaybackMode::Once | PlaybackMode::Despawn | PlaybackMode::Remove => {
                     match (settings.start_position, settings.duration) {
@@ -623,5 +655,62 @@ mod tests {
             position <= Duration::from_millis(100),
             "position {position:?} ran ahead of the pulled audio"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "vorbis")]
+    fn long_loops_start_once_their_file_is_open() {
+        use crate::{AudioSource, Decodable};
+
+        let short = include_bytes!("../../../assets/sounds/breakout_collision.ogg").as_slice();
+        let long = include_bytes!("../../../assets/sounds/Mysterious acoustic guitar.ogg");
+        let long = AudioSource {
+            bytes: long.as_slice().into(),
+        };
+        let format = (NonZero::new(2).unwrap(), NonZero::new(44_100).unwrap());
+        let (mixer, source) = rodio::mixer::mixer(format.0, format.1);
+        let direct = Player::connect_new(&mixer);
+        direct.append(long.looped_decoder());
+        let expected: Vec<f32> = source.take(100_000).collect();
+        assert!(expected.iter().any(|sample| *sample != 0.0));
+        let (output, source) = AudioOutput::manual(format.0, format.1);
+
+        let mut world = World::new();
+        world.insert_resource(output);
+        world.init_resource::<GlobalVolume>();
+        world.insert_resource(DefaultSpatialScale(SpatialScale::default()));
+        let mut sources = Assets::<AudioSource>::default();
+        let [short, long] =
+            [short.into(), long.bytes].map(|bytes| sources.add(AudioSource { bytes }));
+        world.insert_resource(sources);
+        let play = |world: &mut World| {
+            world
+                .run_system_once(play_queued_audio_system::<AudioSource>)
+                .unwrap();
+        };
+
+        let effect = world
+            .spawn((AudioPlayer(short), PlaybackSettings::LOOP))
+            .id();
+        play(&mut world);
+        assert!(world.get::<AudioSink>(effect).is_some());
+        world.despawn(effect);
+
+        let music = world
+            .spawn((AudioPlayer(long), PlaybackSettings::LOOP))
+            .id();
+        play(&mut world);
+        assert!(world.get::<AudioSink>(music).is_none());
+        let begin = std::time::Instant::now();
+        while world.get::<AudioSink>(music).is_none() {
+            assert!(begin.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(1));
+            play(&mut world);
+        }
+        assert!(world.get::<OpeningSound<AudioSource>>(music).is_none());
+
+        // It plays the same as a sound that opens its file as it starts.
+        let played: Vec<f32> = source.take(expected.len()).collect();
+        assert!(played == expected);
     }
 }
