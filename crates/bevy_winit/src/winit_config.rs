@@ -104,6 +104,10 @@ pub enum UpdateMode {
         react_to_user_events: bool,
         /// Reacts to window events, that will wake up the loop if it's in a wait state
         react_to_window_events: bool,
+        /// Reacts to a finger, key or mouse button going down. Unlike `react_to_window_events`,
+        /// this ignores the redraw that follows each update, so an app that paces its updates
+        /// with user events can still answer a press at once.
+        react_to_presses: bool,
     },
 }
 
@@ -115,6 +119,7 @@ impl UpdateMode {
             react_to_device_events: true,
             react_to_user_events: true,
             react_to_window_events: true,
+            react_to_presses: true,
         }
     }
 
@@ -130,6 +135,7 @@ impl UpdateMode {
             react_to_device_events: false,
             react_to_user_events: true,
             react_to_window_events: true,
+            react_to_presses: true,
         }
     }
 }
