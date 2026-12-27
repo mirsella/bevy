@@ -12,7 +12,9 @@ use std::eprintln;
 
 use crate::{
     error::{ErrorContext, ErrorHandler},
-    schedule::{is_apply_deferred, ConditionWithAccess, SystemExecutor, SystemSchedule},
+    schedule::{
+        is_apply_deferred, BoxedCondition, ConditionWithAccess, SystemExecutor, SystemSchedule,
+    },
     system::{RunSystemError, ScheduleSystem},
     world::World,
 };
@@ -289,35 +291,42 @@ fn evaluate_and_fold_conditions(
         .map(|r| r.last_changed())
         .unwrap_or_default();
 
-    #[expect(
-        clippy::unnecessary_fold,
-        reason = "Short-circuiting here would prevent conditions from mutating their own state as needed."
-    )]
-    conditions
-        .iter_mut()
-        .map(|ConditionWithAccess { condition, .. }| {
-            #[cfg(feature = "hotpatching")]
-            if hotpatch_tick.is_newer_than(condition.get_last_run(), world.change_tick()) {
-                condition.refresh_hotpatch();
-            }
-            __rust_begin_short_backtrace::readonly_run(&mut **condition, world).unwrap_or_else(
-                |err| {
-                    if let RunSystemError::Failed(err) = err {
-                        error_handler(
-                            err,
-                            ErrorContext::RunCondition {
-                                name: condition.name(),
-                                last_run: condition.get_last_run(),
-                                system: for_system.name(),
-                                on_set,
-                            },
-                        );
-                    };
-                    false
-                },
-            )
-        })
-        .fold(true, |acc, res| acc && res)
+    let mut all_hold = true;
+    // Every one is asked, also after one has failed, so that each can update its own state.
+    for ConditionWithAccess { condition, .. } in conditions {
+        #[cfg(feature = "hotpatching")]
+        if hotpatch_tick.is_newer_than(condition.get_last_run(), world.change_tick()) {
+            condition.refresh_hotpatch();
+        }
+        all_hold &= __rust_begin_short_backtrace::readonly_run(&mut **condition, world)
+            .unwrap_or_else(|err| {
+                report_failed_condition(err, condition, for_system, on_set, error_handler);
+                false
+            });
+    }
+    all_hold
+}
+
+/// Out of line, so that the run loop leaves the memory of `for_system` alone unless the system runs.
+#[cold]
+fn report_failed_condition(
+    err: RunSystemError,
+    condition: &BoxedCondition,
+    for_system: &ScheduleSystem,
+    on_set: bool,
+    error_handler: ErrorHandler,
+) {
+    if let RunSystemError::Failed(err) = err {
+        error_handler(
+            err,
+            ErrorContext::RunCondition {
+                name: condition.name(),
+                last_run: condition.get_last_run(),
+                system: for_system.name(),
+                on_set,
+            },
+        );
+    }
 }
 
 #[cfg(test)]
