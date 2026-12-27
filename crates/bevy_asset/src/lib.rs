@@ -221,7 +221,7 @@ use bevy_ecs::{
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_reflect::{FromReflect, GetTypeRegistration, Reflect, TypePath};
 use core::any::TypeId;
-use tracing::error;
+use tracing::{error, warn};
 
 /// Provides "asset" loading and processing functionality. An [`Asset`] is a "runtime value" that is loaded from an [`AssetSource`],
 /// which can be something like a filesystem, a network, etc.
@@ -349,6 +349,14 @@ impl AssetPlugin {
 
 impl Plugin for AssetPlugin {
     fn build(&self, app: &mut App) {
+        if !meta::META_FILES
+            && !matches!(
+                (&self.mode, &self.meta_check),
+                (AssetMode::Unprocessed, AssetMetaCheck::Never)
+            )
+        {
+            warn!("`.meta` files are ignored because the `asset_meta` feature is off");
+        }
         let embedded = EmbeddedAssetRegistry::default();
         {
             let mut sources = app

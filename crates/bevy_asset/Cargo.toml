@@ -17,7 +17,10 @@ multi_threaded = ["bevy_tasks/multi_threaded"]
 http = ["blocking", "ureq"]
 https = ["blocking", "ureq", "ureq/rustls", "ureq/platform-verifier"]
 web_asset_cache = []
-asset_processor = []
+asset_processor = ["asset_meta"]
+## Reads and writes `.meta` files. An app that ships none leaves this off, so the RON code for the settings of every loader
+## is not kept in the program.
+asset_meta = []
 watch = []
 trace = []
 
