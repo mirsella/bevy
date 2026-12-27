@@ -22,7 +22,7 @@ use bevy_ecs::{
     query::ROQueryItem,
     system::{lifetimeless::*, SystemParamItem},
 };
-use bevy_image::{Image, TextureAtlasLayout};
+use bevy_image::{AtlasRegion, Image, TextureAtlasLayout};
 use bevy_math::{Affine3A, FloatOrd, Quat, Rect, Vec2, Vec4};
 use bevy_mesh::VertexBufferLayout;
 use bevy_platform::collections::{HashMap, HashSet};
@@ -53,7 +53,7 @@ use bevy_render::{
 use bevy_shader::{Shader, ShaderDefVal};
 use bevy_sprite::{Anchor, DirectImage, Sprite, SpriteScalingMode};
 use bevy_transform::components::GlobalTransform;
-use bevy_utils::default;
+use bevy_utils::{default, once};
 use bytemuck::{Pod, Zeroable};
 use fixedbitset::FixedBitSet;
 
@@ -532,6 +532,14 @@ pub fn extract_sprite_events(
     }
 }
 
+/// The anchor that puts the stored part of a picture, a `quad` around `center`, where it belongs in
+/// a sprite of `size` with this `anchor`.
+fn trimmed_anchor(anchor: Vec2, size: Vec2, quad: Vec2, center: Vec2) -> Vec2 {
+    // Pictures have Y pointing down.
+    let center = center * Vec2::new(1.0, -1.0);
+    (anchor * size - center) / quad
+}
+
 pub fn extract_sprites(
     mut extracted_sprites: ResMut<ExtractedSprites>,
     mut extracted_slices: ResMut<ExtractedSlices>,
@@ -585,20 +593,26 @@ pub fn extract_sprites(
                 },
             });
         } else {
-            let atlas_rect = sprite
+            let region = sprite
                 .texture_atlas
                 .as_ref()
-                .and_then(|s| s.texture_rect(&texture_atlases).map(|r| r.as_rect()));
-            let rect = match (atlas_rect, sprite.rect) {
-                (None, None) => None,
-                (None, Some(sprite_rect)) => Some(sprite_rect),
-                (Some(atlas_rect), None) => Some(atlas_rect),
-                (Some(atlas_rect), Some(mut sprite_rect)) => {
-                    sprite_rect.min += atlas_rect.min;
-                    sprite_rect.max += atlas_rect.min;
-                    Some(sprite_rect)
+                .and_then(|atlas| atlas.region(&texture_atlases, sprite.rect));
+            let mut anchor = anchor.as_vec();
+            let mut custom_size = sprite.custom_size;
+            if let Some(region) = region.filter(AtlasRegion::is_trimmed) {
+                if sprite.image_mode.scale().is_some() {
+                    once!(tracing::warn!(
+                        "`SpriteImageMode::Scale` ignores the borders of trimmed pictures"
+                    ));
                 }
-            };
+                let size = custom_size.unwrap_or(region.size);
+                let (quad, center) = region.quad(size, sprite.flip_x, sprite.flip_y);
+                if quad.cmpeq(Vec2::ZERO).any() {
+                    continue;
+                }
+                anchor = trimmed_anchor(anchor, size, quad, center);
+                custom_size = Some(quad);
+            }
 
             // PERF: we don't check in this function that the `Image` asset is ready, since it should be in most cases and hashing the handle is expensive
             extracted_sprites.sprites.push(ExtractedSprite {
@@ -610,11 +624,10 @@ pub fn extract_sprites(
                 flip_y: sprite.flip_y,
                 image_handle_id: sprite.image.id(),
                 kind: ExtractedSpriteKind::Single {
-                    anchor: anchor.as_vec(),
-                    rect,
+                    anchor,
+                    rect: region.map(|region| region.texture).or(sprite.rect),
                     scaling_mode: sprite.image_mode.scale(),
-                    // Pass the custom size
-                    custom_size: sprite.custom_size,
+                    custom_size,
                     text_effect: if is_direct {
                         ExtractedTextEffect::Picture
                     } else {
@@ -1630,5 +1643,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             [3, 0, 1, 2, usize::MAX]
         );
+    }
+
+    #[test]
+    fn a_trimmed_quad_stays_in_its_place() {
+        let size = Vec2::new(60., 80.);
+        // 10 from the left and 16 from the top of the picture.
+        let quad = Vec2::new(20., 40.);
+        let center = Vec2::new(10. + 10. - 30., 16. + 20. - 40.);
+        for anchor in [Vec2::ZERO, Vec2::new(-0.5, 0.5), Vec2::new(0.2, -0.7)] {
+            let top_left = |anchor: Vec2, size: Vec2| size * (Vec2::new(-0.5, 0.5) - anchor);
+            let moved =
+                top_left(trimmed_anchor(anchor, size, quad, center), quad) - top_left(anchor, size);
+            assert!(moved.abs_diff_eq(Vec2::new(10., -16.), 1e-4), "{moved}");
+        }
     }
 }

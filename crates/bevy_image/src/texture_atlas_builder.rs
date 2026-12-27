@@ -298,6 +298,7 @@ impl<'a> TextureAtlasBuilder<'a> {
             TextureAtlasLayout {
                 size: atlas_texture.size(),
                 textures: texture_rects,
+                trim: None,
             },
             TextureAtlasSources { texture_ids },
             atlas_texture,

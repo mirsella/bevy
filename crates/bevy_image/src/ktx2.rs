@@ -57,7 +57,7 @@ pub fn ktx2_buffer_to_image(
                 levels = Vec::with_capacity(ktx2.levels().len());
                 for (level_index, level) in ktx2.levels().enumerate() {
                     let mut decoder = flate2::bufread::ZlibDecoder::new(level.data);
-                    let mut decompressed = Vec::new();
+                    let mut decompressed = level_buffer(&level)?;
                     decoder.read_to_end(&mut decompressed).map_err(|err| {
                         TextureError::SuperDecompressionError(format!(
                             "Failed to decompress {supercompression_scheme:?} for mip {level_index}: {err:?}",
@@ -73,7 +73,7 @@ pub fn ktx2_buffer_to_image(
                     let mut cursor = std::io::Cursor::new(level.data);
                     let mut decoder = ruzstd::decoding::StreamingDecoder::new(&mut cursor)
                         .map_err(|err| TextureError::SuperDecompressionError(err.to_string()))?;
-                    let mut decompressed = Vec::new();
+                    let mut decompressed = level_buffer(&level)?;
                     decoder.read_to_end(&mut decompressed).map_err(|err| {
                         TextureError::SuperDecompressionError(format!(
                             "Failed to decompress {supercompression_scheme:?} for mip {level_index}: {err:?}",
@@ -86,16 +86,31 @@ pub fn ktx2_buffer_to_image(
             SupercompressionScheme::Zstandard => {
                 levels = Vec::with_capacity(ktx2.levels().len());
                 for (level_index, level) in ktx2.levels().enumerate() {
-                    levels.push(zstd::decode_all(level.data).map_err(|err| {
-                        TextureError::SuperDecompressionError(format!(
-                            "Failed to decompress {supercompression_scheme:?} for mip {level_index}: {err:?}",
-                        ))
-                    })?);
+                    let mut decompressed = level_buffer(&level)?;
+                    zstd::bulk::Decompressor::new()
+                        .and_then(|mut decoder| {
+                            decoder.decompress_to_buffer(level.data, &mut decompressed)
+                        })
+                        .map_err(|err| {
+                            TextureError::SuperDecompressionError(format!(
+                                "Failed to decompress {supercompression_scheme:?} for mip {level_index}: {err:?}",
+                            ))
+                        })?;
+                    levels.push(decompressed);
                 }
             }
             _ => {
                 return Err(TextureError::SuperDecompressionError(format!(
                     "Unsupported supercompression scheme: {supercompression_scheme:?}",
+                )));
+            }
+        }
+        for (level_index, (level, decompressed)) in ktx2.levels().zip(&levels).enumerate() {
+            if decompressed.len() as u64 != level.uncompressed_byte_length {
+                return Err(TextureError::SuperDecompressionError(format!(
+                    "Mip {level_index} has {} bytes instead of {}",
+                    decompressed.len(),
+                    level.uncompressed_byte_length,
                 )));
             }
         }
@@ -251,10 +266,11 @@ pub fn ktx2_buffer_to_image(
         )));
     }
 
-    // Collect all level data into a contiguous buffer
-    let mut image_data = Vec::new();
-    image_data.reserve_exact(levels.iter().map(Vec::len).sum());
-    levels.iter().for_each(|level| image_data.extend(level));
+    // Collect all level data into a contiguous buffer. A single level already is one.
+    let image_data = match <[Vec<u8>; 1]>::try_from(levels) {
+        Ok([level]) => level,
+        Err(levels) => levels.concat(),
+    };
 
     // Assign the data and fill in the rest of the metadata now the possible
     // error cases have been handled
@@ -302,6 +318,24 @@ pub fn ktx2_buffer_to_image(
         });
     }
     Ok(image)
+}
+
+/// An empty buffer with room for exactly the decompressed `level`, so that it never has to grow.
+///
+/// The size comes from the file. A damaged one must end in an error and not take all the memory.
+#[cfg(any(feature = "flate2", feature = "zstd_rust", feature = "zstd_c"))]
+fn level_buffer(level: &ktx2::Level) -> Result<Vec<u8>, TextureError> {
+    /// A level of 8192x8192 pixels, the default limit of wgpu, in the largest pixel format.
+    const MAX_LENGTH: u64 = 1 << 30;
+
+    let length = level.uncompressed_byte_length;
+    let mut buffer = Vec::new();
+    if length > MAX_LENGTH || buffer.try_reserve_exact(length as usize).is_err() {
+        return Err(TextureError::SuperDecompressionError(format!(
+            "No room for a mip of {length} bytes",
+        )));
+    }
+    Ok(buffer)
 }
 
 /// Determines an appropriate wgpu-compatible format based on compressed format support, and a
@@ -1556,7 +1590,7 @@ pub fn ktx2_format_to_texture_format(
 
 #[cfg(test)]
 mod tests {
-    use crate::CompressedImageFormats;
+    use crate::{CompressedImageFormats, TextureError};
 
     use super::ktx2_buffer_to_image;
 
@@ -1584,5 +1618,47 @@ mod tests {
         let supported_compressed_formats = CompressedImageFormats::empty();
         let result = ktx2_buffer_to_image(&buffer, supported_compressed_formats, true);
         assert!(result.is_ok());
+    }
+
+    /// One zstd level of 4x4 `R8Unorm` pixels whose index states `length` bytes.
+    #[cfg(feature = "zstd_c")]
+    fn zstd_texture(length: u64) -> Vec<u8> {
+        let level = zstd::encode_all([7; 16].as_slice(), 0).unwrap();
+        let mut file = b"\xabKTX 20\xbb\r\n\x1a\n".to_vec();
+        // Format, type size, width, height, depth, layers, faces, levels, supercompression.
+        for word in [9_u32, 1, 4, 4, 0, 0, 1, 1, 2] {
+            file.extend(word.to_le_bytes());
+        }
+        // A basic data format descriptor without samples, no key-value or global data.
+        for word in [104_u32, 28, 0, 0, 0, 0, 0, 0] {
+            file.extend(word.to_le_bytes());
+        }
+        for word in [132, level.len() as u64, length] {
+            file.extend(word.to_le_bytes());
+        }
+        for word in [28_u32, 0, 2 | 24 << 16, 1 | 1 << 8 | 1 << 16, 0, 1, 0] {
+            file.extend(word.to_le_bytes());
+        }
+        file.extend(level);
+        file
+    }
+
+    #[cfg(feature = "zstd_c")]
+    #[test]
+    fn a_level_must_have_the_length_its_file_states() {
+        let read = |length| {
+            ktx2_buffer_to_image(
+                &zstd_texture(length),
+                CompressedImageFormats::empty(),
+                false,
+            )
+        };
+        assert_eq!(read(16).unwrap().data, Some(vec![7; 16]));
+        for wrong in [0, 15, 17, u64::MAX] {
+            assert!(
+                matches!(read(wrong), Err(TextureError::SuperDecompressionError(_))),
+                "{wrong}"
+            );
+        }
     }
 }

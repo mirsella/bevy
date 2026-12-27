@@ -184,10 +184,8 @@ pub fn calculate_bounds_2d(
             .or_else(|| match &sprite.texture_atlas {
                 // We default to the texture size for regular sprites
                 None => images.get(&sprite.image).map(Image::size_f32),
-                // We default to the drawn rect for atlas sprites
-                Some(atlas) => atlas
-                    .texture_rect(&atlases)
-                    .map(|rect| rect.size().as_vec2()),
+                // We default to the size of the picture for atlas sprites
+                Some(atlas) => atlas.picture_size(&atlases).map(|size| size.as_vec2()),
             })
     };
 
