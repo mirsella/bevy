@@ -11,6 +11,7 @@ pub mod box_shadow;
 pub mod clipping;
 #[cfg(feature = "gles2")]
 mod gles2;
+mod kept;
 mod pictures;
 mod pipeline;
 pub use pictures::materials::RetainedUiMaterialPlugin;
@@ -61,8 +62,7 @@ use bevy_math::{Affine2, FloatOrd, Mat4, Rect, UVec4, Vec2, Vec3};
 use bevy_render::{
     render_asset::RenderAssets,
     render_phase::{
-        sort_phase_system, AddRenderCommand, DrawFunctions, PhaseItem, PhaseItemExtraIndex,
-        ViewSortedRenderPhases,
+        sort_phase_system, DrawFunctions, PhaseItem, PhaseItemExtraIndex, ViewSortedRenderPhases,
     },
     render_resource::*,
     renderer::{RenderDevice, RenderQueue},
@@ -97,6 +97,7 @@ pub use ui_material_pipeline::*;
 use ui_texture_slice_pipeline::UiTextureSlicerPlugin;
 
 use crate::clipping::{clip_polygon, clip_polygon_to_band, rect_without_hole, rounded_inner_rect};
+use crate::kept::{AddListableDraw, KeptBindGroup, UiLayers, Uploaded};
 use crate::text::{calculate_text_scroll_clip, extract_preedit_underlines, extract_text_cursor};
 use crate::ui_mesh::UiMesh;
 
@@ -309,6 +310,8 @@ impl Plugin for UiRenderPlugin {
             .init_gpu_resource::<SpecializedRenderPipelines<SrgbUiCompositePipeline>>()
             .init_gpu_resource::<ImageNodeBindGroups>()
             .init_gpu_resource::<UiMesh<UiVertex>>()
+            .init_gpu_resource::<UiLayers>()
+            .add_observer(kept::forget_layers)
             .init_resource::<ExtractedUiNodes>()
             .allow_ambiguous_resource::<ExtractedUiNodes>()
             .init_resource::<UiItemEntityPool>()
@@ -316,7 +319,7 @@ impl Plugin for UiRenderPlugin {
             .init_resource::<DrawFunctions<TransparentUi>>()
             .init_resource::<ViewSortedRenderPhases<TransparentUi>>()
             .allow_ambiguous_resource::<ViewSortedRenderPhases<TransparentUi>>()
-            .add_render_command::<TransparentUi, DrawUi>()
+            .add_listable_draw::<DrawUi>()
             .configure_sets(
                 ExtractSchedule,
                 (
@@ -361,6 +364,10 @@ impl Plugin for UiRenderPlugin {
                     queue_srgb_ui_composite_pipelines.in_set(RenderSystems::Queue),
                     sort_phase_system::<TransparentUi>.in_set(RenderSystems::PhaseSort),
                     prepare_srgb_ui_textures.in_set(RenderSystems::PrepareResources),
+                    kept::prepare_layers
+                        .in_set(RenderSystems::PrepareBindGroups)
+                        .before(prepare_uinodes)
+                        .before(ui_texture_slice_pipeline::prepare_ui_slices),
                     prepare_uinodes.in_set(RenderSystems::PrepareBindGroups),
                     release_ui_item_entities.in_set(RenderSystems::Cleanup),
                     prepare_srgb_ui_composite_bind_groups.in_set(RenderSystems::PrepareBindGroups),
@@ -2116,6 +2123,7 @@ pub fn prepare_uinodes(
     gpu_images: Res<RenderAssets<GpuImage>>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
     events: Res<SpriteAssetEvents>,
+    layers: Res<UiLayers>,
     mut previous_len: Local<usize>,
     prepared: Res<UiPipelineVariants>,
     render_views: Query<&UiCameraView>,
@@ -2137,11 +2145,15 @@ pub fn prepare_uinodes(
 
         ui_meta.vertices.clear();
         ui_meta.indices.clear();
-        ui_meta.view_bind_group = Some(render_device.create_bind_group(
-            "ui_view_bind_group",
-            &pipeline_cache.get_bind_group_layout(&ui_pipeline.view_layout),
-            &BindGroupEntries::single(view_binding),
-        ));
+        ui_meta
+            .view_bind_group
+            .update(&layers, [view_uniforms.uniforms.buffer()], || {
+                render_device.create_bind_group(
+                    "ui_view_bind_group",
+                    &pipeline_cache.get_bind_group_layout(&ui_pipeline.view_layout),
+                    &BindGroupEntries::single(view_binding),
+                )
+            });
 
         for ui_phase in phases.values_mut() {
             let mut first = None;
@@ -2361,8 +2373,7 @@ pub fn prepare_uinodes(
                     )
                 });
         }
-        ui_meta.vertices.write_buffer(&render_device, &render_queue);
-        ui_meta.indices.write_buffer(&render_device, &render_queue);
+        ui_meta.upload(&layers, &render_device, &render_queue);
         *previous_len = batches.len();
         commands.try_insert_batch(batches);
     }

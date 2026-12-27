@@ -90,7 +90,7 @@ pub(crate) fn show(app: &mut App, content: impl Bundle) {
 }
 
 /// Longer than anything waits before it keeps what it drew.
-const SETTLE: usize = 24;
+pub(crate) const SETTLE: usize = 24;
 
 /// `drew` tells whether the store drew something in the last frame.
 pub(crate) fn assert_draws_again_after_a_resume(app: &mut App, drew: impl Fn(&World) -> bool) {

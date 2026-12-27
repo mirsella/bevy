@@ -1,4 +1,7 @@
-use crate::render_pass::TransparentUi;
+use crate::{
+    kept::{KeptBindGroup, UiLayers, Uploaded},
+    render_pass::TransparentUi,
+};
 use bevy_ecs::{
     component::Component,
     entity::Entity,
@@ -10,7 +13,8 @@ use bevy_ecs::{
 };
 use bevy_render::{
     render_phase::{PhaseItem, RenderCommand, RenderCommandResult, TrackedRenderPass},
-    render_resource::{BindGroup, BufferUsages, IndexFormat, RawBufferVec},
+    render_resource::{BufferUsages, IndexFormat, RawBufferVec},
+    renderer::{RenderDevice, RenderQueue},
     view::ViewUniformOffset,
 };
 use bytemuck::Pod;
@@ -22,7 +26,9 @@ use core::{marker::PhantomData, ops::Range};
 pub struct UiMesh<V: Pod + Send + Sync> {
     pub vertices: RawBufferVec<V>,
     pub indices: RawBufferVec<u32>,
-    pub view_bind_group: Option<BindGroup>,
+    pub view_bind_group: KeptBindGroup,
+    /// Of the vertices and of the indices.
+    uploaded: [Uploaded; 2],
 }
 
 impl<V: Pod + Send + Sync> Default for UiMesh<V> {
@@ -30,7 +36,8 @@ impl<V: Pod + Send + Sync> Default for UiMesh<V> {
         Self {
             vertices: RawBufferVec::new(BufferUsages::VERTEX),
             indices: RawBufferVec::new(BufferUsages::INDEX),
-            view_bind_group: None,
+            view_bind_group: KeptBindGroup::default(),
+            uploaded: Default::default(),
         }
     }
 }
@@ -77,6 +84,13 @@ pub struct UiIndexedBatch {
 }
 
 impl<V: Pod + Send + Sync> UiMesh<V> {
+    /// Uploads the vertices and the indices, unless they are already there.
+    pub(crate) fn upload(&mut self, layers: &UiLayers, device: &RenderDevice, queue: &RenderQueue) {
+        let [vertices, indices] = &mut self.uploaded;
+        layers.upload(vertices, &mut self.vertices, device, queue);
+        layers.upload(indices, &mut self.indices, device, queue);
+    }
+
     pub fn push_triangle_fan(&mut self, vertices: impl ExactSizeIterator<Item = V>) {
         let base = self.vertices.len() as u32;
         let count = vertices.len() as u32;

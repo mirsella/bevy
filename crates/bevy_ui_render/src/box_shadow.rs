@@ -4,6 +4,7 @@ use core::hash::Hash;
 
 use crate::{
     clipping::{rect_without_hole, rounded_inner_rect},
+    kept::{AddListableDraw, UiLayers},
     ui_mesh::{DrawUiMesh, UiMesh},
 };
 use bevy_app::prelude::*;
@@ -48,7 +49,7 @@ impl Plugin for BoxShadowPlugin {
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
-                .add_render_command::<TransparentUi, DrawBoxShadows>()
+                .add_listable_draw::<DrawBoxShadows>()
                 .init_resource::<ExtractedBoxShadows>()
                 .init_gpu_resource::<UiMesh<BoxShadowVertex>>()
                 .init_gpu_resource::<SpecializedRenderPipelines<BoxShadowPipeline>>()
@@ -363,6 +364,7 @@ pub fn prepare_shadows(
     view_uniforms: Res<ViewUniforms>,
     box_shadow_pipeline: Res<BoxShadowPipeline>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
+    layers: Res<UiLayers>,
     mut previous_len: Local<usize>,
 ) {
     if let Some(view_binding) = view_uniforms.uniforms.binding() {
@@ -370,11 +372,15 @@ pub fn prepare_shadows(
 
         ui_meta.vertices.clear();
         ui_meta.indices.clear();
-        ui_meta.view_bind_group = Some(render_device.create_bind_group(
-            "box_shadow_view_bind_group",
-            &pipeline_cache.get_bind_group_layout(&box_shadow_pipeline.view_layout),
-            &BindGroupEntries::single(view_binding),
-        ));
+        ui_meta
+            .view_bind_group
+            .update(&layers, [view_uniforms.uniforms.buffer()], || {
+                render_device.create_bind_group(
+                    "box_shadow_view_bind_group",
+                    &pipeline_cache.get_bind_group_layout(&box_shadow_pipeline.view_layout),
+                    &BindGroupEntries::single(view_binding),
+                )
+            });
 
         for ui_phase in phases.values_mut() {
             let mut first = None;
@@ -423,8 +429,7 @@ pub fn prepare_shadows(
                 );
             }
         }
-        ui_meta.vertices.write_buffer(&render_device, &render_queue);
-        ui_meta.indices.write_buffer(&render_device, &render_queue);
+        ui_meta.upload(&layers, &render_device, &render_queue);
         *previous_len = batches.len();
         commands.try_insert_batch(batches);
     }

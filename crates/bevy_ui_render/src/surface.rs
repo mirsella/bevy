@@ -3,6 +3,7 @@
 
 use crate::{
     clipping::{clip_polygon, rect_is_clipped, rect_without_hole, rounded_inner_rect},
+    kept::{KeptBindGroup, UiLayers},
     pipeline::{ui_color_target_state, ui_render_target_format},
     render_pass::TransparentUi,
     stack_z_offsets,
@@ -571,6 +572,7 @@ fn prepare_surfaces(
     prepared: Res<SurfacePipelineVariants>,
     draw_functions: Res<DrawFunctions<TransparentUi>>,
     mut caching: cache::SurfaceCachePreparation,
+    layers: Res<UiLayers>,
 ) {
     let cached_draw_function = draw_functions.read().id::<cache::DrawCachedSurface>();
     let ExtractedSurfaces { nodes, texels } = &mut *extracted;
@@ -581,7 +583,7 @@ fn prepare_surfaces(
         mesh.vertices.clear();
         mesh.indices.clear();
         let paint_view = paint.upload(&device, &queue, texels);
-        mesh.view_bind_group = Some(device.create_bind_group(
+        mesh.view_bind_group = KeptBindGroup::from(device.create_bind_group(
             "ui_surface_bind_group",
             &cache.get_bind_group_layout(&pipeline.layout),
             &BindGroupEntries::sequential((view_binding, paint_view)),
@@ -665,8 +667,7 @@ fn prepare_surfaces(
                 }
             }
         }
-        mesh.vertices.write_buffer(&device, &queue);
-        mesh.indices.write_buffer(&device, &queue);
+        mesh.upload(&layers, &device, &queue);
         commands.try_insert_batch(batches);
     }
     caching.finish_frame();

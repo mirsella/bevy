@@ -3,16 +3,16 @@
 
 use super::{add_picture_pass, Attributes, Footprint, Node, PictureParams, Retained, SetPicture};
 use crate::{
-    prelude::UiMaterial, DrawUiMaterial, DrawUiMaterialNode, ExtractedUiMaterialNodes,
-    PreparedUiMaterial, SetMatUiViewBindGroup, TransparentUi, UiMaterialMeta, UiMaterialPipeline,
-    UiMaterialVertex,
+    kept::AddListableDraw, prelude::UiMaterial, DrawUiMaterial, DrawUiMaterialNode,
+    ExtractedUiMaterialNodes, PreparedUiMaterial, SetMatUiViewBindGroup, TransparentUi,
+    UiMaterialMeta, UiMaterialPipeline, UiMaterialVertex,
 };
 use bevy_app::prelude::*;
 use bevy_asset::Assets;
 use bevy_ecs::prelude::*;
 use bevy_render::{
     render_asset::RenderAssets,
-    render_phase::{AddRenderCommand, SetItemPipeline, ViewSortedRenderPhases},
+    render_phase::{SetItemPipeline, ViewSortedRenderPhases},
     render_resource::PipelineCache,
     renderer::{RenderContext, RenderDevice, RenderQueue},
     view::ViewUniformOffset,
@@ -34,7 +34,7 @@ impl<M: UiMaterial> Plugin for RetainedUiMaterialPlugin<M> {
         render_app
             .insert_resource(IsStatic(self.0))
             .init_gpu_resource::<Retained<M>>()
-            .add_render_command::<TransparentUi, DrawMaterialPicture<M>>()
+            .add_listable_draw::<DrawMaterialPicture<M>>()
             .add_systems(
                 ExtractSchedule,
                 remember_materials::<M>.after(crate::extract_ui_material_nodes::<M>),

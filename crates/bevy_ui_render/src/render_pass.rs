@@ -1,5 +1,6 @@
 use core::ops::Range;
 
+use crate::kept::{ListableDraws, UiLayers};
 use crate::UiViewTarget;
 use crate::{ui_mesh::UiMesh, ImageNodeBindGroups, UiBatch, UiVertex};
 
@@ -29,6 +30,8 @@ pub fn ui_pass(
     view: ViewQuery<(&UiCameraView, &ExtractedCamera), With<ViewTarget>>,
     ui_view_query: Query<(&ExtractedView, Option<&SrgbUiTexture>), With<UiViewTarget>>,
     transparent_render_phases: Res<ViewSortedRenderPhases<TransparentUi>>,
+    layers: Res<UiLayers>,
+    listable: Res<ListableDraws>,
     #[cfg(target_os = "ios")] targets: Query<&ViewTarget>,
     #[cfg(target_os = "ios")] composite: Query<
         (
@@ -67,6 +70,8 @@ pub fn ui_pass(
             extracted_view,
             srgb_texture,
             transparent_phase,
+            &layers,
+            &listable,
             &mut ctx,
         );
     } else {
@@ -101,8 +106,24 @@ fn draw_ui(
     extracted_view: &ExtractedView,
     srgb_texture: &SrgbUiTexture,
     transparent_phase: &SortedRenderPhase<TransparentUi>,
+    layers: &UiLayers,
+    listable: &ListableDraws,
     ctx: &mut RenderContext,
 ) {
+    let texture = &srgb_texture.texture.texture;
+    let is_listable = || listable.contain_all(transparent_phase.items.values());
+    let kept = layers.shows(extracted_view, texture, || {
+        if !is_listable() {
+            return None;
+        }
+        let mut pass = TrackedRenderPass::listing(ctx.render_device());
+        draw_items(&mut pass, world, camera, ui_view_entity, transparent_phase);
+        pass.take_commands()
+    });
+    if kept {
+        return;
+    }
+
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
@@ -134,16 +155,37 @@ fn draw_ui(
         )
     });
 
-    if let Some(viewport) = camera.viewport.as_ref() {
-        render_pass.set_camera_viewport(viewport);
+    if layers.enabled {
+        render_pass.list_commands();
     }
-
-    if let Err(err) = transparent_phase.render(&mut render_pass, world, ui_view_entity) {
-        error!("Error encountered while rendering the ui phase {err:?}");
-    }
+    draw_items(
+        &mut render_pass,
+        world,
+        camera,
+        ui_view_entity,
+        transparent_phase,
+    );
+    let commands = render_pass.take_commands();
+    layers.set_drawn(extracted_view, texture, commands, is_listable);
 
     if let Some(pass_span) = pass_span {
         pass_span.end(&mut render_pass);
+    }
+}
+
+fn draw_items<'w>(
+    pass: &mut TrackedRenderPass<'w>,
+    world: &'w World,
+    camera: &ExtractedCamera,
+    ui_view_entity: Entity,
+    phase: &SortedRenderPhase<TransparentUi>,
+) {
+    if let Some(viewport) = camera.viewport.as_ref() {
+        pass.set_camera_viewport(viewport);
+    }
+    if let Err(err) = phase.render(pass, world, ui_view_entity) {
+        error!("Error encountered while rendering the ui phase {err:?}");
+        pass.mark_unrepeatable();
     }
 }
 

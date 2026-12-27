@@ -862,7 +862,7 @@ impl SurfaceCachePreparation<'_, '_> {
 
 #[cfg(test)]
 #[path = "cache_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 /// Render/copy dirty surface sources before rendering the transparent UI phase.
 fn ui_surface_cache_pass(
@@ -880,7 +880,7 @@ fn ui_surface_cache_pass(
         return;
     };
     let (Some(binding), Some(vertices), Some(indices)) = (
-        &mesh.view_bind_group,
+        mesh.view_bind_group.as_ref(),
         mesh.vertices.buffer(),
         mesh.indices.buffer(),
     ) else {
@@ -945,7 +945,7 @@ impl RenderCommand<TransparentUi> for DrawCachedSurface {
             return RenderCommandResult::Skip;
         };
         let (Some(binding), Some(vertices), Some(indices)) = (
-            &mesh.view_bind_group,
+            mesh.view_bind_group.as_ref(),
             mesh.vertices.buffer(),
             mesh.indices.buffer(),
         ) else {

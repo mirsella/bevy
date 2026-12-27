@@ -116,6 +116,18 @@ pub trait UiMaterial: AsBindGroup + Asset + Clone + Sized {
         crate::stack_z_offsets::MATERIAL
     }
 
+    /// Whether nodes with this material may look different in the next frame though neither the
+    /// material nor anything about the nodes changed. That is so if the shaders read the time, or
+    /// if they read a texture or a storage buffer whose content changes while the binding stays the
+    /// same: a camera's image, or a [`ShaderBuffer`](bevy_render::storage::ShaderBuffer) that is
+    /// rewritten in place.
+    ///
+    /// Where the UI is only drawn again when it changes, it is drawn in every frame that shows such
+    /// a material.
+    fn is_animated(&self) -> bool {
+        true
+    }
+
     #[expect(
         unused_variables,
         reason = "The parameters here are intentionally unused by the default implementation; however, putting underscores here will result in the underscores being copied by rust-analyzer's tab completion."

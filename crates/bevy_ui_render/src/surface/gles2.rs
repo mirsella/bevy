@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     clipping::{clip_polygon, rect_without_hole},
+    kept::{AddListableDraw, UiLayers, Uploaded},
     pictures::{
         add_picture_pass, Footprint, Node, NodeUniform, PictureParams, Retained, SetPicture,
     },
@@ -27,8 +28,8 @@ use bevy_math::{Vec2, Vec4};
 use bevy_render::{
     gles2::{on_gles2, replace_shader},
     render_phase::{
-        AddRenderCommand, DrawFunctions, PhaseItem, RenderCommand, RenderCommandResult,
-        SetItemPipeline, TrackedRenderPass, ViewSortedRenderPhases,
+        DrawFunctions, PhaseItem, RenderCommand, RenderCommandResult, SetItemPipeline,
+        TrackedRenderPass, ViewSortedRenderPhases,
     },
     render_resource::{binding_types::uniform_buffer, *},
     renderer::{RenderContext, RenderDevice, RenderQueue},
@@ -62,8 +63,8 @@ impl Plugin for Gles2SurfacePlugin {
         render_app
             .init_gpu_resource::<Paints>()
             .init_gpu_resource::<Retained<Paint>>()
-            .add_render_command::<TransparentUi, DrawSurfaceCommands>()
-            .add_render_command::<TransparentUi, DrawSurfacePicture>()
+            .add_listable_draw::<DrawSurfaceCommands>()
+            .add_listable_draw::<DrawSurfacePicture>()
             .add_systems(
                 RenderStartup,
                 bind_paints_as_uniforms
@@ -176,6 +177,7 @@ impl Paint {
 #[derive(Resource, Default)]
 struct Paints {
     uniforms: DynamicUniformBuffer<Paint>,
+    uploaded: Uploaded,
 }
 
 /// Where the paint of a surface starts in [`Paints`].
@@ -218,7 +220,7 @@ impl RenderCommand<TransparentUi> for DrawSurface {
             return RenderCommandResult::Skip;
         };
         let (Some(bind_group), Some(vertices), Some(indices)) = (
-            &mesh.view_bind_group,
+            mesh.view_bind_group.as_ref(),
             mesh.vertices.buffer(),
             mesh.indices.buffer(),
         ) else {
@@ -246,6 +248,7 @@ fn prepare_surfaces_with_uniforms(
     mut extracted: ResMut<ExtractedSurfaces>,
     views: Res<ViewUniforms>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
+    layers: Res<UiLayers>,
 ) {
     let ExtractedSurfaces { nodes, texels } = &mut *extracted;
     let draw_function = draw_functions.read().id::<DrawSurfaceCommands>();
@@ -295,17 +298,25 @@ fn prepare_surfaces_with_uniforms(
     if batches.is_empty() {
         return;
     }
-    mesh.vertices.write_buffer(&device, &queue);
-    mesh.indices.write_buffer(&device, &queue);
-    paints.uniforms.write_buffer(&device, &queue);
+    mesh.upload(&layers, &device, &queue);
+    let Paints { uniforms, uploaded } = &mut *paints;
+    if layers.needs_upload(uploaded, uniforms.data()) {
+        uniforms.write_buffer(&device, &queue);
+    }
     let (Some(view), Some(paint)) = (views.uniforms.binding(), paints.uniforms.binding()) else {
         return;
     };
-    mesh.view_bind_group = Some(device.create_bind_group(
-        "gles2_ui_surface_bind_group",
-        &cache.get_bind_group_layout(&pipeline.layout),
-        &BindGroupEntries::sequential((view, paint)),
-    ));
+    mesh.view_bind_group.update(
+        &layers,
+        [views.uniforms.buffer(), paints.uniforms.buffer()],
+        || {
+            device.create_bind_group(
+                "gles2_ui_surface_bind_group",
+                &cache.get_bind_group_layout(&pipeline.layout),
+                &BindGroupEntries::sequential((view, paint)),
+            )
+        },
+    );
     commands.try_insert_batch(batches);
 }
 

@@ -4,8 +4,13 @@ mod merged_output;
 mod shadows;
 mod text;
 
+use crate::kept::UiLayers;
 use bevy_app::prelude::*;
-use bevy_render::gles2::{edit_shader, replace_shader};
+use bevy_ecs::prelude::*;
+use bevy_render::{
+    gles2::{edit_shader, on_gles2, replace_shader},
+    init_gpu_resource, RenderApp, RenderStartup,
+};
 
 pub(crate) struct Gles2UiPlugin;
 
@@ -42,5 +47,17 @@ impl Plugin for Gles2UiPlugin {
             text::PlainTextPlugin,
             crate::surface::gles2::Gles2SurfacePlugin,
         ));
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app.add_systems(
+                RenderStartup,
+                keep_layers
+                    .after(init_gpu_resource::<UiLayers>)
+                    .run_if(on_gles2),
+            );
+        }
     }
+}
+
+fn keep_layers(mut layers: ResMut<UiLayers>) {
+    layers.enabled = true;
 }

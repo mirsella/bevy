@@ -9,6 +9,7 @@ use bevy_camera::Viewport;
 use bevy_color::LinearRgba;
 use bevy_utils::default;
 use core::ops::Range;
+use smallvec::SmallVec;
 use wgpu::{IndexFormat, QuerySet, RenderPass};
 
 #[cfg(feature = "detailed_trace")]
@@ -138,12 +139,30 @@ impl DrawState {
     }
 }
 
+/// What a [`TrackedRenderPass`] was told to draw. Two equal lists draw the same as long as the
+/// contents of their buffers and textures are the same.
+#[derive(Debug, PartialEq)]
+pub struct PassCommands(Vec<PassCommand>);
+
+#[derive(Debug, PartialEq)]
+enum PassCommand {
+    Pipeline(RenderPipelineId),
+    BindGroup(usize, BindGroupId, SmallVec<[u32; 2]>),
+    VertexBuffer(usize, BufferSliceKey),
+    IndexBuffer(BufferSliceKey, IndexFormat),
+    Viewport([f32; 6]),
+    Draw(Range<u32>, Range<u32>),
+    DrawIndexed(Range<u32>, i32, Range<u32>),
+}
+
 /// A [`RenderPass`], which tracks the current pipeline state to skip redundant operations.
 ///
 /// It is used to set the current [`RenderPipeline`], [`BindGroup`]s and [`Buffer`]s.
 /// After all requirements are specified, draw calls can be issued.
 pub struct TrackedRenderPass<'a> {
-    pass: RenderPass<'a>,
+    /// `None` if the pass only lists its commands.
+    pass: Option<RenderPass<'a>>,
+    commands: Option<PassCommands>,
     state: DrawState,
     direct_draws: Option<usize>,
 }
@@ -151,6 +170,19 @@ pub struct TrackedRenderPass<'a> {
 impl<'a> TrackedRenderPass<'a> {
     /// Tracks the supplied render pass.
     pub fn new(device: &RenderDevice, pass: RenderPass<'a>) -> Self {
+        Self::with_pass(device, Some(pass))
+    }
+
+    /// A pass that draws nothing and only [lists its commands](Self::list_commands).
+    ///
+    /// It has no [`RenderPass`], so whatever cannot be listed panics.
+    pub fn listing(device: &RenderDevice) -> Self {
+        let mut pass = Self::with_pass(device, None);
+        pass.list_commands();
+        pass
+    }
+
+    fn with_pass(device: &RenderDevice, pass: Option<RenderPass<'a>>) -> Self {
         let limits = device.limits();
         let max_bind_groups = limits.max_bind_groups as usize;
         let max_vertex_buffers = limits.max_vertex_buffers as usize;
@@ -161,8 +193,39 @@ impl<'a> TrackedRenderPass<'a> {
                 ..default()
             },
             pass,
+            commands: None,
             direct_draws: None,
         }
+    }
+
+    /// Lists the commands from here on, to compare them with those of another pass.
+    pub fn list_commands(&mut self) {
+        self.commands = Some(PassCommands(Vec::new()));
+    }
+
+    /// Ends the list. `None` if the pass did something that a later pass may not repeat with the
+    /// same commands.
+    pub fn take_commands(&mut self) -> Option<PassCommands> {
+        self.commands.take()
+    }
+
+    /// Drops the list, because what the pass draws changes without a change of its commands.
+    pub fn mark_unrepeatable(&mut self) {
+        self.commands = None;
+    }
+
+    fn list(&mut self, command: impl FnOnce() -> PassCommand) {
+        if let Some(PassCommands(commands)) = &mut self.commands {
+            commands.push(command());
+        }
+    }
+
+    /// For what [`PassCommand`] does not know.
+    fn unlisted(&mut self) -> &mut RenderPass<'a> {
+        self.mark_unrepeatable();
+        self.pass
+            .as_mut()
+            .expect("a pass that only lists its commands got one that cannot be listed")
     }
 
     /// Count nonempty direct draws recorded through this wrapper.
@@ -181,7 +244,7 @@ impl<'a> TrackedRenderPass<'a> {
     /// some redundant pipeline operations may not be skipped.
     pub fn wgpu_pass(&mut self) -> &mut RenderPass<'a> {
         self.state.reset_tracking();
-        &mut self.pass
+        self.unlisted()
     }
 
     /// Sets the active [`RenderPipeline`].
@@ -193,7 +256,10 @@ impl<'a> TrackedRenderPass<'a> {
         if self.state.is_pipeline_set(pipeline.id()) {
             return;
         }
-        self.pass.set_pipeline(pipeline);
+        self.list(|| PassCommand::Pipeline(pipeline.id()));
+        if let Some(pass) = &mut self.pass {
+            pass.set_pipeline(pipeline);
+        }
         self.state.set_pipeline(pipeline.id());
     }
 
@@ -231,8 +297,12 @@ impl<'a> TrackedRenderPass<'a> {
             dynamic_uniform_indices
         );
 
-        self.pass
-            .set_bind_group(index as u32, bind_group, dynamic_uniform_indices);
+        self.list(|| {
+            PassCommand::BindGroup(index, bind_group.id(), dynamic_uniform_indices.into())
+        });
+        if let Some(pass) = &mut self.pass {
+            pass.set_bind_group(index as u32, bind_group, dynamic_uniform_indices);
+        }
         self.state
             .set_bind_group(index, bind_group.id(), dynamic_uniform_indices);
     }
@@ -268,8 +338,11 @@ impl<'a> TrackedRenderPass<'a> {
             buffer_slice.size(),
         );
 
-        self.pass
-            .set_vertex_buffer(slot_index as u32, *buffer_slice);
+        let key = self.state.buffer_slice_key(&buffer_slice);
+        self.list(|| PassCommand::VertexBuffer(slot_index, key));
+        if let Some(pass) = &mut self.pass {
+            pass.set_vertex_buffer(slot_index as u32, *buffer_slice);
+        }
         self.state.set_vertex_buffer(slot_index, buffer_slice);
     }
 
@@ -290,7 +363,11 @@ impl<'a> TrackedRenderPass<'a> {
         if already_set {
             return;
         }
-        self.pass.set_index_buffer(*buffer_slice, index_format);
+        let key = self.state.buffer_slice_key(&buffer_slice);
+        self.list(|| PassCommand::IndexBuffer(key, index_format));
+        if let Some(pass) = &mut self.pass {
+            pass.set_index_buffer(*buffer_slice, index_format);
+        }
         self.state.set_index_buffer(&buffer_slice, index_format);
     }
 
@@ -306,7 +383,10 @@ impl<'a> TrackedRenderPass<'a> {
         {
             *count += 1;
         }
-        self.pass.draw(vertices, instances);
+        self.list(|| PassCommand::Draw(vertices.clone(), instances.clone()));
+        if let Some(pass) = &mut self.pass {
+            pass.draw(vertices, instances);
+        }
     }
 
     /// Draws indexed primitives using the active index buffer and the active vertex buffer(s).
@@ -327,7 +407,10 @@ impl<'a> TrackedRenderPass<'a> {
         {
             *count += 1;
         }
-        self.pass.draw_indexed(indices, base_vertex, instances);
+        self.list(|| PassCommand::DrawIndexed(indices.clone(), base_vertex, instances.clone()));
+        if let Some(pass) = &mut self.pass {
+            pass.draw_indexed(indices, base_vertex, instances);
+        }
     }
 
     /// Draws primitives from the active vertex buffer(s) based on the contents of the
@@ -350,7 +433,8 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn draw_indirect(&mut self, indirect_buffer: &'a Buffer, indirect_offset: u64) {
         #[cfg(feature = "detailed_trace")]
         trace!("draw indirect: {:?} {}", indirect_buffer, indirect_offset);
-        self.pass.draw_indirect(indirect_buffer, indirect_offset);
+        self.unlisted()
+            .draw_indirect(indirect_buffer, indirect_offset);
     }
 
     /// Draws indexed primitives using the active index buffer and the active vertex buffers,
@@ -379,7 +463,7 @@ impl<'a> TrackedRenderPass<'a> {
             indirect_buffer,
             indirect_offset
         );
-        self.pass
+        self.unlisted()
             .draw_indexed_indirect(indirect_buffer, indirect_offset);
     }
 
@@ -413,7 +497,7 @@ impl<'a> TrackedRenderPass<'a> {
             indirect_offset,
             count
         );
-        self.pass
+        self.unlisted()
             .multi_draw_indirect(indirect_buffer, indirect_offset, count);
     }
 
@@ -456,7 +540,7 @@ impl<'a> TrackedRenderPass<'a> {
             count_offset,
             max_count
         );
-        self.pass.multi_draw_indirect_count(
+        self.unlisted().multi_draw_indirect_count(
             indirect_buffer,
             indirect_offset,
             count_buffer,
@@ -497,7 +581,7 @@ impl<'a> TrackedRenderPass<'a> {
             indirect_offset,
             count
         );
-        self.pass
+        self.unlisted()
             .multi_draw_indexed_indirect(indirect_buffer, indirect_offset, count);
     }
 
@@ -542,7 +626,7 @@ impl<'a> TrackedRenderPass<'a> {
             count_offset,
             max_count
         );
-        self.pass.multi_draw_indexed_indirect_count(
+        self.unlisted().multi_draw_indexed_indirect_count(
             indirect_buffer,
             indirect_offset,
             count_buffer,
@@ -557,7 +641,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn set_stencil_reference(&mut self, reference: u32) {
         #[cfg(feature = "detailed_trace")]
         trace!("set stencil reference: {}", reference);
-        self.pass.set_stencil_reference(reference);
+        self.unlisted().set_stencil_reference(reference);
     }
 
     /// Sets the scissor region.
@@ -569,7 +653,7 @@ impl<'a> TrackedRenderPass<'a> {
         if self.state.is_scissor_rect_set(x, y, width, height) {
             return;
         }
-        self.pass.set_scissor_rect(x, y, width, height);
+        self.unlisted().set_scissor_rect(x, y, width, height);
         self.state.set_scissor_rect(x, y, width, height);
     }
 
@@ -579,7 +663,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
         #[cfg(feature = "detailed_trace")]
         trace!("set immediates offset: {} data.len: {}", offset, data.len());
-        self.pass.set_immediates(offset, data);
+        self.unlisted().set_immediates(offset, data);
     }
 
     /// Set the rendering viewport.
@@ -604,8 +688,10 @@ impl<'a> TrackedRenderPass<'a> {
             min_depth,
             max_depth
         );
-        self.pass
-            .set_viewport(x, y, width, height, min_depth, max_depth);
+        self.list(|| PassCommand::Viewport([x, y, width, height, min_depth, max_depth]));
+        if let Some(pass) = &mut self.pass {
+            pass.set_viewport(x, y, width, height, min_depth, max_depth);
+        }
     }
 
     /// Set the rendering viewport to the given camera [`Viewport`].
@@ -628,7 +714,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn insert_debug_marker(&mut self, label: &str) {
         #[cfg(feature = "detailed_trace")]
         trace!("insert debug marker: {}", label);
-        self.pass.insert_debug_marker(label);
+        self.unlisted().insert_debug_marker(label);
     }
 
     /// Start a new debug group.
@@ -654,7 +740,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn push_debug_group(&mut self, label: &str) {
         #[cfg(feature = "detailed_trace")]
         trace!("push_debug_group marker: {}", label);
-        self.pass.push_debug_group(label);
+        self.unlisted().push_debug_group(label);
     }
 
     /// End the current debug group.
@@ -672,7 +758,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn pop_debug_group(&mut self) {
         #[cfg(feature = "detailed_trace")]
         trace!("pop_debug_group");
-        self.pass.pop_debug_group();
+        self.unlisted().pop_debug_group();
     }
 
     /// Sets the blend color as used by some of the blending modes.
@@ -681,23 +767,24 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn set_blend_constant(&mut self, color: LinearRgba) {
         #[cfg(feature = "detailed_trace")]
         trace!("set blend constant: {:?}", color);
-        self.pass.set_blend_constant(wgpu::Color::from(color));
+        self.unlisted().set_blend_constant(wgpu::Color::from(color));
     }
 }
 
 impl WriteTimestamp for TrackedRenderPass<'_> {
     fn write_timestamp(&mut self, query_set: &QuerySet, index: u32) {
-        self.pass.write_timestamp(query_set, index);
+        self.unlisted().write_timestamp(query_set, index);
     }
 }
 
 impl WritePipelineStatistics for TrackedRenderPass<'_> {
     fn begin_pipeline_statistics_query(&mut self, query_set: &QuerySet, index: u32) {
-        self.pass.begin_pipeline_statistics_query(query_set, index);
+        self.unlisted()
+            .begin_pipeline_statistics_query(query_set, index);
     }
 
     fn end_pipeline_statistics_query(&mut self) {
-        self.pass.end_pipeline_statistics_query();
+        self.unlisted().end_pipeline_statistics_query();
     }
 }
 

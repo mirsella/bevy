@@ -1,6 +1,7 @@
 use core::{hash::Hash, ops::Range};
 
 use crate::clipping::clip_polygon;
+use crate::kept::AddListableDraw;
 use crate::*;
 use bevy_asset::*;
 use bevy_color::{ColorToComponents, LinearRgba};
@@ -44,7 +45,7 @@ impl Plugin for UiTextureSlicerPlugin {
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
-                .add_render_command::<TransparentUi, DrawUiTextureSlices>()
+                .add_listable_draw::<DrawUiTextureSlices>()
                 .init_resource::<ExtractedUiTextureSlices>()
                 .init_gpu_resource::<UiTextureSliceMeta>()
                 .init_gpu_resource::<UiTextureSliceImageBindGroups>()
@@ -130,7 +131,9 @@ pub struct UiTextureSliceMeta {
     vertices: RawBufferVec<UiTextureSliceVertex>,
     cpu_vertices: RawBufferVec<CpuSliceVertex>,
     indices: RawBufferVec<u32>,
-    view_bind_group: Option<BindGroup>,
+    /// Of the three buffers above.
+    uploaded: [Uploaded; 3],
+    view_bind_group: KeptBindGroup,
 }
 
 impl Default for UiTextureSliceMeta {
@@ -139,7 +142,8 @@ impl Default for UiTextureSliceMeta {
             vertices: RawBufferVec::new(BufferUsages::VERTEX),
             cpu_vertices: RawBufferVec::new(BufferUsages::VERTEX),
             indices: RawBufferVec::new(BufferUsages::INDEX),
-            view_bind_group: None,
+            uploaded: Default::default(),
+            view_bind_group: KeptBindGroup::default(),
         }
     }
 }
@@ -469,6 +473,7 @@ pub fn prepare_ui_slices(
     gpu_images: Res<RenderAssets<GpuImage>>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
     events: Res<SpriteAssetEvents>,
+    layers: Res<UiLayers>,
     mut previous_len: Local<usize>,
 ) {
     // If an image has changed, the GpuImage has (probably) changed
@@ -490,11 +495,15 @@ pub fn prepare_ui_slices(
         ui_meta.vertices.clear();
         ui_meta.cpu_vertices.clear();
         ui_meta.indices.clear();
-        ui_meta.view_bind_group = Some(render_device.create_bind_group(
-            "ui_texture_slice_view_bind_group",
-            &pipeline_cache.get_bind_group_layout(&texture_slicer_pipeline.view_layout),
-            &BindGroupEntries::single(view_binding),
-        ));
+        ui_meta
+            .view_bind_group
+            .update(&layers, [view_uniforms.uniforms.buffer()], || {
+                render_device.create_bind_group(
+                    "ui_texture_slice_view_bind_group",
+                    &pipeline_cache.get_bind_group_layout(&texture_slicer_pipeline.view_layout),
+                    &BindGroupEntries::single(view_binding),
+                )
+            });
 
         for ui_phase in phases.values_mut() {
             let mut first = None;
@@ -588,11 +597,16 @@ pub fn prepare_ui_slices(
                 );
             }
         }
-        ui_meta.vertices.write_buffer(&render_device, &render_queue);
-        ui_meta
-            .cpu_vertices
-            .write_buffer(&render_device, &render_queue);
-        ui_meta.indices.write_buffer(&render_device, &render_queue);
+        let UiTextureSliceMeta {
+            vertices,
+            cpu_vertices,
+            indices,
+            uploaded: [corners, cpu_corners, order],
+            ..
+        } = &mut *ui_meta;
+        layers.upload(corners, vertices, &render_device, &render_queue);
+        layers.upload(cpu_corners, cpu_vertices, &render_device, &render_queue);
+        layers.upload(order, indices, &render_device, &render_queue);
         *previous_len = batches.len();
         commands.try_insert_batch(batches);
     }

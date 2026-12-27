@@ -418,7 +418,7 @@ struct Square {
 }
 
 /// A device of `wgpu`'s noop backend, which validates its use but draws nothing.
-fn noop_device() -> (wgpu::Adapter, RenderDevice, RenderQueue) {
+pub(crate) fn noop_device() -> (wgpu::Adapter, RenderDevice, RenderQueue) {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::NOOP,
         backend_options: wgpu::BackendOptions {
@@ -429,11 +429,9 @@ fn noop_device() -> (wgpu::Adapter, RenderDevice, RenderQueue) {
     });
     let adapter = bevy_tasks::block_on(instance.request_adapter(&Default::default()))
         .expect("the noop backend always has an adapter");
-    let (device, queue) = bevy_tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_limits: adapter.limits(),
-        ..Default::default()
-    }))
-    .expect("the noop backend always has a device");
+    // The adapter's own limits would let one tracked pass or one buffer take all memory.
+    let (device, queue) = bevy_tasks::block_on(adapter.request_device(&Default::default()))
+        .expect("the noop backend always has a device");
     (adapter, RenderDevice::from(device), RenderQueue::new(queue))
 }
 

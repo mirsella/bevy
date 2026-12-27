@@ -295,6 +295,8 @@ pub struct TextGroupCache {
     atlas: Atlas,
     /// The atlas format of groups with colors above 1.
     hdr_format: TextureFormat,
+    /// Pages that change this frame.
+    redrawn: Vec<AssetId<Image>>,
     stats: TextGroupStats,
     style_checks: usize,
     style_check_time: Option<Duration>,
@@ -321,6 +323,7 @@ impl TextGroupCache {
                 page_size,
             },
             hdr_format: TextureFormat::Rgba16Float,
+            redrawn: Vec::new(),
             stats: Default::default(),
             style_checks: 0,
             style_check_time: None,
@@ -334,6 +337,11 @@ impl TextGroupCache {
 
     pub fn stats(&self) -> TextGroupStats {
         self.stats
+    }
+
+    /// The atlas pages that text is drawn into in the prepared frame.
+    pub fn redrawn_pages(&self) -> impl Iterator<Item = AssetId<Image>> + '_ {
+        self.redrawn.iter().copied()
     }
 
     /// Keep an existing group through a fully transparent frame, without building
@@ -828,7 +836,9 @@ fn prepare_groups(
         style_checks,
         style_check_time,
         hdr_format: _,
+        redrawn,
     } = &mut *cache;
+    redrawn.clear();
     groups.retain(|_, group| {
         if group.used {
             group.used = false;
@@ -1055,6 +1065,7 @@ fn prepare_groups(
             batches: batch_start..batches.len(),
         });
     }
+    redrawn.extend(draws.iter().map(|page| page.image));
     stats.uploaded_quads = instances.len();
     instances.write_buffer(&device, &queue);
 }

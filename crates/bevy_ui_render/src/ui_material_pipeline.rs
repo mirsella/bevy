@@ -1,4 +1,5 @@
 use crate::clipping::clip_polygon;
+use crate::kept::AddListableDraw;
 use crate::ui_material::{MaterialNode, UiMaterial, UiMaterialKey};
 use crate::*;
 use bevy_asset::*;
@@ -63,7 +64,7 @@ where
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
-                .add_render_command::<TransparentUi, DrawUiMaterial<M>>()
+                .add_listable_draw::<DrawUiMaterial<M>>()
                 .init_resource::<ExtractedUiMaterialNodes<M>>()
                 .init_gpu_resource::<UiMaterialMeta<M>>()
                 .init_gpu_resource::<SpecializedRenderPipelines<UiMaterialPipeline<M>>>()
@@ -99,7 +100,8 @@ impl RenderAssetDependency for UiMaterialDependencies {
 #[derive(Resource)]
 pub struct UiMaterialMeta<M: UiMaterial> {
     vertices: RawBufferVec<UiMaterialVertex>,
-    pub(crate) view_bind_group: Option<BindGroup>,
+    uploaded: Uploaded,
+    pub(crate) view_bind_group: KeptBindGroup,
     marker: PhantomData<M>,
 }
 
@@ -107,7 +109,8 @@ impl<M: UiMaterial> Default for UiMaterialMeta<M> {
     fn default() -> Self {
         Self {
             vertices: RawBufferVec::new(BufferUsages::VERTEX),
-            view_bind_group: Default::default(),
+            uploaded: Uploaded::default(),
+            view_bind_group: KeptBindGroup::default(),
             marker: PhantomData,
         }
     }
@@ -278,6 +281,9 @@ impl<P: PhaseItem, M: UiMaterial, const I: usize> RenderCommand<P>
         let Some(material) = materials.into_inner().get(material_handle.material) else {
             return RenderCommandResult::Skip;
         };
+        if material.animated {
+            pass.mark_unrepeatable();
+        }
         pass.set_bind_group(I, &material.bind_group, &[]);
         RenderCommandResult::Success
     }
@@ -415,6 +421,7 @@ pub fn prepare_uimaterial_nodes<M: UiMaterial>(
     globals_buffer: Res<GlobalsBuffer>,
     ui_material_pipeline: Res<UiMaterialPipeline<M>>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
+    layers: Res<UiLayers>,
     mut previous_len: Local<usize>,
 ) {
     // Most material types have no visible nodes on a given frame. Skip the bind
@@ -429,11 +436,20 @@ pub fn prepare_uimaterial_nodes<M: UiMaterial>(
         let mut batches: Vec<(Entity, UiMaterialBatch<M>)> = Vec::with_capacity(*previous_len);
 
         ui_meta.vertices.clear();
-        ui_meta.view_bind_group = Some(render_device.create_bind_group(
-            "ui_material_view_bind_group",
-            &pipeline_cache.get_bind_group_layout(&ui_material_pipeline.view_layout),
-            &BindGroupEntries::sequential((view_binding, globals_binding)),
-        ));
+        ui_meta.view_bind_group.update(
+            &layers,
+            [
+                view_uniforms.uniforms.buffer(),
+                globals_buffer.buffer.buffer(),
+            ],
+            || {
+                render_device.create_bind_group(
+                    "ui_material_view_bind_group",
+                    &pipeline_cache.get_bind_group_layout(&ui_material_pipeline.view_layout),
+                    &BindGroupEntries::sequential((view_binding, globals_binding)),
+                )
+            },
+        );
         let mut index = 0;
 
         for ui_phase in phases.values_mut() {
@@ -531,7 +547,10 @@ pub fn prepare_uimaterial_nodes<M: UiMaterial>(
                 }
             }
         }
-        ui_meta.vertices.write_buffer(&render_device, &render_queue);
+        let UiMaterialMeta {
+            vertices, uploaded, ..
+        } = &mut *ui_meta;
+        layers.upload(uploaded, vertices, &render_device, &render_queue);
         *previous_len = batches.len();
         commands.try_insert_batch(batches);
     }
@@ -542,6 +561,8 @@ pub struct PreparedUiMaterial<T: UiMaterial> {
     pub bindings: BindingResources,
     pub bind_group: BindGroup,
     pub key: T::Data,
+    /// See [`UiMaterial::is_animated`].
+    pub animated: bool,
 }
 
 impl<M: UiMaterial> RenderAsset for PreparedUiMaterial<M> {
@@ -563,6 +584,7 @@ impl<M: UiMaterial> RenderAsset for PreparedUiMaterial<M> {
         _: Option<&Self>,
     ) -> Result<Self, PrepareAssetError<Self::SourceAsset>> {
         let bind_group_data = material.bind_group_data();
+        let animated = material.is_animated();
         match material.as_bind_group(
             &pipeline.ui_layout.clone(),
             render_device,
@@ -573,6 +595,7 @@ impl<M: UiMaterial> RenderAsset for PreparedUiMaterial<M> {
                 bindings: prepared.bindings,
                 bind_group: prepared.bind_group,
                 key: bind_group_data,
+                animated,
             }),
             Err(AsBindGroupError::RetryNextUpdate) => {
                 Err(PrepareAssetError::RetryNextUpdate(material))

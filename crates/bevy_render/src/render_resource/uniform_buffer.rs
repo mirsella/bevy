@@ -232,6 +232,12 @@ impl<T: ShaderType + WriteInto> DynamicUniformBuffer<T> {
         self.scratch.write(value).unwrap() as u32
     }
 
+    /// What was [pushed](Self::push), as [`write_buffer`](Self::write_buffer) writes it.
+    #[inline]
+    pub fn data(&self) -> &[u8] {
+        self.scratch.as_ref()
+    }
+
     pub fn set_label(&mut self, label: Option<&str>) {
         let label = label.map(str::to_string);
 

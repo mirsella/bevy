@@ -5,6 +5,7 @@ use crate::{
         extract_shadows, prepare_shadows, BoxShadowPipeline, BoxShadowPlugin, BoxShadowVertex,
         DrawBoxShadows, ExtractedBoxShadows,
     },
+    kept::AddListableDraw,
     pictures::{
         add_picture_pass, Attributes, Footprint, Node, PictureParams, Retained, SetPicture,
     },
@@ -16,7 +17,7 @@ use bevy_color::ColorToComponents;
 use bevy_ecs::prelude::*;
 use bevy_render::{
     gles2::on_gles2,
-    render_phase::{AddRenderCommand, SetItemPipeline, ViewSortedRenderPhases},
+    render_phase::{SetItemPipeline, ViewSortedRenderPhases},
     render_resource::PipelineCache,
     renderer::{RenderContext, RenderDevice, RenderQueue},
     view::ViewUniformOffset,
@@ -37,7 +38,7 @@ impl Plugin for ShadowPicturesPlugin {
         };
         render_app
             .init_gpu_resource::<Retained<BoxShadowPlugin>>()
-            .add_render_command::<TransparentUi, DrawShadowPicture>()
+            .add_listable_draw::<DrawShadowPicture>()
             .add_systems(
                 ExtractSchedule,
                 remember_shadows.after(extract_shadows).run_if(on_gles2),
