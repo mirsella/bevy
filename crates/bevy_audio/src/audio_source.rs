@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 use bevy_asset::{io::Reader, Asset, AssetLoader, LoadContext};
 use bevy_reflect::TypePath;
-use std::io::Cursor;
+use std::{io::Cursor, thread::JoinHandle};
 #[cfg(all(feature = "vorbis", feature = "wav", not(target_arch = "wasm32")))]
 use {
     alloc::collections::VecDeque,
@@ -9,6 +9,9 @@ use {
     bevy_ecs::prelude::*,
     bevy_tasks::{futures::check_ready, AsyncComputeTaskPool, Task},
 };
+
+/// Larger files are music, which plays rarely and would take several megabytes decoded.
+const MAX_SHORT_CLIP: usize = 128 * 1024;
 
 /// A source of audio data
 #[derive(Asset, Debug, Clone, TypePath)]
@@ -96,9 +99,6 @@ pub(crate) fn decode_short_clips(
     mut running: Local<Option<(AssetId<AudioSource>, Task<Option<Arc<[u8]>>>)>>,
     mut sources: ResMut<Assets<AudioSource>>,
 ) {
-    /// Larger files are music, which plays rarely and would take several megabytes.
-    const MAX_ENCODED: usize = 128 * 1024;
-
     waiting.extend(events.read().filter_map(|event| match event {
         AssetEvent::Added { id } => Some(*id),
         _ => None,
@@ -114,7 +114,7 @@ pub(crate) fn decode_short_clips(
     }
     while let Some(id) = waiting.pop_front() {
         if let Some(source) = sources.get(id)
-            && source.bytes.len() <= MAX_ENCODED
+            && source.bytes.len() <= MAX_SHORT_CLIP
         {
             let source = source.clone();
             let task = AsyncComputeTaskPool::get().spawn(async move { vorbis_to_wav(source) });
@@ -178,6 +178,14 @@ pub trait Decodable: Send + Sync + 'static {
         rodio::Source::repeat_infinite(self.decoder())
     }
 
+    /// Builds [`Self::looped_decoder`] on a thread of its own, for a file that takes long enough to
+    /// open to hold up a frame. The sound starts in the first frame after that.
+    ///
+    /// The default builds it as the sound starts.
+    fn open_looped(&self) -> Option<JoinHandle<Box<dyn rodio::Source + Send>>> {
+        None
+    }
+
     /// The encoded file, if any. On the web, the browser decodes and plays it instead of
     /// [`Self::decoder`].
     fn encoded(&self) -> Option<&[u8]> {
@@ -204,6 +212,15 @@ impl Decodable for AudioSource {
             .with_data(Cursor::new(self.clone()))
             .build_looped()
             .unwrap()
+    }
+
+    fn open_looped(&self) -> Option<JoinHandle<Box<dyn rodio::Source + Send>>> {
+        // The task pools can be busy for longer than a late start goes unheard. The web has no threads.
+        let on_thread = cfg!(not(target_arch = "wasm32")) && self.bytes.len() > MAX_SHORT_CLIP;
+        on_thread.then(|| {
+            let source = self.clone();
+            std::thread::spawn(move || Box::new(source.looped_decoder()) as _)
+        })
     }
 
     fn encoded(&self) -> Option<&[u8]> {
