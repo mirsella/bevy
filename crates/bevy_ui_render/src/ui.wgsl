@@ -242,8 +242,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // Same sampling, gamma and edge coverage as a zero-radius, zero-border
     // textured node, without compiling the text/outline/rounded-shape branches.
     let color = in.color * textureSample(sprite_texture, sprite_sampler, in.uv);
-    let q = abs(in.point) - 0.5 * in.size;
-    let distance = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0);
+    // The quad ends at the shape, so no pixel lies beyond a corner.
+    let edges = abs(in.point) - 0.5 * in.size;
+    let distance = max(edges.x, edges.y);
 #ifdef ANTI_ALIAS
     let coverage = antialias(distance);
 #else
