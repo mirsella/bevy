@@ -5,7 +5,7 @@ use crate::{
     resource::Resource,
     world::{unsafe_world_cell::UnsafeWorldCell, World},
 };
-use bevy_ptr::Ptr;
+use bevy_ptr::{Ptr, UnsafeCellDeref};
 
 use super::error::ResourceFetchError;
 
@@ -185,6 +185,21 @@ impl<'w, 's> FilteredResources<'w, 's> {
         // SAFETY: We have read access to this resource
         unsafe { self.world.get_resource_by_id(component_id) }
             .ok_or(ResourceFetchError::DoesNotExist(component_id))
+    }
+
+    /// Returns `true` if the resource with the given [`ComponentId`] was added or changed since the system last ran.
+    ///
+    /// Reads nothing but the change tick, so a system that goes through many resources to find the few that changed should ask this first.
+    pub fn is_changed_by_id(&self, component_id: ComponentId) -> Result<bool, ResourceFetchError> {
+        if !self.access.has_read(component_id) {
+            return Err(ResourceFetchError::NoResourceAccess(component_id));
+        }
+        // SAFETY: We have read access to this resource
+        let (_, ticks) = unsafe { self.world.get_resource_with_ticks(component_id) }
+            .ok_or(ResourceFetchError::DoesNotExist(component_id))?;
+        // SAFETY: We have read access to the resource, so nothing writes its ticks.
+        let changed = unsafe { ticks.changed.read() };
+        Ok(changed.is_newer_than(self.last_run, self.this_run))
     }
 }
 
@@ -430,6 +445,12 @@ impl<'w, 's> FilteredResourcesMut<'w, 's> {
         self.as_readonly().get_by_id(component_id)
     }
 
+    /// Returns `true` if the resource with the given [`ComponentId`] was added or changed since the system last ran.
+    /// See [`FilteredResources::is_changed_by_id`].
+    pub fn is_changed_by_id(&self, component_id: ComponentId) -> Result<bool, ResourceFetchError> {
+        self.as_readonly().is_changed_by_id(component_id)
+    }
+
     /// Gets a mutable reference to the resource of the given type if it exists and the `FilteredResources` has access to it.
     pub fn get_mut<R: Resource>(&mut self) -> Result<Mut<'_, R>, ResourceFetchError> {
         // SAFETY: We have exclusive access to the resources in `access` for `'_`, and we shorten the returned lifetime to that.
@@ -641,5 +662,64 @@ impl<'w> FilteredResourcesMutBuilder<'w> {
     /// Create an [`Access`] that represents the accesses of the builder.
     pub fn build(self) -> Access {
         self.access
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        prelude::*,
+        system::{FilteredResourcesMutParamBuilder, RunSystemOnce},
+    };
+
+    #[derive(Resource)]
+    struct Seen(u32);
+    #[derive(Resource)]
+    struct Hidden;
+
+    #[test]
+    fn a_resource_is_changed_for_the_first_run_after_each_write() {
+        let mut world = World::new();
+        world.insert_resource(Seen(0));
+        let seen = world.component_id::<Seen>().unwrap();
+        let mut system = (FilteredResourcesMutParamBuilder::new(|builder| {
+            builder.add_write_by_id(seen);
+        }),)
+            .build_state(&mut world)
+            .build_system(move |resources: FilteredResourcesMut| {
+                resources.is_changed_by_id(seen).unwrap()
+            });
+        system.initialize(&mut world);
+        assert!(system.run((), &mut world).unwrap(), "inserted");
+        assert!(!system.run((), &mut world).unwrap());
+        world.resource_mut::<Seen>().0 += 1;
+        assert!(system.run((), &mut world).unwrap(), "written");
+        assert!(!system.run((), &mut world).unwrap());
+    }
+
+    #[test]
+    fn asking_for_a_missing_or_forbidden_resource_is_an_error() {
+        let mut world = World::new();
+        world.insert_resource(Hidden);
+        let hidden = world.component_id::<Hidden>().unwrap();
+        let missing = world.register_component::<Seen>();
+        let system = (FilteredResourcesMutParamBuilder::new(|builder| {
+            builder.add_read_by_id(missing);
+        }),)
+            .build_state(&mut world)
+            .build_system(move |resources: FilteredResourcesMut| {
+                (
+                    resources.is_changed_by_id(hidden),
+                    resources.is_changed_by_id(missing),
+                )
+            });
+        assert_eq!(
+            world.run_system_once(system).unwrap(),
+            (
+                Err(ResourceFetchError::NoResourceAccess(hidden)),
+                Err(ResourceFetchError::DoesNotExist(missing)),
+            )
+        );
     }
 }
