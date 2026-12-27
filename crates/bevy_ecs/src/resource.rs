@@ -3,7 +3,7 @@
 use log::warn;
 
 use crate::{
-    component::{Component, ComponentId},
+    component::{Component, ComponentId, RequiredComponentsRegistrator},
     entity::Entity,
     lifecycle::HookContext,
     storage::SparseArray,
@@ -142,6 +142,17 @@ impl IsResource {
     /// Creates a new instance with the given `component_id`
     pub fn new(component_id: ComponentId) -> Self {
         Self(component_id)
+    }
+
+    /// Requires [`IsResource`] for the resource component with the given `component_id`.
+    ///
+    /// The [`Resource`] derive calls this from [`Component::register_required_components`]. It is not generic,
+    /// so its code exists once instead of once per resource.
+    pub fn register_required_for(
+        component_id: ComponentId,
+        required_components: &mut RequiredComponentsRegistrator,
+    ) {
+        required_components.register_required::<Self>(move || Self::new(component_id));
     }
 
     /// The [`ComponentId`] of the resource component (the _actual_ resource value component, not the [`IsResource`] component).
