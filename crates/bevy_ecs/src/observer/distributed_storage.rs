@@ -461,39 +461,59 @@ fn hook_on_add<E: Event, B: Bundle, S: ObserverSystem<E, B>>(
         let event_key = world.register_event_key::<E>();
         let components = B::component_ids(&mut world.components_registrator());
 
-        let system_ptr: *mut dyn ObserverSystem<E, B> = {
-            let Some(mut observer) = world.get_mut::<Observer>(entity) else {
-                return;
-            };
-            observer.descriptor.event_keys.push(event_key);
-            observer.descriptor.components.extend(components);
-
-            let system: &mut dyn Any = observer.system.as_mut();
-            core::ptr::from_mut(system.downcast_mut::<S>().unwrap())
-        };
-
-        // SAFETY: World reference is exclusive and initialize does not touch system, so references do not alias
-        unsafe {
-            (*system_ptr).initialize(world);
-        }
-
-        let mut conditions = {
-            let Some(mut observer) = world.get_mut::<Observer>(entity) else {
-                return;
-            };
-            core::mem::take(&mut observer.conditions)
-        };
-
-        for condition in &mut conditions {
-            condition.initialize(world);
-        }
-
-        if let Some(mut observer) = world.get_mut::<Observer>(entity) {
-            observer.conditions = conditions;
-        }
-
-        world.register_observer(entity);
+        init_observer(
+            world,
+            entity,
+            event_key,
+            components.collect(),
+            |system, world| {
+                system.downcast_mut::<S>().unwrap().initialize(world);
+            },
+        );
     });
+}
+
+/// The part of [`hook_on_add`] that is the same for every observer and compiled only once.
+/// `initialize` has to initialize the observer's system.
+fn init_observer(
+    world: &mut World,
+    entity: Entity,
+    event_key: EventKey,
+    components: Vec<ComponentId>,
+    initialize: fn(&mut dyn Any, &mut World),
+) {
+    let system_ptr: *mut dyn Any = {
+        let Some(mut observer) = world.get_mut::<Observer>(entity) else {
+            return;
+        };
+        observer.descriptor.event_keys.push(event_key);
+        observer.descriptor.components.extend(components);
+
+        let system: &mut dyn Any = observer.system.as_mut();
+        system
+    };
+
+    // SAFETY: World reference is exclusive and initialize does not touch system, so references do not alias
+    unsafe {
+        initialize(&mut *system_ptr, world);
+    }
+
+    let mut conditions = {
+        let Some(mut observer) = world.get_mut::<Observer>(entity) else {
+            return;
+        };
+        core::mem::take(&mut observer.conditions)
+    };
+
+    for condition in &mut conditions {
+        condition.initialize(world);
+    }
+
+    if let Some(mut observer) = world.get_mut::<Observer>(entity) {
+        observer.conditions = conditions;
+    }
+
+    world.register_observer(entity);
 }
 
 /// Tracks a list of entity observers for the [`Entity`] [`ObservedBy`] is added to.

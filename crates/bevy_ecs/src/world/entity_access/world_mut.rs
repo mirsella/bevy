@@ -1,7 +1,8 @@
 use crate::{
     archetype::Archetype,
     bundle::{
-        Bundle, BundleFromComponents, BundleInserter, BundleRemover, DynamicBundle, InsertMode,
+        Bundle, BundleFromComponents, BundleId, BundleInserter, BundleRemover, DynamicBundle,
+        InsertMode,
     },
     change_detection::{ComponentTicks, MaybeLocation, MutUntyped, Tick},
     component::{Component, ComponentId, Components, Mutable, StorageType},
@@ -15,7 +16,7 @@ use crate::{
     },
     relationship::RelationshipHookMode,
     resource::{Resource, ResourceEntities},
-    storage::{SparseSets, Table},
+    storage::{SparseSets, Table, TableRow},
     template::{SceneEntityReferences, Template, TemplateContext},
     world::{
         error::EntityComponentError, unsafe_world_cell::UnsafeEntityCell, ComponentEntry,
@@ -1244,45 +1245,68 @@ impl<'w> EntityWorldMut<'w> {
     #[must_use]
     #[track_caller]
     pub fn take<T: Bundle + BundleFromComponents>(&mut self) -> Option<T> {
-        let location = self.location();
+        let table_row = self.location().table_row;
         let entity = self.entity;
+        let bundle_id = self.world.register_bundle_info::<T>();
 
-        let mut remover =
-            // SAFETY: The archetype id must be valid since this entity is in it.
-            unsafe { BundleRemover::new::<T>(self.world, location.archetype_id, true) }?;
+        let mut result = None;
+        // SAFETY: The bundle was just registered, and `T::from_components` takes each of its components
+        // once, in the order of the bundle. All of them exist on the entity, at `table_row` of its table.
+        unsafe {
+            self.take_by_id(
+                bundle_id,
+                MaybeLocation::caller(),
+                &mut |sets, table, components, bundle_components| {
+                    let mut bundle_components = bundle_components.iter().copied();
+                    result = Some(T::from_components(
+                        &mut (sets, table),
+                        &mut |(sets, table)| {
+                            take_component(
+                                sets,
+                                table.as_deref_mut(),
+                                components,
+                                bundle_components.next().unwrap(),
+                                entity,
+                                table_row,
+                            )
+                        },
+                    ));
+                },
+            );
+        }
+        result
+    }
+
+    /// The part of [`take`](Self::take) that is the same for every bundle and compiled only once.
+    /// Calls `take` and moves the entity if it has every component in the bundle.
+    ///
+    /// # Safety
+    /// - `bundle_id` must correspond to an existing bundle in the world.
+    /// - `take` must take ownership of every component it is given.
+    unsafe fn take_by_id(
+        &mut self,
+        bundle_id: BundleId,
+        caller: MaybeLocation,
+        take: &mut dyn FnMut(&mut SparseSets, Option<&mut Table>, &Components, &[ComponentId]),
+    ) {
+        let location = self.location();
+        let Some(mut remover) =
+            // SAFETY: The archetype id must be valid since this entity is in it, and the caller ensures the bundle is.
+            (unsafe { BundleRemover::new_with_id(self.world, location.archetype_id, bundle_id, true) })
+        else {
+            return;
+        };
         // SAFETY:
         // - The passed location has the same archetype as the remover, since they came from the same location.
         // - `location` was obtained from a valid `Self`.
-        let (new_location, result) = unsafe {
+        let (new_location, ()) = unsafe {
             remover.remove(
-                entity,
+                self.entity,
                 location,
-                MaybeLocation::caller(),
+                caller,
                 |sets, table, components, bundle_components| {
-                    let mut bundle_components = bundle_components.iter().copied();
-                    (
-                        false,
-                        T::from_components(&mut (sets, table), &mut |(sets, table)| {
-                            let component_id = bundle_components.next().unwrap();
-                            // SAFETY: the component existed to be removed, so its id must be valid.
-                            let component_info = components.get_info_unchecked(component_id);
-                            match component_info.storage_type() {
-                                StorageType::Table => {
-                                    table
-                                        .as_mut()
-                                        // SAFETY: The table must be valid if the component is in it.
-                                        .debug_checked_unwrap()
-                                        // SAFETY: The remover is cleaning this up.
-                                        .take_component(component_id, location.table_row)
-                                }
-                                StorageType::SparseSet => sets
-                                    .get_mut(component_id)
-                                    .unwrap()
-                                    .remove_and_forget(entity)
-                                    .unwrap(),
-                            }
-                        }),
-                    )
+                    take(sets, table, components, bundle_components);
+                    (false, ())
                 },
             )
         };
@@ -1290,7 +1314,6 @@ impl<'w> EntityWorldMut<'w> {
 
         self.world.flush();
         self.update_location();
-        Some(result)
     }
 
     /// Removes any components in the [`Bundle`] from the entity.
@@ -2344,6 +2367,36 @@ impl<'a> From<&'a mut EntityWorldMut<'_>> for FilteredEntityMut<'a, 'static> {
     #[inline]
     fn from(entity: &'a mut EntityWorldMut<'_>) -> Self {
         entity.as_mutable().into_filtered()
+    }
+}
+
+/// Takes a component out of its storage for [`EntityWorldMut::take`], without cleaning up its row.
+///
+/// # Safety
+/// - `entity` must have the component. If it is stored in a table, `table` and `table_row` must be the entity's.
+/// - The caller must take ownership of the component and remove `table_row` from the table afterwards.
+unsafe fn take_component<'a>(
+    sets: &'a mut SparseSets,
+    table: Option<&'a mut Table>,
+    components: &Components,
+    component_id: ComponentId,
+    entity: Entity,
+    table_row: TableRow,
+) -> OwningPtr<'a> {
+    // SAFETY: the component exists, so its id must be valid.
+    let component_info = unsafe { components.get_info_unchecked(component_id) };
+    match component_info.storage_type() {
+        // SAFETY: Upheld by the caller.
+        StorageType::Table => unsafe {
+            table
+                .debug_checked_unwrap()
+                .take_component(component_id, table_row)
+        },
+        StorageType::SparseSet => sets
+            .get_mut(component_id)
+            .unwrap()
+            .remove_and_forget(entity)
+            .unwrap(),
     }
 }
 
