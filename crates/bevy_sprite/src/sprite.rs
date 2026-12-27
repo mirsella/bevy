@@ -80,6 +80,9 @@ impl Sprite {
     /// from in this sprite. `point_relative_to_sprite` must be in the sprite's
     /// local frame. Returns an Ok if the point is inside the bounds of the
     /// sprite (not just the image), and returns an Err otherwise.
+    ///
+    /// The empty border of a trimmed atlas picture is inside these bounds, but
+    /// the atlas has other pictures there: see [`TextureAtlasLayout::trim`].
     pub fn compute_pixel_space_point(
         &self,
         point_relative_to_sprite: Vec2,
@@ -92,22 +95,18 @@ impl Sprite {
             .map(Image::size)
             .unwrap_or(UVec2::ONE);
 
-        let atlas_rect = self
+        let texture_rect = self
             .texture_atlas
             .as_ref()
-            .and_then(|s| s.texture_rect(texture_atlases))
-            .map(|r| r.as_rect());
-        let texture_rect = match (atlas_rect, self.rect) {
-            (None, None) => Rect::new(0.0, 0.0, image_size.x as f32, image_size.y as f32),
-            (None, Some(sprite_rect)) => sprite_rect,
-            (Some(atlas_rect), None) => atlas_rect,
-            (Some(atlas_rect), Some(mut sprite_rect)) => {
-                // Make the sprite rect relative to the atlas rect.
-                sprite_rect.min += atlas_rect.min;
-                sprite_rect.max += atlas_rect.min;
-                sprite_rect
-            }
-        };
+            .and_then(|atlas| atlas.region(texture_atlases, self.rect))
+            .map(|region| region.whole_texture())
+            .or(self.rect)
+            .unwrap_or(Rect::new(
+                0.0,
+                0.0,
+                image_size.x as f32,
+                image_size.y as f32,
+            ));
 
         let sprite_size = self.custom_size.unwrap_or_else(|| texture_rect.size());
         let sprite_center = -anchor.as_vec() * sprite_size;
@@ -296,7 +295,7 @@ mod tests {
     use bevy_asset::{Assets, RenderAssetUsages};
     use bevy_color::Color;
     use bevy_image::{Image, ToExtents};
-    use bevy_image::{TextureAtlas, TextureAtlasLayout};
+    use bevy_image::{TextureAtlas, TextureAtlasLayout, TextureAtlasTrim};
     use bevy_math::{Rect, URect, UVec2, Vec2};
     use wgpu_types::{TextureDimension, TextureFormat};
 
@@ -494,6 +493,7 @@ mod tests {
         let texture_atlas = texture_atlas_assets.add(TextureAtlasLayout {
             size: UVec2::new(5, 10),
             textures: vec![URect::new(1, 1, 4, 4)],
+            trim: None,
         });
 
         let sprite = Sprite {
@@ -515,6 +515,27 @@ mod tests {
     }
 
     #[test]
+    fn a_trimmed_atlas_sprite_keeps_the_bounds_of_its_picture() {
+        let images = Assets::<Image>::default();
+        let mut layouts = Assets::<TextureAtlasLayout>::default();
+        let mut layout = TextureAtlasLayout::new_empty(UVec2::splat(16));
+        layout.add_texture(URect::new(8, 8, 10, 12));
+        layout.trim = Some(TextureAtlasTrim {
+            size: UVec2::new(6, 8),
+            offsets: vec![UVec2::new(1, 2)],
+        });
+        let sprite = Sprite {
+            texture_atlas: Some(layouts.add(layout).into()),
+            ..Default::default()
+        };
+        let compute =
+            |point| sprite.compute_pixel_space_point(point, Anchor::CENTER, &images, &layouts);
+        assert_eq!(compute(Vec2::new(-1.5, 1.5)), Ok(Vec2::new(8.5, 8.5)));
+        assert_eq!(compute(Vec2::new(-2.5, 3.5)), Ok(Vec2::new(7.5, 6.5)));
+        assert_eq!(compute(Vec2::new(-3.5, 1.5)), Err(Vec2::new(6.5, 8.5)));
+    }
+
+    #[test]
     fn compute_pixel_space_point_for_texture_atlas_sprite_with_rect() {
         let mut image_assets = Assets::<Image>::default();
         let mut texture_atlas_assets = Assets::<TextureAtlasLayout>::default();
@@ -523,6 +544,7 @@ mod tests {
         let texture_atlas = texture_atlas_assets.add(TextureAtlasLayout {
             size: UVec2::new(5, 10),
             textures: vec![URect::new(1, 1, 4, 4)],
+            trim: None,
         });
 
         let sprite = Sprite {

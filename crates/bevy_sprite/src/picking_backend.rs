@@ -243,6 +243,16 @@ fn sprite_picking(
                                     // This handle doesn't return a valid image, so returning false here would make picking "color sprites" impossible
                                     break 'valid_pixel true;
                                 };
+                                // The atlas has other pictures where this one's empty border was
+                                let region = sprite.texture_atlas.as_ref().and_then(|atlas| {
+                                    atlas.region(&texture_atlas_layout, sprite.rect)
+                                });
+                                if region.is_some_and(|region| {
+                                    region.is_trimmed()
+                                        && !region.texture.contains(cursor_pixel_space)
+                                }) {
+                                    break 'valid_pixel false;
+                                }
                                 // grab pixel and check alpha
                                 let color = match image.get_color_at(
                                     cursor_pixel_space.x as u32,

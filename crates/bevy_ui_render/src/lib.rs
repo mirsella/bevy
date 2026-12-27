@@ -48,6 +48,7 @@ use bevy_ui::{
     ComputedUiTargetCamera, Display, Node, OuterColor, Outline, ResolvedBorderRadius, TextGradient,
     UiGlobalTransform, VisualBox,
 };
+use bevy_utils::once;
 
 use bevy_app::prelude::*;
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetEvent, AssetId, Assets, Handle};
@@ -57,7 +58,7 @@ use bevy_core_pipeline::upscaling::{has_separate_output, upscaling};
 use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::IntoScheduleConfigs;
 use bevy_ecs::system::SystemParam;
-use bevy_image::{prelude::*, TRANSPARENT_IMAGE_HANDLE};
+use bevy_image::{prelude::*, AtlasRegion, TRANSPARENT_IMAGE_HANDLE};
 use bevy_math::{Affine2, FloatOrd, Mat4, Rect, UVec4, Vec2, Vec3};
 use bevy_render::{
     render_asset::RenderAssets,
@@ -652,7 +653,7 @@ pub fn extract_uinode_images(
             continue;
         };
 
-        let size = if matches!(image.image_mode, NodeImageMode::Auto) {
+        let mut size = if matches!(image.image_mode, NodeImageMode::Auto) {
             let source = image_size.size().as_vec2();
             if source.cmple(Vec2::ZERO).any() {
                 visual_box.size()
@@ -663,39 +664,42 @@ pub fn extract_uinode_images(
             visual_box.size()
         };
 
-        let image_transform =
-            Affine2::from(*transform) * Affine2::from_translation(visual_box.center());
+        let region = image
+            .texture_atlas
+            .as_ref()
+            .and_then(|atlas| atlas.region(&texture_atlases, image.rect));
+        let mut center = visual_box.center();
+        let mut border_radius = uinode.border_radius;
+        if let Some(region) = region.filter(AtlasRegion::is_trimmed) {
+            let (quad, offset) = region.quad(size, image.flip_x, image.flip_y);
+            if quad.cmpeq(Vec2::ZERO).any() {
+                continue;
+            }
+            if border_radius != ResolvedBorderRadius::ZERO {
+                once!(tracing::warn!(
+                    "Rounded corners do not cut trimmed atlas pictures"
+                ));
+                border_radius = ResolvedBorderRadius::ZERO;
+            }
+            size = quad;
+            center += offset;
+        }
+
+        let image_transform = Affine2::from(*transform) * Affine2::from_translation(center);
         if clipping::rect_is_clipped(clip, image_transform, size) {
             continue;
         }
 
-        let atlas_rect = image
-            .texture_atlas
-            .as_ref()
-            .and_then(|s| s.texture_rect(&texture_atlases))
-            .map(|r| r.as_rect());
-
-        let mut rect = match (atlas_rect, image.rect) {
-            (None, None) => Rect {
-                min: Vec2::ZERO,
-                max: size,
-            },
-            (None, Some(image_rect)) => image_rect,
-            (Some(atlas_rect), None) => atlas_rect,
-            (Some(atlas_rect), Some(mut image_rect)) => {
-                image_rect.min += atlas_rect.min;
-                image_rect.max += atlas_rect.min;
-                image_rect
+        let (rect, atlas_scaling) = match region.map(|region| region.texture).or(image.rect) {
+            Some(texture) => {
+                let scaling = size / texture.size();
+                let rect = Rect {
+                    min: texture.min * scaling,
+                    max: texture.max * scaling,
+                };
+                (rect, Some(scaling))
             }
-        };
-
-        let atlas_scaling = if atlas_rect.is_some() || image.rect.is_some() {
-            let atlas_scaling = size / rect.size();
-            rect.min *= atlas_scaling;
-            rect.max *= atlas_scaling;
-            Some(atlas_scaling)
-        } else {
-            None
+            None => (Rect::from_corners(Vec2::ZERO, size), None),
         };
 
         extracted_uinodes.uinodes.push(ExtractedUiNode {
@@ -712,7 +716,7 @@ pub fn extract_uinode_images(
                 flip_x: image.flip_x,
                 flip_y: image.flip_y,
                 border: BorderRect::ZERO,
-                border_radius: uinode.border_radius,
+                border_radius,
                 node_type: NodeType::Rect,
             },
             main_entity: entity.into(),
