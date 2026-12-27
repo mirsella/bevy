@@ -128,6 +128,13 @@ pub trait UiMaterial: AsBindGroup + Asset + Clone + Sized {
         true
     }
 
+    /// Whether this material shows anything at all in its present state. Nodes whose material does
+    /// not are left out of the frame, which spares their pixels, their draw and the change of
+    /// pipeline around it. The nodes keep their place in the layout and stay pickable.
+    fn is_visible(&self) -> bool {
+        true
+    }
+
     #[expect(
         unused_variables,
         reason = "The parameters here are intentionally unused by the default implementation; however, putting underscores here will result in the underscores being copied by rust-analyzer's tab completion."
