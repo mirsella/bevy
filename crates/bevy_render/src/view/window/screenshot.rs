@@ -594,6 +594,15 @@ impl SpecializedRenderPipeline for ScreenshotToScreenPipeline {
     }
 }
 
+/// Whether [`submit_screenshot_commands`] has anything to record this frame.
+pub(crate) fn has_screenshot_commands(world: &World) -> bool {
+    !world.resource::<RenderScreenshotTargets>().is_empty()
+        || world
+            .resource::<RenderScreenshotsPrepared>()
+            .values()
+            .any(|state| state.frames_left == 0)
+}
+
 pub(crate) fn submit_screenshot_commands(world: &World, encoder: &mut CommandEncoder) {
     let targets = world.resource::<RenderScreenshotTargets>();
     let prepared = world.resource::<RenderScreenshotsPrepared>();

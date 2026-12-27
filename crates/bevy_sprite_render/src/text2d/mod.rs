@@ -144,7 +144,7 @@ pub fn extract_text2d_sprite(
                     offset: tile.bounds.center(),
                     rect: tile.rect,
                     size: tile.bounds.size(),
-                    text_effect: ExtractedTextEffect::Group,
+                    text_effect: ExtractedTextEffect::Picture,
                 });
                 extracted_sprites.sprites.push(ExtractedSprite {
                     main_entity,
@@ -182,6 +182,7 @@ pub fn extract_text2d_sprite(
                     rect: None,
                     scaling_mode: None,
                     custom_size: Some(run.bounds.size()),
+                    text_effect: ExtractedTextEffect::None,
                 },
             });
         }
@@ -223,6 +224,7 @@ pub fn extract_text2d_sprite(
                             rect: None,
                             scaling_mode: None,
                             custom_size: Some(size),
+                            text_effect: ExtractedTextEffect::None,
                         },
                     });
                 }
@@ -375,6 +377,7 @@ pub fn extract_text2d_sprite(
                         rect: None,
                         scaling_mode: None,
                         custom_size: Some(size),
+                        text_effect: ExtractedTextEffect::None,
                     },
                 });
             }

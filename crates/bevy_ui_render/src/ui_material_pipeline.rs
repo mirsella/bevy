@@ -383,8 +383,8 @@ pub fn extract_ui_material_nodes<M: UiMaterial>(
             continue;
         }
 
-        // Skip loading materials
-        if !materials.contains(handle) {
+        // Skip loading materials, and those that show nothing
+        if !materials.get(handle).is_some_and(UiMaterial::is_visible) {
             continue;
         }
 

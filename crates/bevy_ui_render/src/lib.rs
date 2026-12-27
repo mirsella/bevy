@@ -30,7 +30,7 @@ pub mod ui_texture_slice_pipeline;
 mod debug_overlay;
 
 use bevy_camera::visibility::InheritedVisibility;
-use bevy_camera::{Camera, Camera2d, Camera3d, RenderTarget};
+use bevy_camera::{Camera, Camera2d, Camera3d, CameraOutputMode, RenderTarget};
 use bevy_reflect::prelude::ReflectDefault;
 use bevy_reflect::Reflect;
 use bevy_render::camera::{extract_cameras, CameraMainPassTextureFormats};
@@ -48,6 +48,7 @@ use bevy_ui::{
     ComputedUiTargetCamera, Display, Node, OuterColor, Outline, ResolvedBorderRadius, TextGradient,
     UiGlobalTransform, VisualBox,
 };
+use bevy_utils::once;
 
 use bevy_app::prelude::*;
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetEvent, AssetId, Assets, Handle};
@@ -57,7 +58,7 @@ use bevy_core_pipeline::upscaling::{has_separate_output, upscaling};
 use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::IntoScheduleConfigs;
 use bevy_ecs::system::SystemParam;
-use bevy_image::{prelude::*, TRANSPARENT_IMAGE_HANDLE};
+use bevy_image::{prelude::*, AtlasRegion, TRANSPARENT_IMAGE_HANDLE};
 use bevy_math::{Affine2, FloatOrd, Mat4, Rect, UVec4, Vec2, Vec3};
 use bevy_render::{
     render_asset::RenderAssets,
@@ -462,6 +463,8 @@ pub struct ExtractedUiNode {
 pub enum NodeType {
     Rect,
     Viewport,
+    /// The viewport of a camera with [`CameraOutputMode::Direct`].
+    DirectViewport,
     Inverted,
     Outline,
 }
@@ -652,7 +655,7 @@ pub fn extract_uinode_images(
             continue;
         };
 
-        let size = if matches!(image.image_mode, NodeImageMode::Auto) {
+        let mut size = if matches!(image.image_mode, NodeImageMode::Auto) {
             let source = image_size.size().as_vec2();
             if source.cmple(Vec2::ZERO).any() {
                 visual_box.size()
@@ -663,39 +666,42 @@ pub fn extract_uinode_images(
             visual_box.size()
         };
 
-        let image_transform =
-            Affine2::from(*transform) * Affine2::from_translation(visual_box.center());
+        let region = image
+            .texture_atlas
+            .as_ref()
+            .and_then(|atlas| atlas.region(&texture_atlases, image.rect));
+        let mut center = visual_box.center();
+        let mut border_radius = uinode.border_radius;
+        if let Some(region) = region.filter(AtlasRegion::is_trimmed) {
+            let (quad, offset) = region.quad(size, image.flip_x, image.flip_y);
+            if quad.cmpeq(Vec2::ZERO).any() {
+                continue;
+            }
+            if border_radius != ResolvedBorderRadius::ZERO {
+                once!(tracing::warn!(
+                    "Rounded corners do not cut trimmed atlas pictures"
+                ));
+                border_radius = ResolvedBorderRadius::ZERO;
+            }
+            size = quad;
+            center += offset;
+        }
+
+        let image_transform = Affine2::from(*transform) * Affine2::from_translation(center);
         if clipping::rect_is_clipped(clip, image_transform, size) {
             continue;
         }
 
-        let atlas_rect = image
-            .texture_atlas
-            .as_ref()
-            .and_then(|s| s.texture_rect(&texture_atlases))
-            .map(|r| r.as_rect());
-
-        let mut rect = match (atlas_rect, image.rect) {
-            (None, None) => Rect {
-                min: Vec2::ZERO,
-                max: size,
-            },
-            (None, Some(image_rect)) => image_rect,
-            (Some(atlas_rect), None) => atlas_rect,
-            (Some(atlas_rect), Some(mut image_rect)) => {
-                image_rect.min += atlas_rect.min;
-                image_rect.max += atlas_rect.min;
-                image_rect
+        let (rect, atlas_scaling) = match region.map(|region| region.texture).or(image.rect) {
+            Some(texture) => {
+                let scaling = size / texture.size();
+                let rect = Rect {
+                    min: texture.min * scaling,
+                    max: texture.max * scaling,
+                };
+                (rect, Some(scaling))
             }
-        };
-
-        let atlas_scaling = if atlas_rect.is_some() || image.rect.is_some() {
-            let atlas_scaling = size / rect.size();
-            rect.min *= atlas_scaling;
-            rect.max *= atlas_scaling;
-            Some(atlas_scaling)
-        } else {
-            None
+            None => (Rect::from_corners(Vec2::ZERO, size), None),
         };
 
         extracted_uinodes.uinodes.push(ExtractedUiNode {
@@ -712,7 +718,7 @@ pub fn extract_uinode_images(
                 flip_x: image.flip_x,
                 flip_y: image.flip_y,
                 border: BorderRect::ZERO,
-                border_radius: uinode.border_radius,
+                border_radius,
                 node_type: NodeType::Rect,
             },
             main_entity: entity.into(),
@@ -862,8 +868,8 @@ pub fn extract_ui_camera_view(
         cached_surfaces,
     ) in &query
     {
-        // ignore inactive cameras
-        if !camera.is_active {
+        // ignore inactive cameras and those that draw no UI
+        if !camera.is_active || matches!(camera.output_mode, CameraOutputMode::Direct) {
             commands
                 .get_entity(render_entity)
                 .expect("Camera entity wasn't synced.")
@@ -1005,11 +1011,10 @@ pub fn extract_viewport_nodes(
             continue;
         };
 
-        let Some(image) = camera_query
-            .get(camera_entity)
-            .ok()
-            .and_then(|(_, render_target)| render_target.as_image())
-        else {
+        let Ok((camera, render_target)) = camera_query.get(camera_entity) else {
+            continue;
+        };
+        let Some(image) = render_target.as_image() else {
             continue;
         };
 
@@ -1031,7 +1036,10 @@ pub fn extract_viewport_nodes(
                 flip_y: false,
                 border: uinode.border(),
                 border_radius: uinode.border_radius(),
-                node_type: NodeType::Viewport,
+                node_type: match camera.output_mode {
+                    CameraOutputMode::Direct => NodeType::DirectViewport,
+                    _ => NodeType::Viewport,
+                },
             },
             main_entity: entity.into(),
         });
@@ -1176,7 +1184,7 @@ pub fn extract_text_sections(
                     color: LinearRgba::WHITE.with_alpha(alpha),
                     translation: tile.bounds.center(),
                     rect: tile.rect,
-                    flags: shader_flags::TEXTURED | shader_flags::TEXT_GROUP,
+                    flags: shader_flags::TEXTURED | shader_flags::PICTURE,
                     gradient: None,
                 });
                 push_glyph_batch(
@@ -1927,7 +1935,8 @@ pub mod shader_flags {
     pub const TEXT_GLYPH: u32 = 16384;
     pub const TEXT_EFFECT_OUTLINE: u32 = 32768;
     pub const TEXT_EFFECT_SHADOW: u32 = 65536;
-    pub const TEXT_GROUP: u32 = 131072;
+    /// Premultiplied colors in gamma 2.2: a text group or the viewport of a direct camera.
+    pub const PICTURE: u32 = 131072;
     pub const TEXT_GRADIENT: u32 = 262144;
 }
 
@@ -1942,6 +1951,7 @@ fn node_flags(image: AssetId<Image>, node_type: NodeType) -> u32 {
             NodeType::Outline => shader_flags::OUTLINE,
             NodeType::Inverted => shader_flags::INVERT,
             NodeType::Viewport => shader_flags::VIEWPORT_TEXTURE,
+            NodeType::DirectViewport => shader_flags::VIEWPORT_TEXTURE | shader_flags::PICTURE,
             _ => 0,
         }
 }
@@ -2449,6 +2459,7 @@ mod tests {
             NodeType::Outline,
             NodeType::Inverted,
             NodeType::Viewport,
+            NodeType::DirectViewport,
         ] {
             for radius in [0., 1.] {
                 for border in [0., 1.] {

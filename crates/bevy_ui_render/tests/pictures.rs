@@ -539,7 +539,7 @@ fn a_failed_frame_leaves_no_empty_pictures() {
             .insert_resource(RenderErrorHandler(|_, _, _| RenderErrorPolicy::Ignore));
         scene.app.sub_app_mut(RenderApp).add_systems(
             RenderGraph,
-            (|device: Res<RenderDevice>, mut pending: ResMut<PendingCommandBuffers>| {
+            (|device: Res<RenderDevice>, pending: Res<PendingCommandBuffers>| {
                 let gone = device.create_buffer(&BufferDescriptor {
                     label: Some("gone"),
                     size: 4,

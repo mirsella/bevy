@@ -335,7 +335,7 @@ pub fn update_image_content_size_system(
             {
                 let Some(size) = image.rect.map(|rect| rect.size().as_uvec2()).or_else(|| {
                     match &image.texture_atlas {
-                        Some(atlas) => atlas.texture_rect(&atlases).map(|t| t.size()),
+                        Some(atlas) => atlas.picture_size(&atlases),
                         None => textures.get(&image.image).map(Image::size),
                     }
                 }) else {

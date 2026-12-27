@@ -4,7 +4,7 @@ mod main_transparent_pass_2d_node;
 use core::ops::Range;
 
 use bevy_asset::UntypedAssetId;
-use bevy_camera::{Camera, Camera2d};
+use bevy_camera::{Camera, Camera2d, CameraOutputMode};
 use bevy_image::ToExtents;
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
@@ -434,6 +434,7 @@ pub fn prepare_core_2d_depth_textures(
     for (view, camera, extracted_view, msaa) in &views_2d {
         if !opaque_2d_phases.contains_key(&extracted_view.retained_view_entity)
             || !transparent_2d_phases.contains_key(&extracted_view.retained_view_entity)
+            || matches!(camera.output_mode, CameraOutputMode::Direct)
         {
             continue;
         };

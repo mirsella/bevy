@@ -234,17 +234,18 @@ impl Display for RootView {
 }
 
 pub(crate) fn submit_pending_command_buffers(world: &mut World) {
-    let mut pending = world.resource_mut::<PendingCommandBuffers>();
+    let pending = world.resource::<PendingCommandBuffers>();
     #[cfg(feature = "trace")]
     let buffer_count = pending.len();
     let buffers = pending.take();
 
     let submitted = !buffers.is_empty();
-    if submitted {
+    {
         #[cfg(feature = "trace")]
         let _span = info_span!("queue_submit", count = buffer_count).entered();
-        let queue = world.resource::<RenderQueue>();
-        queue.submit(buffers);
+        // Submitted even without a pass, as in an app that has no window to draw on: the buffers
+        // and textures written this frame wait for a submission, and would pile up without one.
+        world.resource::<RenderQueue>().submit(buffers);
     }
     if let Some(mut retained) = world.get_resource_mut::<RetainedImageViews>() {
         retained.finish_frame(submitted);

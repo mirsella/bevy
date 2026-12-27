@@ -1,7 +1,7 @@
 use bevy_app::prelude::*;
 use bevy_asset::{Asset, AssetApp as _, AssetId, Assets, Handle};
 use bevy_ecs::template::FromTemplate;
-use bevy_math::{Rect, URect, UVec2};
+use bevy_math::{Rect, URect, UVec2, Vec2};
 use bevy_platform::collections::HashMap;
 #[cfg(not(feature = "bevy_reflect"))]
 use bevy_reflect::TypePath;
@@ -106,6 +106,71 @@ pub struct TextureAtlasLayout {
     pub size: UVec2,
     /// The specific areas of the atlas where each texture can be found
     pub textures: Vec<URect>,
+    /// Set when the textures were stored without the empty borders of their pictures.
+    ///
+    /// `Sprite` and `ImageNode` show such a picture at its full size and draw only the stored part.
+    /// Sliced and tiled images, `SpriteMesh` and cursors ignore this and show the stored part alone.
+    pub trim: Option<TextureAtlasTrim>,
+}
+
+/// The pictures that the textures of a [`TextureAtlasLayout`] were cut from.
+#[derive(PartialEq, Eq, Debug, Clone)]
+#[cfg_attr(
+    feature = "bevy_reflect",
+    derive(Reflect),
+    reflect(Debug, PartialEq, Clone)
+)]
+#[cfg_attr(
+    feature = "serialize",
+    derive(serde::Serialize, serde::Deserialize),
+    reflect(Serialize, Deserialize)
+)]
+pub struct TextureAtlasTrim {
+    /// Size of every picture, empty borders included.
+    pub size: UVec2,
+    /// The top left corner of each texture in its picture.
+    pub offsets: Vec<UVec2>,
+}
+
+/// What to draw of a picture in an atlas. All coordinates are pixels with Y pointing down.
+#[derive(PartialEq, Debug, Clone, Copy)]
+pub struct AtlasRegion {
+    /// Size of the shown part of the picture, empty borders included.
+    pub size: Vec2,
+    /// The part of `size` that the atlas has pixels for. The rest is empty.
+    pub stored: Rect,
+    /// Where the pixels of `stored` are in the atlas.
+    pub texture: Rect,
+}
+
+impl AtlasRegion {
+    /// Where all of `size` would be in the atlas if its empty borders were stored too.
+    pub fn whole_texture(&self) -> Rect {
+        let min = self.texture.min - self.stored.min;
+        Rect {
+            min,
+            max: min + self.size,
+        }
+    }
+
+    /// Whether `size` has empty borders that the atlas does not store.
+    pub fn is_trimmed(&self) -> bool {
+        self.stored.size() != self.size
+    }
+
+    /// Size of the stored part when the picture is shown at `size`, and its center relative to the
+    /// center of the picture.
+    pub fn quad(&self, size: Vec2, flip_x: bool, flip_y: bool) -> (Vec2, Vec2) {
+        let scale = size / self.size;
+        let flip = Vec2::new(
+            if flip_x { -1.0 } else { 1.0 },
+            if flip_y { -1.0 } else { 1.0 },
+        );
+        (
+            self.stored.size() * scale,
+            (self.stored.center() - self.size / 2.0) * scale * flip,
+        )
+    }
 }
 
 impl TextureAtlasLayout {
@@ -114,6 +179,7 @@ impl TextureAtlasLayout {
         Self {
             size: dimensions,
             textures: Vec::new(),
+            trim: None,
         }
     }
 
@@ -166,6 +232,7 @@ impl TextureAtlasLayout {
         Self {
             size: ((tile_size + current_padding) * grid_size) - current_padding,
             textures: sprites,
+            trim: None,
         }
     }
 
@@ -225,6 +292,46 @@ impl TextureAtlas {
         atlas.textures.get(self.index).copied()
     }
 
+    /// Retrieves the size of the current picture, with the empty borders the atlas may not store.
+    pub fn picture_size(&self, texture_atlases: &Assets<TextureAtlasLayout>) -> Option<UVec2> {
+        let atlas = texture_atlases.get(&self.layout)?;
+        let texture = atlas.textures.get(self.index)?;
+        Some(atlas.trim.as_ref().map_or(texture.size(), |trim| trim.size))
+    }
+
+    /// Retrieves what to draw of the current picture, or of the part of it inside `rect`.
+    pub fn region(
+        &self,
+        texture_atlases: &Assets<TextureAtlasLayout>,
+        rect: Option<Rect>,
+    ) -> Option<AtlasRegion> {
+        let atlas = texture_atlases.get(&self.layout)?;
+        let texture = atlas.textures.get(self.index)?.as_rect();
+        let Some(trim) = &atlas.trim else {
+            let shown = rect.unwrap_or(Rect::from_corners(Vec2::ZERO, texture.size()));
+            return Some(AtlasRegion {
+                size: shown.size(),
+                stored: Rect::from_corners(Vec2::ZERO, shown.size()),
+                texture: Rect {
+                    min: shown.min + texture.min,
+                    max: shown.max + texture.min,
+                },
+            });
+        };
+        let offset = trim.offsets.get(self.index)?.as_vec2();
+        let shown = rect.unwrap_or(Rect::from_corners(Vec2::ZERO, trim.size.as_vec2()));
+        let stored = shown.intersect(Rect::from_corners(offset, offset + texture.size()));
+        let moved_by = |by| Rect {
+            min: stored.min + by,
+            max: stored.max + by,
+        };
+        Some(AtlasRegion {
+            size: shown.size(),
+            stored: moved_by(-shown.min),
+            texture: moved_by(texture.min - offset),
+        })
+    }
+
     /// Returns this [`TextureAtlas`] with the specified index.
     pub fn with_index(mut self, index: usize) -> Self {
         self.index = index;
@@ -244,5 +351,68 @@ impl From<Handle<TextureAtlasLayout>> for TextureAtlas {
             layout: texture_atlas,
             index: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atlas(layouts: &mut Assets<TextureAtlasLayout>, trim: bool) -> TextureAtlas {
+        let mut layout = TextureAtlasLayout::new_empty(UVec2::splat(64));
+        layout.add_texture(URect::new(12, 24, 22, 44));
+        layout.trim = trim.then(|| TextureAtlasTrim {
+            size: UVec2::new(30, 40),
+            offsets: vec![UVec2::new(5, 8)],
+        });
+        layouts.add(layout).into()
+    }
+
+    #[test]
+    fn a_trimmed_picture_keeps_its_size_and_the_place_of_its_pixels() {
+        let mut layouts = Assets::default();
+        let atlas = atlas(&mut layouts, true);
+        assert_eq!(atlas.picture_size(&layouts), Some(UVec2::new(30, 40)));
+
+        let region = atlas.region(&layouts, None).unwrap();
+        assert!(region.is_trimmed());
+        assert_eq!(region.size, Vec2::new(30., 40.));
+        assert_eq!(region.stored, Rect::new(5., 8., 15., 28.));
+        assert_eq!(region.texture, Rect::new(12., 24., 22., 44.));
+        let (size, center) = (Vec2::new(20., 40.), Vec2::new(-10., -4.));
+        assert_eq!(
+            region.quad(Vec2::new(60., 80.), false, false),
+            (size, center)
+        );
+        assert_eq!(
+            region.quad(Vec2::new(60., 80.), true, true),
+            (size, -center)
+        );
+
+        // The asked part starts inside the stored one and ends in the empty border.
+        let part = Some(Rect::new(10., 0., 30., 20.));
+        let region = atlas.region(&layouts, part).unwrap();
+        assert_eq!(region.size, Vec2::splat(20.));
+        assert_eq!(region.stored, Rect::new(0., 8., 5., 20.));
+        assert_eq!(region.texture, Rect::new(17., 24., 22., 36.));
+
+        let border = Some(Rect::new(20., 0., 30., 40.));
+        let region = atlas.region(&layouts, border).unwrap();
+        assert!(region.stored.is_empty());
+    }
+
+    #[test]
+    fn a_whole_picture_is_its_texture() {
+        let mut layouts = Assets::default();
+        let atlas = atlas(&mut layouts, false);
+        assert_eq!(atlas.picture_size(&layouts), Some(UVec2::new(10, 20)));
+        let region = atlas.region(&layouts, None).unwrap();
+        assert!(!region.is_trimmed());
+        assert_eq!(region.texture, Rect::new(12., 24., 22., 44.));
+
+        let part = Some(Rect::new(2., 3., 6., 9.));
+        let region = atlas.region(&layouts, part).unwrap();
+        assert_eq!(region.size, Vec2::new(4., 6.));
+        assert_eq!(region.texture, Rect::new(14., 27., 18., 33.));
     }
 }

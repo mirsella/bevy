@@ -159,6 +159,7 @@ impl Plugin for SpriteRenderPlugin {
                 .add_systems(
                     Core2d,
                     (
+                        direct_sprite_pass,
                         srgb_sprite_pass,
                         srgb_composite_pass.run_if(has_separate_output),
                     )

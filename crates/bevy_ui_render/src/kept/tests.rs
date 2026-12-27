@@ -409,11 +409,16 @@ struct Panel {
     #[uniform(0)]
     value: f32,
     is_animated: bool,
+    is_visible: bool,
 }
 
 impl UiMaterial for Panel {
     fn is_animated(&self) -> bool {
         self.is_animated
+    }
+
+    fn is_visible(&self) -> bool {
+        self.is_visible
     }
 }
 
@@ -425,6 +430,7 @@ fn a_material_is_kept_until_its_value_changes_unless_it_is_animated() {
     let panel = panels.add(Panel {
         value: 0.,
         is_animated: true,
+        is_visible: true,
     });
     settle(&mut app, (MaterialNode(panel.clone()), node()), true);
     assert_eq!(drawings(&mut app, 10), 10, "animated");
@@ -438,4 +444,28 @@ fn a_material_is_kept_until_its_value_changes_unless_it_is_animated() {
     assert_eq!(drawings(&mut app, 10), 0, "still");
     assert_ne!(change(&mut app, |panel| panel.value = 1.), 0);
     assert_eq!(drawings(&mut app, 10), 0, "still again");
+}
+
+#[test]
+fn a_material_that_shows_nothing_is_not_drawn() {
+    let mut app = test_app();
+    app.add_plugins(UiMaterialPlugin::<Panel>::default());
+    let mut panels = app.world_mut().resource_mut::<Assets<Panel>>();
+    let panel = panels.add(Panel {
+        value: 0.,
+        is_animated: true,
+        is_visible: true,
+    });
+    settle(&mut app, (MaterialNode(panel.clone()), node()), true);
+    assert_eq!(drawings(&mut app, 10), 10);
+
+    let set_visible = |app: &mut App, is_visible| {
+        let mut panels = app.world_mut().resource_mut::<Assets<Panel>>();
+        panels.get_mut(&panel).unwrap().is_visible = is_visible;
+        drawings(app, 3);
+    };
+    set_visible(&mut app, false);
+    assert_eq!(drawings(&mut app, 10), 0);
+    set_visible(&mut app, true);
+    assert_eq!(drawings(&mut app, 10), 10, "it shows something again");
 }

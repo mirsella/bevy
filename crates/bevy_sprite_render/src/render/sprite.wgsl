@@ -21,7 +21,7 @@ fn linear_to_gamma_2_2(color: vec3<f32>) -> vec3<f32> {
 const TEXT_EFFECT_ALPHA: u32 = 1u;
 const TEXT_EFFECT_OUTLINE: u32 = 2u;
 const TEXT_EFFECT_OUTLINED_SHADOW: u32 = 3u;
-const TEXT_EFFECT_GROUP: u32 = 4u;
+const TEXT_EFFECT_PICTURE: u32 = 4u;
 
 struct VertexInput {
     @builtin(vertex_index) index: u32,
@@ -84,9 +84,13 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             let coverage = base_sample.a + base_sample.r * (1.0 - base_sample.a);
             color = vec4(in.color.rgb, in.color.a * coverage);
         }
-        case TEXT_EFFECT_GROUP: {
+        case TEXT_EFFECT_PICTURE: {
             let straight = base_sample.rgb / max(base_sample.a, 0.00001);
+#ifdef SRGB_OUTPUT
+            return vec4(straight, base_sample.a * in.color.a);
+#else
             color = vec4(pow(max(straight, vec3(0.)), vec3(2.2)), base_sample.a * in.color.a);
+#endif
         }
         default: {
             color = in.color * base_sample;

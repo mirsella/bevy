@@ -85,11 +85,11 @@ fn text_kind(node: &ExtractedUiNode, glyphs: &[ExtractedGlyph]) -> Option<&'stat
     let glyphs = &glyphs[range.clone()];
     let is_plain = |glyph: &ExtractedGlyph| {
         glyph.flags & (TEXT_GLYPH | TEXT_EFFECT_SHADOW) != 0
-            && glyph.flags & (TEXT_GROUP | TEXT_GRADIENT) == 0
+            && glyph.flags & (PICTURE | TEXT_GRADIENT) == 0
     };
     if glyphs.iter().all(is_plain) {
         Some("TEXT_GLYPHS")
-    } else if glyphs.iter().all(|glyph| glyph.flags & TEXT_GROUP != 0) {
+    } else if glyphs.iter().all(|glyph| glyph.flags & PICTURE != 0) {
         Some("TEXT_PICTURES")
     } else {
         None

@@ -1179,7 +1179,10 @@ pub fn prepare_view_attachments(
             continue;
         };
 
-        if matches!(camera.output_mode, bevy_camera::CameraOutputMode::Skip) {
+        if !matches!(
+            camera.output_mode,
+            bevy_camera::CameraOutputMode::Write { .. }
+        ) {
             continue;
         }
 
@@ -1265,8 +1268,10 @@ pub fn prepare_view_targets(
             .and_then(|target| view_target_attachments.get(target));
 
         // If we have no output and the camera is set to clear, we can skip rendering
-        // entirely.
-        if out_attachment.is_none() && !matches!(camera.clear_color, ClearColorConfig::None) {
+        // entirely. A direct camera draws without a main texture.
+        if out_attachment.is_none() && !matches!(camera.clear_color, ClearColorConfig::None)
+            || matches!(camera.output_mode, bevy_camera::CameraOutputMode::Direct)
+        {
             commands.entity(entity).try_remove::<ViewTarget>();
             continue;
         }

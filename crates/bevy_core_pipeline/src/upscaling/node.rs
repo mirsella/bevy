@@ -1,4 +1,3 @@
-use crate::retained_image_view::RetainedImageViews;
 use crate::{blit::BlitPipeline, upscaling::ViewUpscalingPipeline};
 use bevy_camera::{CameraOutputMode, ClearColor, ClearColorConfig};
 use bevy_ecs::prelude::*;
@@ -26,15 +25,13 @@ pub fn upscaling(
     clear_color_global: Res<ClearColor>,
     mut cache: Local<UpscalingBindGroupCache>,
     mut ctx: RenderContext,
-    retained: Option<Res<RetainedImageViews>>,
 ) {
-    let view_entity = view.entity();
     let (target, upscaling_target, camera) = view.into_inner();
 
     let clear_color = if let Some(camera) = camera {
         match camera.output_mode {
             CameraOutputMode::Write { clear_color, .. } => clear_color,
-            CameraOutputMode::Skip => return,
+            CameraOutputMode::Skip | CameraOutputMode::Direct => return,
         }
     } else {
         ClearColorConfig::Default
@@ -105,9 +102,4 @@ pub fn upscaling(
     }
 
     time_span.end(ctx.command_encoder());
-    if let Some(retained) = retained
-        && let Some(output) = target.out_texture()
-    {
-        retained.record_output(view_entity, output.id());
-    }
 }
