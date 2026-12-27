@@ -1944,32 +1944,23 @@ impl World {
             .register_component_with_descriptor(descriptor)
     }
 
+    /// Goes through [`World::insert_resource_by_id`], so that a bundle insert isn't compiled for every resource type.
     fn insert_resource_if_not_exists_with_caller<R: Resource>(
         &mut self,
         func: impl FnOnce(&mut World) -> R,
         caller: MaybeLocation,
-    ) -> (ComponentId, EntityWorldMut<'_>) {
+    ) -> ComponentId {
         let resource_id = self.register_component::<R>();
-
-        if let Some(entity) = self.resource_entities.get(resource_id) {
-            let entity_ref = self.get_entity(entity).expect("ResourceCache is in sync");
-            if !entity_ref.contains_id(resource_id) {
-                let resource = func(self);
-                move_as_ptr!(resource);
-                self.entity_mut(entity).insert_with_caller(
-                    resource,
-                    InsertMode::Replace,
-                    caller,
-                    RelationshipHookMode::Run,
-                );
-            }
-            return (resource_id, self.entity_mut(entity));
+        if !self.contains_resource_by_id(resource_id) {
+            let resource = func(self);
+            OwningPtr::make(resource, |ptr| {
+                // SAFETY: resource_id was just initialized and corresponds to resource of type R.
+                unsafe {
+                    self.insert_resource_by_id(resource_id, ptr, caller);
+                }
+            });
         }
-
-        let resource = func(self);
-        move_as_ptr!(resource);
-        let entity_mut = self.spawn_with_caller(resource, caller); // ResourceCache is updated automatically
-        (resource_id, entity_mut)
+        resource_id
     }
 
     /// Initializes a new resource and returns the [`ComponentId`] created for it.
@@ -1984,7 +1975,6 @@ impl World {
     pub fn init_resource<R: Resource + FromWorld>(&mut self) -> ComponentId {
         let caller = MaybeLocation::caller();
         self.insert_resource_if_not_exists_with_caller(R::from_world, caller)
-            .0
     }
 
     /// Inserts a new resource with the given `value`.
@@ -2346,10 +2336,10 @@ impl World {
         func: impl FnOnce() -> R,
     ) -> Mut<'_, R> {
         let caller = MaybeLocation::caller();
-        let (resource_id, entity) =
+        let resource_id =
             self.insert_resource_if_not_exists_with_caller(|_world: &mut World| func(), caller);
-        let untyped = entity
-            .into_mut_by_id(resource_id)
+        let untyped = self
+            .get_resource_mut_by_id(resource_id)
             .expect("Resource must exist");
         // SAFETY: resource is of type R
         unsafe { untyped.with_type() }
@@ -2392,10 +2382,9 @@ impl World {
         &mut self,
     ) -> Mut<'_, R> {
         let caller = MaybeLocation::caller();
-        let (resource_id, entity) =
-            self.insert_resource_if_not_exists_with_caller(R::from_world, caller);
-        let untyped = entity
-            .into_mut_by_id(resource_id)
+        let resource_id = self.insert_resource_if_not_exists_with_caller(R::from_world, caller);
+        let untyped = self
+            .get_resource_mut_by_id(resource_id)
             .expect("Resource must exist");
         // SAFETY: resource is of type R
         unsafe { untyped.with_type() }

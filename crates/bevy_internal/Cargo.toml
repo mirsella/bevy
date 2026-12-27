@@ -315,6 +315,9 @@ web_asset_cache = ["bevy_asset?/web_asset_cache"]
 # Enables the built-in asset processor for processed assets.
 asset_processor = ["bevy_asset?/asset_processor"]
 
+# Reads and writes the `.meta` files of assets.
+asset_meta = ["bevy_asset?/asset_meta"]
+
 # Enables watching the filesystem for Bevy Asset hot-reloading
 file_watcher = ["bevy_asset?/file_watcher"]
 

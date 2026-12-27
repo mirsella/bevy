@@ -17,7 +17,10 @@ multi_threaded = ["bevy_tasks/multi_threaded"]
 http = ["blocking", "ureq"]
 https = ["blocking", "ureq", "ureq/rustls", "ureq/platform-verifier"]
 web_asset_cache = []
-asset_processor = []
+asset_processor = ["asset_meta"]
+## Reads and writes `.meta` files. An app that ships none leaves this off, so the RON code for the settings of every loader
+## is not kept in the program.
+asset_meta = []
 watch = []
 trace = []
 
@@ -98,6 +101,12 @@ notify-debouncer-full = { version = "0.7.0", default-features = false, optional 
 # updating ureq: while ureq is semver stable, it depends on rustls which is not, meaning unlikely but possible breaking changes on minor releases. https://github.com/bevyengine/bevy/pull/16366#issuecomment-2572890794
 ureq = { version = "3", optional = true, default-features = false }
 blocking = { version = "1.6", optional = true }
+
+[dev-dependencies]
+# The tests of the reflection types read what they register.
+bevy_app = { path = "../bevy_app", version = "0.19.1", default-features = false, features = [
+  "type_registry",
+] }
 
 [lints]
 workspace = true

@@ -123,6 +123,9 @@ pub struct ProcessedInfoMinimal {
     pub processed_info: Option<ProcessedInfo>,
 }
 
+/// Whether this build reads and writes `.meta` files.
+pub(crate) const META_FILES: bool = cfg!(any(test, feature = "asset_meta"));
+
 /// A dynamic type-erased counterpart to [`AssetMeta`] that enables passing around and interacting with [`AssetMeta`] without knowing
 /// its type.
 pub trait AssetMetaDyn: Downcast + Send + Sync {
@@ -163,6 +166,9 @@ impl<L: AssetLoader, P: Process> AssetMetaDyn for AssetMeta<L, P> {
         }
     }
     fn serialize(&self) -> Vec<u8> {
+        if !META_FILES {
+            unreachable!("writing `.meta` files needs the `asset_meta` feature");
+        }
         ron::ser::to_string_pretty(
             &self,
             // This defaults to \r\n on Windows, so hard-code it to \n so it's consistent for

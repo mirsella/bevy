@@ -474,6 +474,18 @@ pub trait EntityWorldMutSceneExt {
     fn queue_apply_scene<S: Scene>(&mut self, scene: S);
 }
 
+/// The part of [`EntityWorldMutSceneExt::apply_scene`] that is the same for all scenes.
+fn apply_scene_patch(
+    entity: &mut EntityWorldMut,
+    mut patch: ScenePatch,
+) -> Result<(), SpawnSceneError> {
+    patch.resolve(
+        entity.resource::<AssetServer>(),
+        entity.resource::<Assets<ScenePatch>>(),
+    )?;
+    patch.apply(entity)
+}
+
 impl EntityWorldMutSceneExt for EntityWorldMut<'_> {
     fn queue_spawn_related_scenes<T: RelationshipTarget>(mut self, scenes: impl SceneList) -> Self {
         let assets = self.resource::<AssetServer>();
@@ -497,10 +509,8 @@ impl EntityWorldMutSceneExt for EntityWorldMut<'_> {
     }
 
     fn apply_scene<S: Scene>(&mut self, scene: S) -> Result<(), SpawnSceneError> {
-        let assets = self.resource::<AssetServer>();
-        let mut patch = ScenePatch::load(assets, scene);
-        patch.resolve(assets, self.resource::<Assets<ScenePatch>>())?;
-        patch.apply(self)
+        let patch = ScenePatch::load(self.resource::<AssetServer>(), scene);
+        apply_scene_patch(self, patch)
     }
 
     fn queue_apply_scene<S: Scene>(&mut self, scene: S) {

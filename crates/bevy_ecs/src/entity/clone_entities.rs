@@ -185,24 +185,27 @@ impl<'a, 'b> ComponentCloneCtx<'a, 'b> {
     /// - `ComponentId` of component being written does not match expected `ComponentId`.
     pub fn write_target_component<C: Component>(&mut self, mut component: C) {
         C::map_entities(&mut component, &mut self.mapper);
-        let debug_name = DebugName::type_name::<C>();
-        let short_name = debug_name.shortname();
-        if self.target_component_written {
-            panic!("Trying to write component '{short_name}' multiple times")
-        }
-        if self
-            .component_info
-            .type_id()
-            .is_none_or(|id| id != TypeId::of::<C>())
-        {
-            panic!("TypeId of component '{short_name}' does not match source component TypeId")
-        };
+        self.check_target_component(TypeId::of::<C>(), DebugName::type_name::<C>);
         // SAFETY: the TypeId of self.component_id has been checked to ensure it matches `C`
         unsafe {
             self.bundle_scratch
                 .push(self.bundle_scratch_allocator, self.component_id, component);
         };
         self.target_component_written = true;
+    }
+
+    /// Panics if the target component has already been written or is not of the type `type_id`.
+    fn check_target_component(&self, type_id: TypeId, debug_name: fn() -> DebugName) {
+        if self.target_component_written {
+            let debug_name = debug_name();
+            let short_name = debug_name.shortname();
+            panic!("Trying to write component '{short_name}' multiple times")
+        }
+        if self.component_info.type_id() != Some(type_id) {
+            let debug_name = debug_name();
+            let short_name = debug_name.shortname();
+            panic!("TypeId of component '{short_name}' does not match source component TypeId")
+        }
     }
 
     /// Writes component data to target entity by providing a pointer to source component data.

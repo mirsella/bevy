@@ -430,19 +430,51 @@ impl Bundles {
         components: &mut ComponentsRegistrator,
         storages: &mut Storages,
     ) -> BundleId {
-        let bundle_infos = &mut self.bundle_infos;
-        *self.bundle_ids.entry(TypeId::of::<T>()).or_insert_with(|| {
-            let component_ids = T::component_ids(components).collect::<Vec<_>>();
-            let id = BundleId(bundle_infos.len());
-            let bundle_info =
-                // SAFETY: T::component_id ensures:
-                // - its info was created
-                // - appropriate storage for it has been initialized.
-                // - it was created in the same order as the components in T
-                unsafe { BundleInfo::new(core::any::type_name::<T>(), storages, components, component_ids, id) };
-            bundle_infos.push(bundle_info);
-            id
-        })
+        if let Some(&id) = self.bundle_ids.get(&TypeId::of::<T>()) {
+            return id;
+        }
+
+        let component_ids = T::component_ids(components).collect::<Vec<_>>();
+        // SAFETY: T::component_id ensures:
+        // - its info was created
+        // - appropriate storage for it has been initialized.
+        // - it was created in the same order as the components in T
+        unsafe {
+            self.insert_info(
+                TypeId::of::<T>(),
+                core::any::type_name::<T>(),
+                components,
+                storages,
+                component_ids,
+            )
+        }
+    }
+
+    /// The part of [`Bundles::register_info`] that does not depend on the bundle's type.
+    ///
+    /// # Safety
+    ///
+    /// - `components` and `storages` must be from the same [`World`] as `self`.
+    /// - `component_ids` must be valid in `components` and in the order in which the bundle writes its components.
+    ///
+    /// [`World`]: crate::world::World
+    #[cold]
+    #[inline(never)]
+    unsafe fn insert_info(
+        &mut self,
+        type_id: TypeId,
+        bundle_type_name: &'static str,
+        components: &Components,
+        storages: &mut Storages,
+        component_ids: Vec<ComponentId>,
+    ) -> BundleId {
+        let id = BundleId(self.bundle_infos.len());
+        // SAFETY: Ensured by the caller.
+        let bundle_info =
+            unsafe { BundleInfo::new(bundle_type_name, storages, components, component_ids, id) };
+        self.bundle_infos.push(bundle_info);
+        self.bundle_ids.insert(type_id, id);
+        id
     }
 
     /// Registers a new [`BundleInfo`], which contains both explicit and required components for a statically known type.

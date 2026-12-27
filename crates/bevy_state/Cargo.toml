@@ -57,6 +57,12 @@ variadics_please = "1.1"
 # other
 log = { version = "0.4", default-features = false }
 
+[dev-dependencies]
+# The tests of the reflection types read what they register.
+bevy_app = { path = "../bevy_app", version = "0.19.1", default-features = false, features = [
+  "type_registry",
+] }
+
 [lints]
 workspace = true
 

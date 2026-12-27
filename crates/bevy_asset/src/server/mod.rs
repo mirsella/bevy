@@ -11,7 +11,7 @@ use crate::{
     loader::{AssetLoader, ErasedAssetLoader, LoadContext, LoadedAsset},
     meta::{
         loader_settings_meta_transform, AssetActionMinimal, AssetMetaDyn, AssetMetaMinimal,
-        MetaTransform, Settings,
+        MetaTransform, Settings, META_FILES,
     },
     path::AssetPath,
     Asset, AssetEvent, AssetHandleProvider, AssetId, AssetIndex, AssetLoadFailedEvent,
@@ -1561,11 +1561,12 @@ impl AssetServer {
             AssetServerMode::Unprocessed => source.reader(),
             AssetServerMode::Processed => source.processed_reader()?,
         };
-        let read_meta = match &self.data.meta_check {
-            AssetMetaCheck::Always => true,
-            AssetMetaCheck::Paths(paths) => paths.contains(asset_path),
-            AssetMetaCheck::Never => false,
-        };
+        let read_meta = META_FILES
+            && match &self.data.meta_check {
+                AssetMetaCheck::Always => true,
+                AssetMetaCheck::Paths(paths) => paths.contains(asset_path),
+                AssetMetaCheck::Never => false,
+            };
 
         // Scope the meta reader up here. This allows the reader to be "transactional": for sources
         // that want to lock the asset before reading it (e.g., with a RwLock), this allows the meta

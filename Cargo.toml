@@ -172,6 +172,7 @@ picking = ["bevy_picking", "mesh_picking", "sprite_picking", "ui_picking"]
 # COLLECTION: The core pieces that most apps need. This serves as a baseline feature set for other higher level feature collections (such as "2d" and "3d"). It is also useful as a baseline feature set for scenarios like headless apps that require no rendering (ex: command line tools, servers, etc).
 default_app = [
   "async_executor",
+  "asset_meta",
   "bevy_asset",
   "bevy_log",
   "bevy_state",
@@ -644,6 +645,9 @@ webgpu = ["bevy_internal/webgpu"]
 
 # Enables the built-in asset processor for processed assets.
 asset_processor = ["bevy_internal/asset_processor"]
+
+# Reads and writes the `.meta` files of assets.
+asset_meta = ["bevy_internal/asset_meta"]
 
 # Enables watching the filesystem for Bevy Asset hot-reloading
 file_watcher = ["bevy_internal/file_watcher"]

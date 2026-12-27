@@ -130,6 +130,105 @@ fn insert_growing(set: &mut FixedBitSet, index: usize) {
     set.insert(index);
 }
 
+/// The part of a [`QueryState`] that records which archetypes it matches. Matching is the same for every
+/// query except for the checks of `D` and `F`, so everything else is here and compiled only once.
+struct Matched<'s> {
+    tables: &'s mut FixedBitSet,
+    archetypes: &'s mut FixedBitSet,
+    storage_ids: &'s mut Vec<StorageId>,
+    access: &'s FilteredAccess,
+    is_dense: bool,
+}
+
+impl Matched<'_> {
+    /// Adds the archetypes created since `old_generation` that `matches` accepts.
+    fn add_new(
+        &mut self,
+        archetypes: &Archetypes,
+        old_generation: ArchetypeGeneration,
+        matches: &dyn Fn(&Archetype) -> bool,
+    ) {
+        // Without a disjunction, `With` filters are required as well.
+        let required = match self.access.filter_sets.as_slice() {
+            [filters] => &filters.with,
+            _ => &self.access.required,
+        };
+        if !required.is_clear() {
+            // An archetype that matches has every required component, so it is enough to look at the
+            // new archetypes with the rarest one.
+            let index = archetypes.component_index();
+            let potential = required
+                .iter()
+                .map(|component_id| {
+                    let all = index.get(&component_id).map_or(&[][..], Vec::as_slice);
+                    &all[all.partition_point(|id| *id < old_generation.0)..]
+                })
+                .min_by_key(|new| new.len())
+                .unwrap_or_default();
+            for &archetype_id in potential {
+                self.add(&archetypes[archetype_id], matches);
+            }
+            return;
+        }
+        for archetype in &archetypes[old_generation..] {
+            self.add(archetype, matches);
+        }
+    }
+
+    /// Adds `archetype` if the query's access and `matches` accept it.
+    fn add(&mut self, archetype: &Archetype, matches: &dyn Fn(&Archetype) -> bool) {
+        if !matches_filter_sets(self.access, &|id| archetype.contains(id)) || !matches(archetype) {
+            return;
+        }
+        let archetype_index = archetype.id().index();
+        if !self.archetypes.contains(archetype_index) {
+            insert_growing(self.archetypes, archetype_index);
+            if !self.is_dense {
+                self.storage_ids.push(StorageId {
+                    archetype_id: archetype.id(),
+                });
+            }
+        }
+        let table_index = archetype.table_id().as_usize();
+        if !self.tables.contains(table_index) {
+            insert_growing(self.tables, table_index);
+            if self.is_dense {
+                self.storage_ids.push(StorageId {
+                    table_id: archetype.table_id(),
+                });
+            }
+        }
+    }
+}
+
+fn matches_filter_sets(
+    access: &FilteredAccess,
+    set_contains_id: &impl Fn(ComponentId) -> bool,
+) -> bool {
+    access.filter_sets.iter().any(|set| {
+        set.with.iter().all(set_contains_id)
+            && set.without.iter().all(|index| !set_contains_id(index))
+    })
+}
+
+/// Adds the access of a query's filters and of the world's default filters to `component_access`.
+/// Returns whether the query can still be dense with the default filters.
+fn add_filter_access(
+    world: &World,
+    component_access: &mut FilteredAccess,
+    filter_component_access: FilteredAccess,
+) -> bool {
+    // Merge the temporary filter access with the main access. This ensures that filter access is
+    // properly considered in a global "cross-query" context (both within systems and across systems).
+    component_access.extend(&filter_component_access);
+
+    let Some(default_filters) = world.get_resource::<DefaultQueryFilters>() else {
+        return true;
+    };
+    default_filters.modify_access(component_access);
+    default_filters.is_dense(world.components())
+}
+
 impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// Converts this `QueryState` reference to a `QueryState` that does not access anything mutably.
     pub fn as_readonly(&self) -> &QueryState<D::ReadOnly, F> {
@@ -280,18 +379,12 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         let mut filter_component_access = FilteredAccess::default();
         F::update_component_access(&filter_state, &mut filter_component_access);
 
-        // Merge the temporary filter access with the main access. This ensures that filter access is
-        // properly considered in a global "cross-query" context (both within systems and across systems).
-        component_access.extend(&filter_component_access);
+        let default_filters_are_dense =
+            add_filter_access(world, &mut component_access, filter_component_access);
 
         // For queries without dynamic filters the dense-ness of the query is equal to the dense-ness
         // of its static type parameters.
-        let mut is_dense = D::IS_DENSE && F::IS_DENSE;
-
-        if let Some(default_filters) = world.get_resource::<DefaultQueryFilters>() {
-            default_filters.modify_access(&mut component_access);
-            is_dense &= default_filters.is_dense(world.components());
-        }
+        let is_dense = D::IS_DENSE && F::IS_DENSE && default_filters_are_dense;
 
         // SAFETY: Caller ensures `init_access` is called
         Self {
@@ -589,38 +682,8 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     unsafe fn match_new_archetypes(&mut self, archetypes: &Archetypes) {
         let old_generation =
             core::mem::replace(&mut self.archetype_generation, archetypes.generation());
-        let new_archetypes = &archetypes[old_generation..];
-        // Without a disjunction, `With` filters are required as well.
-        let required = match self.component_access.filter_sets.as_slice() {
-            [filters] => &filters.with,
-            _ => &self.component_access.required,
-        };
-        if !required.is_clear() {
-            // An archetype that matches has every required component, so it is enough to look at the
-            // new archetypes with the rarest one.
-            let index = archetypes.component_index();
-            let potential = required
-                .iter()
-                .map(|component_id| {
-                    let all = index.get(&component_id).map_or(&[][..], Vec::as_slice);
-                    &all[all.partition_point(|id| *id < old_generation.0)..]
-                })
-                .min_by_key(|new| new.len())
-                .unwrap_or_default();
-            for &archetype_id in potential {
-                // SAFETY: Upheld by the caller.
-                unsafe {
-                    self.new_archetype(&archetypes[archetype_id]);
-                }
-            }
-            return;
-        }
-        for archetype in new_archetypes {
-            // SAFETY: Upheld by the caller.
-            unsafe {
-                self.new_archetype(archetype);
-            }
-        }
+        let (mut matched, matches) = self.matched();
+        matched.add_new(archetypes, old_generation, &matches);
     }
 
     /// # Panics
@@ -650,36 +713,28 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// # Safety
     /// `archetype` must be from the `World` this state was initialized from.
     pub unsafe fn new_archetype(&mut self, archetype: &Archetype) {
-        if D::matches_component_set(&self.fetch_state, &|id| archetype.contains(id))
-            && F::matches_component_set(&self.filter_state, &|id| archetype.contains(id))
-            && self.matches_component_set(&|id| archetype.contains(id))
-        {
-            let archetype_index = archetype.id().index();
-            if !self.matched_archetypes.contains(archetype_index) {
-                insert_growing(&mut self.matched_archetypes, archetype_index);
-                if !self.is_dense {
-                    self.matched_storage_ids.push(StorageId {
-                        archetype_id: archetype.id(),
-                    });
-                }
-            }
-            let table_index = archetype.table_id().as_usize();
-            if !self.matched_tables.contains(table_index) {
-                insert_growing(&mut self.matched_tables, table_index);
-                if self.is_dense {
-                    self.matched_storage_ids.push(StorageId {
-                        table_id: archetype.table_id(),
-                    });
-                }
-            }
-        }
+        let (mut matched, matches) = self.matched();
+        matched.add(archetype, &matches);
     }
 
     /// Returns `true` if this query matches a set of components. Otherwise, returns `false`.
     pub fn matches_component_set(&self, set_contains_id: &impl Fn(ComponentId) -> bool) -> bool {
-        self.component_access.filter_sets.iter().any(|set| {
-            set.with.iter().all(set_contains_id)
-                && set.without.iter().all(|index| !set_contains_id(index))
+        matches_filter_sets(&self.component_access, set_contains_id)
+    }
+
+    /// Splits off what every query has in common. The function returned checks an archetype for `D` and `F`.
+    fn matched(&mut self) -> (Matched<'_>, impl Fn(&Archetype) -> bool) {
+        let (fetch_state, filter_state) = (&self.fetch_state, &self.filter_state);
+        let matched = Matched {
+            tables: &mut self.matched_tables,
+            archetypes: &mut self.matched_archetypes,
+            storage_ids: &mut self.matched_storage_ids,
+            access: &self.component_access,
+            is_dense: self.is_dense,
+        };
+        (matched, move |archetype: &Archetype| {
+            D::matches_component_set(fetch_state, &|id| archetype.contains(id))
+                && F::matches_component_set(filter_state, &|id| archetype.contains(id))
         })
     }
 
