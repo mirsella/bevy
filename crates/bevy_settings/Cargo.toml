@@ -10,7 +10,9 @@ keywords = ["bevy"]
 
 [dependencies]
 # bevy
-bevy_app = { path = "../bevy_app", version = "0.19.1" }
+bevy_app = { path = "../bevy_app", version = "0.19.1", features = [
+  "type_registry",
+] }
 bevy_ecs = { path = "../bevy_ecs", version = "0.19.1" }
 bevy_ecs_macros = { path = "../bevy_ecs/macros", version = "0.19.1" }
 bevy_log = { path = "../bevy_log", version = "0.19.1" }

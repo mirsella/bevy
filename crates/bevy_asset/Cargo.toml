@@ -99,6 +99,12 @@ notify-debouncer-full = { version = "0.7.0", default-features = false, optional 
 ureq = { version = "3", optional = true, default-features = false }
 blocking = { version = "1.6", optional = true }
 
+[dev-dependencies]
+# The tests of the reflection types read what they register.
+bevy_app = { path = "../bevy_app", version = "0.19.1", default-features = false, features = [
+  "type_registry",
+] }
+
 [lints]
 workspace = true
 

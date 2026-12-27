@@ -215,7 +215,6 @@ use alloc::{
 use bevy_app::{App, Plugin, PostUpdate, PreUpdate};
 use bevy_ecs::{prelude::Component, schedule::common_conditions::resource_exists};
 use bevy_ecs::{
-    reflect::AppTypeRegistry,
     schedule::{IntoScheduleConfigs, SystemSet},
     world::FromWorld,
 };
@@ -675,20 +674,12 @@ impl AssetApp for App {
     where
         A: Asset + Reflect + FromReflect + GetTypeRegistration,
     {
-        let type_registry = self.world().resource::<AppTypeRegistry>();
-        {
-            let mut type_registry = type_registry.write();
-
-            type_registry.register::<A>();
-            type_registry.register::<Handle<A>>();
-            type_registry.register::<HandleTemplate<A>>();
-            type_registry.register_type_data::<A, ReflectAsset>();
-            type_registry.register_type_data::<Handle<A>, ReflectHandle>();
-            type_registry
-                .register_type_conversion::<String, HandleTemplate<A>, _>(|s| Ok(s.into()));
-        }
-
-        self
+        self.register_type::<A>()
+            .register_type::<Handle<A>>()
+            .register_type::<HandleTemplate<A>>()
+            .register_type_data::<A, ReflectAsset>()
+            .register_type_data::<Handle<A>, ReflectHandle>()
+            .register_type_conversion::<String, HandleTemplate<A>, _>(|s| Ok(s.into()))
     }
 
     fn preregister_asset_loader<L: AssetLoader>(&mut self, extensions: &[&str]) -> &mut Self {

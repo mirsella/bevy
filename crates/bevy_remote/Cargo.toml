@@ -22,7 +22,9 @@ bevy_render = ["dep:bevy_render"]
 
 [dependencies]
 # bevy
-bevy_app = { path = "../bevy_app", version = "0.19.1" }
+bevy_app = { path = "../bevy_app", version = "0.19.1", features = [
+  "type_registry",
+] }
 bevy_color = { path = "../bevy_color", version = "0.19.1" }
 bevy_derive = { path = "../bevy_derive", version = "0.19.1" }
 bevy_dev_tools = { path = "../bevy_dev_tools", version = "0.19.1", features = [

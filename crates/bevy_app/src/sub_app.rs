@@ -484,12 +484,22 @@ impl SubApp {
         self.plugins_state = PluginsState::Cleaned;
     }
 
+    /// Changes the [`AppTypeRegistry`] if the `type_registry` feature asks for one that is filled.
+    #[cfg(feature = "bevy_reflect")]
+    fn change_type_registry(
+        &mut self,
+        change: impl FnOnce(&mut bevy_reflect::TypeRegistry),
+    ) -> &mut Self {
+        if cfg!(feature = "type_registry") {
+            change(&mut self.world.resource::<AppTypeRegistry>().write());
+        }
+        self
+    }
+
     /// See [`App::register_type`].
     #[cfg(feature = "bevy_reflect")]
     pub fn register_type<T: bevy_reflect::GetTypeRegistration>(&mut self) -> &mut Self {
-        let registry = self.world.resource_mut::<AppTypeRegistry>();
-        registry.write().register::<T>();
-        self
+        self.change_type_registry(|registry| registry.register::<T>())
     }
 
     /// See [`App::register_type_data`].
@@ -500,9 +510,7 @@ impl SubApp {
     >(
         &mut self,
     ) -> &mut Self {
-        let registry = self.world.resource_mut::<AppTypeRegistry>();
-        registry.write().register_type_data::<T, D>();
-        self
+        self.change_type_registry(|registry| registry.register_type_data::<T, D>())
     }
 
     /// See [`App::register_type_conversion`].
@@ -513,11 +521,9 @@ impl SubApp {
         U: bevy_reflect::Reflect + bevy_reflect::TypePath,
         F: Fn(T) -> Result<U, T> + Clone + Send + Sync + 'static,
     {
-        let registry = self.world.resource_mut::<AppTypeRegistry>();
-        registry
-            .write()
-            .register_type_conversion::<T, U, _>(function);
-        self
+        self.change_type_registry(|registry| {
+            registry.register_type_conversion::<T, U, _>(function);
+        })
     }
 
     /// See [`App::register_into_type_conversion`].
@@ -527,9 +533,7 @@ impl SubApp {
         T: bevy_reflect::Reflect + bevy_reflect::TypePath,
         U: bevy_reflect::Reflect + bevy_reflect::TypePath + From<T>,
     {
-        let registry = self.world.resource_mut::<AppTypeRegistry>();
-        registry.write().register_into_type_conversion::<T, U>();
-        self
+        self.change_type_registry(|registry| registry.register_into_type_conversion::<T, U>())
     }
 
     /// See [`App::register_function`].
