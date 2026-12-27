@@ -3,7 +3,7 @@ use crate::{
     component::ComponentId,
     message::{Message, Messages},
     resource::Resource,
-    world::{World, WorldId},
+    world::{unsafe_world_cell::UnsafeWorldCell, World, WorldId},
 };
 use alloc::vec::Vec;
 use bevy_ptr::{PtrMut, UnsafeCellDeref};
@@ -82,12 +82,26 @@ impl MessageRegistry {
     /// # Panics
     /// Panics if this registry holds message IDs from a different world.
     pub fn run_updates(&mut self, world: &mut World, last_change_tick: Tick) {
+        // SAFETY: `&mut World` grants exclusive access to every resource, and this registry is not
+        // one of them, or it could not be borrowed as well.
+        unsafe { self.run_updates_in(world.as_unsafe_world_cell(), last_change_tick) }
+    }
+
+    /// Does the work of [`Self::run_updates`] for a registry that may be a resource of `world`.
+    ///
+    /// # Safety
+    /// `world` must have exclusive access to every [`Messages`] resource, and no reference to one
+    /// may exist.
+    pub(super) unsafe fn run_updates_in(
+        &mut self,
+        world: UnsafeWorldCell<'_>,
+        last_change_tick: Tick,
+    ) {
         self.assert_belongs_to(world.id());
         let this_run = world.change_tick();
-        let world = world.as_unsafe_world_cell();
         for entry in &mut self.message_updates {
             // Most message types need only a tick read, not a mutable borrow of the buffer.
-            // SAFETY: `&mut World` grants exclusive access to every resource.
+            // SAFETY: The entry stands for a Messages resource, which the caller lets us access.
             let Some((messages, ticks)) =
                 (unsafe { world.get_resource_with_ticks(entry.messages_component) })
             else {
@@ -197,6 +211,31 @@ mod tests {
         assert_eq!(stored(&world), 1);
         schedule.run(&mut world);
         assert_eq!(stored(&world), 0);
+    }
+
+    #[test]
+    fn a_buffer_replaced_in_place_is_still_updated() {
+        fn filled() -> Messages<Ping> {
+            let mut messages = Messages::default();
+            messages.write(Ping);
+            messages
+        }
+        let replacements: [fn(&mut World); 2] = [
+            |world| world.insert_resource(filled()),
+            |world| *world.resource_mut::<Messages<Ping>>() = filled(),
+        ];
+
+        let (mut world, mut schedule) = registered();
+        for replace in replacements {
+            for _ in 0..3 {
+                schedule.run(&mut world);
+            }
+            replace(&mut world);
+            schedule.run(&mut world);
+            assert_eq!(stored(&world), 1);
+            schedule.run(&mut world);
+            assert_eq!(stored(&world), 0);
+        }
     }
 
     #[test]

@@ -1,5 +1,4 @@
 use crate::{
-    change_detection::Mut,
     change_detection::Tick,
     message::{MessageRegistry, ShouldUpdateMessages},
     system::{Local, Res, ResMut},
@@ -25,8 +24,13 @@ pub fn signal_message_update_system(signal: Option<ResMut<MessageRegistry>>) {
 
 /// A system that calls [`Messages::update`](super::Messages::update) on all registered [`Messages`][super::Messages] in the world.
 pub fn message_update_system(world: &mut World, mut last_change_tick: Local<Tick>) {
-    world.try_resource_scope(|world, mut registry: Mut<MessageRegistry>| {
-        registry.run_updates(world, *last_change_tick);
+    let cell = world.as_unsafe_world_cell();
+    // The registry stays in the world meanwhile. Taking it out and putting it back moves an entity
+    // between archetypes twice.
+    // SAFETY: The world is borrowed exclusively, and nothing else refers to the registry.
+    if let Some(mut registry) = unsafe { cell.get_resource_mut::<MessageRegistry>() } {
+        // SAFETY: As above, and the registry is no `Messages` resource.
+        unsafe { registry.run_updates_in(cell, *last_change_tick) };
 
         registry.should_update = match registry.should_update {
             // If we're always updating, keep doing so.
@@ -36,7 +40,7 @@ pub fn message_update_system(world: &mut World, mut last_change_tick: Local<Tick
                 ShouldUpdateMessages::Waiting
             }
         };
-    });
+    }
     *last_change_tick = world.change_tick();
 }
 
