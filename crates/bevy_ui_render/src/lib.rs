@@ -30,7 +30,7 @@ pub mod ui_texture_slice_pipeline;
 mod debug_overlay;
 
 use bevy_camera::visibility::InheritedVisibility;
-use bevy_camera::{Camera, Camera2d, Camera3d, RenderTarget};
+use bevy_camera::{Camera, Camera2d, Camera3d, CameraOutputMode, RenderTarget};
 use bevy_reflect::prelude::ReflectDefault;
 use bevy_reflect::Reflect;
 use bevy_render::camera::{extract_cameras, CameraMainPassTextureFormats};
@@ -462,6 +462,8 @@ pub struct ExtractedUiNode {
 pub enum NodeType {
     Rect,
     Viewport,
+    /// The viewport of a camera with [`CameraOutputMode::Direct`].
+    DirectViewport,
     Inverted,
     Outline,
 }
@@ -862,8 +864,8 @@ pub fn extract_ui_camera_view(
         cached_surfaces,
     ) in &query
     {
-        // ignore inactive cameras
-        if !camera.is_active {
+        // ignore inactive cameras and those that draw no UI
+        if !camera.is_active || matches!(camera.output_mode, CameraOutputMode::Direct) {
             commands
                 .get_entity(render_entity)
                 .expect("Camera entity wasn't synced.")
@@ -1005,11 +1007,10 @@ pub fn extract_viewport_nodes(
             continue;
         };
 
-        let Some(image) = camera_query
-            .get(camera_entity)
-            .ok()
-            .and_then(|(_, render_target)| render_target.as_image())
-        else {
+        let Ok((camera, render_target)) = camera_query.get(camera_entity) else {
+            continue;
+        };
+        let Some(image) = render_target.as_image() else {
             continue;
         };
 
@@ -1031,7 +1032,10 @@ pub fn extract_viewport_nodes(
                 flip_y: false,
                 border: uinode.border(),
                 border_radius: uinode.border_radius(),
-                node_type: NodeType::Viewport,
+                node_type: match camera.output_mode {
+                    CameraOutputMode::Direct => NodeType::DirectViewport,
+                    _ => NodeType::Viewport,
+                },
             },
             main_entity: entity.into(),
         });
@@ -1176,7 +1180,7 @@ pub fn extract_text_sections(
                     color: LinearRgba::WHITE.with_alpha(alpha),
                     translation: tile.bounds.center(),
                     rect: tile.rect,
-                    flags: shader_flags::TEXTURED | shader_flags::TEXT_GROUP,
+                    flags: shader_flags::TEXTURED | shader_flags::PICTURE,
                     gradient: None,
                 });
                 push_glyph_batch(
@@ -1927,7 +1931,8 @@ pub mod shader_flags {
     pub const TEXT_GLYPH: u32 = 16384;
     pub const TEXT_EFFECT_OUTLINE: u32 = 32768;
     pub const TEXT_EFFECT_SHADOW: u32 = 65536;
-    pub const TEXT_GROUP: u32 = 131072;
+    /// Premultiplied colors in gamma 2.2: a text group or the viewport of a direct camera.
+    pub const PICTURE: u32 = 131072;
     pub const TEXT_GRADIENT: u32 = 262144;
 }
 
@@ -1942,6 +1947,7 @@ fn node_flags(image: AssetId<Image>, node_type: NodeType) -> u32 {
             NodeType::Outline => shader_flags::OUTLINE,
             NodeType::Inverted => shader_flags::INVERT,
             NodeType::Viewport => shader_flags::VIEWPORT_TEXTURE,
+            NodeType::DirectViewport => shader_flags::VIEWPORT_TEXTURE | shader_flags::PICTURE,
             _ => 0,
         }
 }
@@ -2449,6 +2455,7 @@ mod tests {
             NodeType::Outline,
             NodeType::Inverted,
             NodeType::Viewport,
+            NodeType::DirectViewport,
         ] {
             for radius in [0., 1.] {
                 for border in [0., 1.] {

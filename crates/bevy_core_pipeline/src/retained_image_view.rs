@@ -1,4 +1,4 @@
-//! Reuse a private 2D camera's output after its sRGB draws and output blit were submitted.
+//! Reuse a private 2D camera's image after its draws were submitted.
 
 use crate::Core2d;
 use bevy_asset::AssetId;
@@ -11,10 +11,10 @@ use bevy_render::{
     render_asset::{ExtractedAssets, RenderAssets},
     render_resource::TextureViewId,
     texture::GpuImage,
-    view::ViewTarget,
+    view::ViewTargetAttachments,
 };
 use std::sync::{
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, Ordering},
     Arc,
 };
 
@@ -42,8 +42,8 @@ fn forget_lost_views(_: On<DrawnFramesLost>, mut views: ResMut<RetainedImageView
     views.current = None;
 }
 
-/// Opt-in for a private, static Core2d image view consisting solely of the
-/// specified direct sRGB draws. Install [`RetainedImageViewPlugin`].
+/// Opt-in for a private, static Core2d image view with [`CameraOutputMode::Direct`]
+/// that consists solely of the specified draws. Install [`RetainedImageViewPlugin`].
 /// Remove this component or change `revision` before extracting any
 /// frame whose pixels could differ, including changes to source assets or draw
 /// state. The image must not have any other writer.
@@ -75,28 +75,9 @@ pub struct RetainedImageViews {
 struct Attempt {
     view: Entity,
     key: Key,
-    // The sRGB phase's draw functions also need &World. Recording the stage
-    // cannot require exclusive ECS resource access from that system.
-    stage: AtomicU8,
-}
-
-enum Stage {
-    Start,
-    Geometry,
-    Composite,
-    Output,
-}
-
-impl Attempt {
-    fn at(&self, stage: Stage) -> bool {
-        self.stage.load(Ordering::Relaxed) == stage as u8
-    }
-
-    fn advance(&self, from: Stage, to: Stage) {
-        let _ =
-            self.stage
-                .compare_exchange(from as u8, to as u8, Ordering::Relaxed, Ordering::Relaxed);
-    }
+    // The draw functions also need &World. Recording that they ran cannot
+    // require exclusive ECS resource access from their system.
+    drawn: AtomicBool,
 }
 
 impl RetainedImageViews {
@@ -108,13 +89,18 @@ impl RetainedImageViews {
         if content.draws.is_empty()
             || camera.schedule != Core2d.intern()
             || camera.viewport.is_some()
-            || !matches!(camera.output_mode, CameraOutputMode::Write { .. })
+            || !matches!(camera.output_mode, CameraOutputMode::Direct)
         {
             return None;
         }
-        let Some(NormalizedRenderTarget::Image(target)) = &camera.target else {
+        let camera_target = camera.target.as_ref()?;
+        let NormalizedRenderTarget::Image(target) = camera_target else {
             return None;
         };
+        // A screenshot of the image wants it to be drawn.
+        if (world.resource::<ViewTargetAttachments>()).contains_key(camera_target) {
+            return None;
+        }
         // A later camera could overwrite the image even when this view was skipped.
         if world
             .resource::<SortedCameras>()
@@ -127,9 +113,8 @@ impl RetainedImageViews {
         {
             return None;
         }
-        let output = world.get::<ViewTarget>(view)?.out_texture()?;
-        let output = output.id();
         let images = world.resource::<RenderAssets<GpuImage>>();
+        let output = images.get(target.handle.id())?.texture_view.id();
         if content.images.iter().any(|id| images.get(*id).is_none()) {
             return None;
         }
@@ -165,14 +150,14 @@ impl RetainedImageViews {
         state.current = Some(Attempt {
             view,
             key,
-            stage: AtomicU8::new(Stage::Start as u8),
+            drawn: AtomicBool::new(false),
         });
         Some(false)
     }
 
     pub(crate) fn finish(&mut self) {
         if let Some(attempt) = self.current.take()
-            && attempt.at(Stage::Output)
+            && attempt.drawn.into_inner()
         {
             self.recorded.push((attempt.view, attempt.key));
         }
@@ -191,34 +176,15 @@ impl RetainedImageViews {
     /// Expected geometry for the active recording attempt.
     pub fn expected_draws(&self, view: Entity) -> Option<&[Entity]> {
         let attempt = self.current.as_ref()?;
-        (attempt.view == view && attempt.at(Stage::Start))
-            .then_some(attempt.key.content.draws.as_ref())
+        (attempt.view == view).then_some(attempt.key.content.draws.as_ref())
     }
 
-    /// Record that the private view issued all its expected sRGB geometry draws.
-    pub fn record_geometry(&self, view: Entity) {
+    /// Record that the private view issued all its expected draws into its image.
+    pub fn record_drawn(&self, view: Entity) {
         if let Some(attempt) = &self.current
             && attempt.view == view
         {
-            attempt.advance(Stage::Start, Stage::Geometry);
-        }
-    }
-
-    /// Record that the private view composited its sRGB geometry.
-    pub fn record_composite(&self, view: Entity) {
-        if let Some(attempt) = &self.current
-            && attempt.view == view
-        {
-            attempt.advance(Stage::Geometry, Stage::Composite);
-        }
-    }
-
-    pub(crate) fn record_output(&self, view: Entity, output: TextureViewId) {
-        if let Some(attempt) = &self.current
-            && attempt.view == view
-            && attempt.key.output == output
-        {
-            attempt.advance(Stage::Composite, Stage::Output);
+            attempt.drawn.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -232,9 +198,8 @@ mod tests {
         let mut world = World::new();
         let view = world.spawn_empty().id();
         let draw = world.spawn_empty().id();
-        let output = TextureViewId::new();
         let key = Key {
-            output,
+            output: TextureViewId::new(),
             content: RetainedImageView {
                 revision: 0,
                 draws: Arc::from([draw]),
@@ -243,32 +208,19 @@ mod tests {
         };
         let mut state = RetainedImageViews::default();
 
-        for (geometry, composite, final_output, submit) in [
-            (false, true, output, true),
-            (true, false, output, true),
-            (true, true, TextureViewId::new(), true),
-            (true, true, output, false),
-            (true, true, output, true),
-        ] {
+        for (drawn, submit) in [(false, true), (true, false), (true, true)] {
             state.current = Some(Attempt {
                 view,
                 key: key.clone(),
-                stage: AtomicU8::new(Stage::Start as u8),
+                drawn: AtomicBool::new(false),
             });
             assert_eq!(state.expected_draws(view), Some([draw].as_slice()));
-            if geometry {
-                state.record_geometry(view);
+            if drawn {
+                state.record_drawn(view);
             }
-            if composite {
-                state.record_composite(view);
-            }
-            state.record_output(view, final_output);
             state.finish();
             state.finish_frame(submit);
-            assert_eq!(
-                state.submitted.get(&view) == Some(&key),
-                geometry && composite && final_output == output && submit
-            );
+            assert_eq!(state.submitted.get(&view) == Some(&key), drawn && submit);
         }
 
         // A missed/hidden frame must not revive the old contents on reappearance.
@@ -295,7 +247,7 @@ mod tests {
         state.current = Some(Attempt {
             view,
             key,
-            stage: AtomicU8::new(Stage::Output as u8),
+            drawn: AtomicBool::new(true),
         });
         world.insert_resource(state);
         world.add_observer(forget_lost_views);

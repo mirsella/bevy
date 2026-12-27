@@ -55,18 +55,18 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var color = in.color * vec4(base_sample.rgb, alpha);
 #else
     var color = in.color * base_sample;
-    // Most sprites have no text, so one test covers all its kinds.
+    // Most sprites have neither text nor a picture, so one test covers all their kinds.
     if in.text_effect > 0.5 {
-        if in.text_effect < TEXT_EFFECT_ALPHA + 0.5 {
+        // Pictures come first: one can fill the screen.
+        if in.text_effect > TEXT_EFFECT_OUTLINED_SHADOW + 0.5 {
+            color = vec4(base_sample.rgb / max(base_sample.a, 0.00001), base_sample.a * in.color.a);
+        } else if in.text_effect < TEXT_EFFECT_ALPHA + 0.5 {
             color = vec4(in.color.rgb, in.color.a * base_sample.a);
         } else if in.text_effect < TEXT_EFFECT_OUTLINE + 0.5 {
             color = vec4(in.color.rgb, in.color.a * outline_alpha(base_sample.r));
-        } else if in.text_effect < TEXT_EFFECT_OUTLINED_SHADOW + 0.5 {
+        } else {
             let coverage = base_sample.a + outline_alpha(base_sample.r) * (1.0 - base_sample.a);
             color = vec4(in.color.rgb, in.color.a * coverage);
-        } else {
-            // A group of texts.
-            color = vec4(base_sample.rgb / max(base_sample.a, 0.00001), base_sample.a * in.color.a);
         }
     }
 #endif

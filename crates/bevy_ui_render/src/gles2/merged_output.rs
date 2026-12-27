@@ -1,8 +1,7 @@
 //! Shows sprites and UI on the window in one pass.
 //!
 //! Normally each is composited into the linear main texture, which the upscaling pass then brings
-//! to the window: three passes that decode and encode every pixel of the screen. A camera that draws
-//! only sprites into an image does the same, which leaves the image in gamma 2.2 like all others.
+//! to the window: three passes that decode and encode every pixel of the screen.
 
 use crate::{srgb_ui_composite_pass, SrgbUiTexture, TransparentUi, UiCameraView};
 use bevy_app::prelude::*;
@@ -34,7 +33,6 @@ use bevy_sprite_render::{SrgbSpriteTexture, SrgbTransparent2d};
 use bevy_utils::default;
 
 const WINDOW_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
-const IMAGE_FORMAT: TextureFormat = TextureFormat::Bgra8UnormSrgb;
 
 pub(super) struct MergedOutputPlugin;
 
@@ -56,7 +54,8 @@ impl Plugin for MergedOutputPlugin {
                 Core2d,
                 merged_output_pass
                     .after(srgb_ui_composite_pass)
-                    .before(upscaling),
+                    .before(upscaling)
+                    .run_if(on_gles2),
             );
     }
 }
@@ -65,14 +64,13 @@ impl Plugin for MergedOutputPlugin {
 struct MergedOutputPipeline {
     layout: BindGroupLayoutDescriptor,
     sampler: Sampler,
-    window: CachedRenderPipelineId,
-    image: CachedRenderPipelineId,
+    id: CachedRenderPipelineId,
 }
 
 #[derive(Component)]
 struct MergedOutputBindGroup {
-    /// The pipeline, the sprites and the UI in `bind_group`, and the camera's clear color.
-    key: (CachedRenderPipelineId, [TextureViewId; 2], Color),
+    /// The sprites and the UI in `bind_group`, and the camera's clear color.
+    key: ([TextureViewId; 2], Color),
     bind_group: BindGroup,
 }
 
@@ -96,32 +94,29 @@ fn init_merged_output(
         ),
     );
     let shader: Handle<Shader> = load_embedded_asset!(asset_server.as_ref(), "merged_output.wgsl");
-    let pipeline = |format: TextureFormat, shader_defs| {
-        pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
-            label: Some("merged_output_pipeline".into()),
-            layout: vec![layout.clone()],
-            vertex: fullscreen_shader.to_vertex_state(),
-            fragment: Some(FragmentState {
-                shader: shader.clone(),
-                shader_defs,
-                entry_point: Some("fragment".into()),
-                targets: vec![Some(ColorTargetState {
-                    blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    ..format.into()
-                })],
-            }),
+    let id = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+        label: Some("merged_output_pipeline".into()),
+        layout: vec![layout.clone()],
+        vertex: fullscreen_shader.to_vertex_state(),
+        fragment: Some(FragmentState {
+            shader,
+            entry_point: Some("fragment".into()),
+            targets: vec![Some(ColorTargetState {
+                blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                ..WINDOW_FORMAT.into()
+            })],
             ..default()
-        })
-    };
+        }),
+        ..default()
+    });
     commands.insert_resource(MergedOutputPipeline {
-        window: pipeline(WINDOW_FORMAT, vec![]),
-        image: pipeline(IMAGE_FORMAT, vec!["IMAGE".into()]),
+        id,
         layout,
         sampler: device.create_sampler(&SamplerDescriptor::default()),
     });
 }
 
-/// Merges a camera's output when only its sprites and UI reach the window, or only sprites an image.
+/// Merges a camera's output when only its sprites and UI reach the window.
 fn choose_merged_output(
     mut commands: Commands,
     device: Res<RenderDevice>,
@@ -163,16 +158,13 @@ fn choose_merged_output(
             ClearColorConfig::None => Color::NONE,
         };
         let textures = (|| {
-            let id = match (&camera.target, target.out_texture()?.texture().format()) {
-                (Some(NormalizedRenderTarget::Window(_)), WINDOW_FORMAT) => pipeline.window,
-                (Some(NormalizedRenderTarget::Image(_)), IMAGE_FORMAT) => pipeline.image,
-                _ => return None,
-            };
-            let writes_all = matches!(camera.output_mode, CameraOutputMode::Write { .. })
+            let writes_all = matches!(camera.target, Some(NormalizedRenderTarget::Window(_)))
+                && target.out_texture()?.texture().format() == WINDOW_FORMAT
+                && matches!(camera.output_mode, CameraOutputMode::Write { .. })
                 && camera.viewport.is_none()
                 && *msaa == Msaa::Off
                 && clear_color.is_fully_opaque()
-                && pipeline_cache.get_render_pipeline(id).is_some();
+                && pipeline_cache.get_render_pipeline(pipeline.id).is_some();
             let on_same_target = sorted_cameras
                 .0
                 .iter()
@@ -189,8 +181,7 @@ fn choose_merged_output(
             }
             let (ui_view, ui_texture) = ui_views.get(ui_view.0).ok()?;
             // Without items, the passes leave the last picture in their textures.
-            let has_ui = !ui.get(&ui_view.retained_view_entity)?.items.is_empty();
-            if has_ui != (id == pipeline.window) {
+            if ui.get(&ui_view.retained_view_entity)?.items.is_empty() {
                 return None;
             }
             let sprites = if sprites.get(key)?.items.is_empty() {
@@ -198,11 +189,11 @@ fn choose_merged_output(
             } else {
                 sprite_texture.view()
             };
-            Some((id, [sprites, &ui_texture.texture.default_view]))
+            Some([sprites, &ui_texture.texture.default_view])
         })();
 
-        if let Some((pipeline_id, [sprites, ui])) = textures {
-            let key = (pipeline_id, [sprites.id(), ui.id()], clear_color);
+        if let Some([sprites, ui]) = textures {
+            let key = ([sprites.id(), ui.id()], clear_color);
             if last.is_none_or(|last| last.key != key) {
                 let bind_group = device.create_bind_group(
                     "merged_output_bind_group",
@@ -226,23 +217,21 @@ fn choose_merged_output(
 
 fn merged_output_pass(
     view: ViewQuery<(&ViewTarget, &MergedOutputBindGroup), With<MergedOutput>>,
+    pipeline: Res<MergedOutputPipeline>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
     let (target, output) = view.into_inner();
-    let (pipeline, _, clear_color) = output.key;
-    let clear_color = match target.out_texture().map(|view| view.texture().format()) {
-        // The window's format does not encode what it is given.
-        Some(WINDOW_FORMAT) => LinearRgba::from_vec4(clear_color.to_srgba().to_vec4()),
-        _ => clear_color.to_linear(),
-    };
+    let (_, clear_color) = output.key;
+    // The window's format does not encode what it is given.
+    let clear_color = LinearRgba::from_vec4(clear_color.to_srgba().to_vec4());
     let (Some(render_pipeline), Some(attachment)) = (
-        pipeline_cache.get_render_pipeline(pipeline),
+        pipeline_cache.get_render_pipeline(pipeline.id),
         target.out_texture_color_attachment(Some(clear_color)),
     ) else {
         return;
     };
-    // In the texture's own format: a window's sRGB view would encode the colors a second time.
+    // In the texture's own format: the window's sRGB view would encode the colors a second time.
     let view = attachment.view.texture().create_view(&default());
     let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("merged_output"),

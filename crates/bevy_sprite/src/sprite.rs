@@ -41,6 +41,15 @@ pub struct Sprite {
     pub image_mode: SpriteImageMode,
 }
 
+/// Tells that the image of this [`Sprite`] was drawn by a camera with
+/// [`CameraOutputMode::Direct`](bevy_camera::CameraOutputMode::Direct).
+///
+/// Only the alpha of the sprite's [`color`](Sprite::color) counts then, and its
+/// [`image_mode`](Sprite::image_mode) must not slice or tile the image.
+#[derive(Component, Debug, Default, Clone, Copy, Reflect)]
+#[reflect(Component, Default, Debug, Clone)]
+pub struct DirectImage;
+
 impl Sprite {
     /// Create a Sprite with a custom size
     pub fn sized(custom_size: Vec2) -> Self {

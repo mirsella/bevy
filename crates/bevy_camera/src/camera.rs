@@ -874,6 +874,15 @@ pub enum CameraOutputMode {
     /// In camera setups with multiple active cameras rendering to the same [`RenderTarget`], the Skip mode can be used to remove
     /// unnecessary / redundant writes to the final output texture, removing unnecessary render passes.
     Skip,
+    /// Draws the sprites, 2D text and blended 2D materials of a [`Camera2d`](crate::Camera2d)
+    /// straight into its [`Image`], in one pass and without intermediate textures. The camera must
+    /// be alone on an image of the format `Rgba8Unorm`, without MSAA, HDR and
+    /// [`viewport`](Camera::viewport). Everything else it could draw, such as UI, is left out.
+    ///
+    /// The image is cleared to transparent, whatever the [`clear_color`](Camera::clear_color), and
+    /// then holds premultiplied colors in gamma 2.2, exactly as another camera would blend them. A
+    /// `ViewportNode` shows them as they are, and so does a `Sprite` with `DirectImage`.
+    Direct,
 }
 
 impl Default for CameraOutputMode {

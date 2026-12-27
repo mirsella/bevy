@@ -69,7 +69,7 @@ fn prepare_view_upscaling_pipelines(
     for (entity, view_target, camera, maybe_pipeline) in view_targets.iter() {
         let blend_state = if let Some(extracted_camera) = camera {
             match extracted_camera.output_mode {
-                CameraOutputMode::Skip => None,
+                CameraOutputMode::Skip | CameraOutputMode::Direct => None,
                 CameraOutputMode::Write { blend_state, .. } => {
                     match blend_state {
                         None => {

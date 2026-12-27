@@ -11,7 +11,7 @@ const VIEWPORT_TEXTURE: u32 = 8192u;
 const TEXT_GLYPH: u32 = 16384u;
 const TEXT_EFFECT_OUTLINE: u32 = 32768u;
 const TEXT_EFFECT_SHADOW: u32 = 65536u;
-const TEXT_GROUP: u32 = 131072u;
+const PICTURE: u32 = 131072u;
 const TEXT_GRADIENT: u32 = 262144u;
 
 fn enabled(flags: u32, mask: u32) -> bool {
@@ -263,12 +263,16 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let base_sample = textureSampleGrad(sprite_texture, sprite_sampler, in.uv, uv_dx, uv_dy);
 
-    if enabled(in.flags, TEXT_GROUP) {
+    if enabled(in.flags, PICTURE) {
         let straight = base_sample.rgb / max(base_sample.a, 0.00001);
+        var alpha = base_sample.a * in.color.a;
+        if enabled(in.flags, VIEWPORT_TEXTURE) {
+            alpha *= node_coverage(in.point, in.size, in.radius, in.border, in.flags);
+        }
 #ifdef MANUAL_SRGB
-        return vec4(straight, base_sample.a * in.color.a);
+        return vec4(straight, alpha);
 #else
-        return vec4(pow(max(straight, vec3(0.)), vec3(2.2)), base_sample.a * in.color.a);
+        return vec4(pow(max(straight, vec3(0.)), vec3(2.2)), alpha);
 #endif
     }
 

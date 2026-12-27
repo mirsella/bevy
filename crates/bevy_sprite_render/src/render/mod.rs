@@ -5,7 +5,9 @@ use core::ops::Range;
 
 use crate::ComputedTextureSlices;
 use bevy_asset::{load_embedded_asset, AssetEvent, AssetId, AssetServer, Assets, Handle};
-use bevy_camera::{visibility::ViewVisibility, Camera, Camera2d};
+use bevy_camera::{
+    visibility::ViewVisibility, Camera, Camera2d, CameraOutputMode, NormalizedRenderTarget,
+};
 use bevy_color::{ColorToComponents, LinearRgba};
 use bevy_core_pipeline::retained_image_view::RetainedImageViews;
 use bevy_core_pipeline::{
@@ -44,12 +46,12 @@ use bevy_render::{
     texture::{CachedTexture, FallbackImage, GpuImage, TextureCache},
     view::{
         texture_format_from_code, texture_format_to_code, ExtractedView, Msaa, ViewTarget,
-        ViewUniform, ViewUniformOffset, ViewUniforms,
+        ViewTargetAttachments, ViewUniform, ViewUniformOffset, ViewUniforms,
     },
     Extract,
 };
 use bevy_shader::{Shader, ShaderDefVal};
-use bevy_sprite::{Anchor, Sprite, SpriteScalingMode};
+use bevy_sprite::{Anchor, DirectImage, Sprite, SpriteScalingMode};
 use bevy_transform::components::GlobalTransform;
 use bevy_utils::default;
 use bytemuck::{Pod, Zeroable};
@@ -470,8 +472,9 @@ pub enum ExtractedTextEffect {
     Alpha = 1,
     Outline = 2,
     OutlinedShadow = 3,
-    /// Premultiplied gamma-space text group, with opacity applied on composition.
-    Group = 4,
+    /// A premultiplied picture in gamma 2.2: a text group or a [`DirectImage`]. The paint is only
+    /// its opacity.
+    Picture = 4,
 }
 
 pub struct ExtractedSprite {
@@ -495,6 +498,7 @@ pub enum ExtractedSpriteKind {
         rect: Option<Rect>,
         scaling_mode: Option<SpriteScalingMode>,
         custom_size: Option<Vec2>,
+        text_effect: ExtractedTextEffect,
     },
     /// Indexes into the list of [`ExtractedSlice`]s stored in the [`ExtractedSlices`] resource
     /// Used for elements composed from multiple sprites such as text or nine-patched borders
@@ -541,13 +545,22 @@ pub fn extract_sprites(
             &GlobalTransform,
             &Anchor,
             Option<&ComputedTextureSlices>,
+            Has<DirectImage>,
         )>,
     >,
 ) {
     extracted_sprites.sprites.clear();
     extracted_slices.slices.clear();
-    for (main_entity, render_entity, view_visibility, sprite, transform, anchor, slices) in
-        sprite_query.iter()
+    for (
+        main_entity,
+        render_entity,
+        view_visibility,
+        sprite,
+        transform,
+        anchor,
+        slices,
+        is_direct,
+    ) in sprite_query.iter()
     {
         if !view_visibility.get() {
             continue;
@@ -602,6 +615,11 @@ pub fn extract_sprites(
                     scaling_mode: sprite.image_mode.scale(),
                     // Pass the custom size
                     custom_size: sprite.custom_size,
+                    text_effect: if is_direct {
+                        ExtractedTextEffect::Picture
+                    } else {
+                        ExtractedTextEffect::None
+                    },
                 },
             });
         }
@@ -879,6 +897,7 @@ pub fn prepare_sprite_image_bind_groups(
                     rect,
                     scaling_mode,
                     custom_size,
+                    text_effect,
                 } => {
                     // By default, the size of the quad is the size of the texture
                     let mut quad_size = batch_image_size;
@@ -943,7 +962,7 @@ pub fn prepare_sprite_image_bind_groups(
                             &transform,
                             &extracted_sprite.color,
                             &uv_offset_scale,
-                            ExtractedTextEffect::default(),
+                            text_effect,
                         ));
 
                     current_batch.get_mut().range.end += 1;
@@ -1077,7 +1096,9 @@ pub fn prepare_srgb_sprite_textures(
     srgb_phases: Res<ViewSortedRenderPhases<SrgbTransparent2d>>,
 ) {
     for (entity, camera, view, msaa, current_texture) in &views {
-        if !srgb_phases.contains_key(&view.retained_view_entity) {
+        if !srgb_phases.contains_key(&view.retained_view_entity)
+            || matches!(camera.output_mode, CameraOutputMode::Direct)
+        {
             continue;
         }
 
@@ -1159,7 +1180,6 @@ pub fn srgb_sprite_pass(
     #[cfg(target_os = "ios")] composite: Query<(&ViewTarget, &SrgbCompositePipelineId)>,
     #[cfg(target_os = "ios")] pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
-    retained: Option<Res<RetainedImageViews>>,
 ) {
     let view_entity = view.entity();
     let (srgb_texture, view) = view.into_inner();
@@ -1194,10 +1214,7 @@ pub fn srgb_sprite_pass(
         multiview_mask: None,
     });
 
-    let recorded = retained.as_deref().is_some_and(|retained| {
-        record_retained_geometry(retained, phase, &mut render_pass, world, view_entity)
-    });
-    if !recorded && let Err(err) = phase.render(&mut render_pass, world, view_entity) {
+    if let Err(err) = phase.render(&mut render_pass, world, view_entity) {
         tracing::error!("Error rendering sRGB sprite phase: {err:?}");
     }
 
@@ -1206,15 +1223,79 @@ pub fn srgb_sprite_pass(
         && let Ok((target, pipeline_id)) = composite.get(view_entity)
     {
         drop(render_pass);
-        if draw_srgb_composite(target, srgb_texture, pipeline_id, &pipeline_cache, &mut ctx)
-            && let Some(retained) = retained
-        {
-            retained.record_composite(view_entity);
-        }
+        draw_srgb_composite(target, srgb_texture, pipeline_id, &pipeline_cache, &mut ctx);
     }
 }
 
-fn record_retained_geometry<'w>(
+/// Draws the sprites of a camera with [`CameraOutputMode::Direct`] into its image.
+pub fn direct_sprite_pass(
+    world: &World,
+    view: ViewQuery<(&ExtractedCamera, &ExtractedView, &Msaa)>,
+    srgb_phases: Res<ViewSortedRenderPhases<SrgbTransparent2d>>,
+    images: Res<RenderAssets<GpuImage>>,
+    attachments: Res<ViewTargetAttachments>,
+    mut ctx: RenderContext,
+    retained: Option<Res<RetainedImageViews>>,
+) {
+    let view_entity = view.entity();
+    let (camera, view, msaa) = view.into_inner();
+    if !matches!(camera.output_mode, CameraOutputMode::Direct) {
+        return;
+    }
+    let image = match &camera.target {
+        Some(NormalizedRenderTarget::Image(target)) => {
+            let Some(image) = images.get(target.handle.id()) else {
+                return;
+            };
+            Some(image)
+        }
+        _ => None,
+    };
+    let format = srgb_intermediate_format(false);
+    let Some(image) = image.filter(|image| {
+        image.texture.format() == format
+            && *msaa == Msaa::Off
+            && !camera.hdr
+            && camera.viewport.is_none()
+    }) else {
+        bevy_utils::once!(tracing::error!(
+            "A camera with `CameraOutputMode::Direct` draws nothing: its target must be an image \
+            of the format {format:?}, and it can't have MSAA, HDR or a viewport"
+        ));
+        return;
+    };
+    let Some(phase) = srgb_phases.get(&view.retained_view_entity) else {
+        return;
+    };
+
+    let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+        label: Some("direct_sprite_pass"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            // A screenshot takes the picture first and then puts it into the image itself.
+            view: (camera.target.as_ref())
+                .and_then(|target| attachments.get(target))
+                .map_or(&image.texture_view, |screenshot| &screenshot.view),
+            resolve_target: None,
+            ops: Operations {
+                load: LoadOp::Clear(LinearRgba::NONE.into()),
+                store: StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    let recorded = retained.as_deref().is_some_and(|retained| {
+        record_retained_draws(retained, phase, &mut render_pass, world, view_entity)
+    });
+    if !recorded && let Err(err) = phase.render(&mut render_pass, world, view_entity) {
+        tracing::error!("Error rendering sprites into an image: {err:?}");
+    }
+}
+
+fn record_retained_draws<'w>(
     retained: &RetainedImageViews,
     phase: &bevy_render::render_phase::SortedRenderPhase<SrgbTransparent2d>,
     render_pass: &mut TrackedRenderPass<'w>,
@@ -1258,7 +1339,7 @@ fn record_retained_geometry<'w>(
         complete &= render_pass.direct_draws() == before + 1;
     }
     if complete {
-        retained.record_geometry(view);
+        retained.record_drawn(view);
     }
     true
 }
@@ -1273,14 +1354,12 @@ pub fn srgb_composite_pass(
     srgb_phases: Res<ViewSortedRenderPhases<SrgbTransparent2d>>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
-    retained: Option<Res<RetainedImageViews>>,
 ) {
     #[cfg(target_os = "ios")]
     if bevy_render::pipelined_rendering::metal_srgb_pass_batching() {
         return;
     }
 
-    let view_entity = view.entity();
     let (view_target, srgb_texture, composite_pipeline_id, view) = view.into_inner();
 
     let Some(phase) = srgb_phases.get(&view.retained_view_entity) else {
@@ -1290,16 +1369,13 @@ pub fn srgb_composite_pass(
         return;
     }
 
-    let _composited = draw_srgb_composite(
+    draw_srgb_composite(
         view_target,
         srgb_texture,
         composite_pipeline_id,
         &pipeline_cache,
         &mut ctx,
     );
-    if _composited && let Some(retained) = retained {
-        retained.record_composite(view_entity);
-    }
 }
 
 fn draw_srgb_composite(
@@ -1308,19 +1384,19 @@ fn draw_srgb_composite(
     composite_pipeline_id: &SrgbCompositePipelineId,
     pipeline_cache: &PipelineCache,
     ctx: &mut RenderContext,
-) -> bool {
+) {
     let pipeline = match pipeline_cache.get_render_pipeline_state(composite_pipeline_id.0) {
-        CachedPipelineState::Queued | CachedPipelineState::Creating(_) => return false,
+        CachedPipelineState::Queued | CachedPipelineState::Creating(_) => return,
         CachedPipelineState::Err(err) => {
             tracing::error!("Skipping sRGB sprite composite pass: pipeline creation failed: {err}");
-            return false;
+            return;
         }
         CachedPipelineState::Ok(Pipeline::RenderPipeline(pipeline)) => pipeline,
         CachedPipelineState::Ok(Pipeline::ComputePipeline(_)) => {
             tracing::error!(
                 "Skipping sRGB sprite composite pass: cached pipeline is not a render pipeline"
             );
-            return false;
+            return;
         }
     };
 
@@ -1338,7 +1414,6 @@ fn draw_srgb_composite(
     render_pass.set_render_pipeline(pipeline);
     render_pass.set_bind_group(0, &srgb_texture.composite_bind_group, &[]);
     render_pass.draw(0..3, 0..1);
-    true
 }
 
 /// [`RenderCommand`] for sprite rendering.

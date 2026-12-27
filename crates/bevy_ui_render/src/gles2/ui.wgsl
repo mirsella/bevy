@@ -14,7 +14,7 @@ const VIEWPORT_TEXTURE = 0.5 / 8.0;
 const TEXT_GLYPH = 0.5 / 16.0;
 const TEXT_EFFECT_OUTLINE = 0.5 / 32.0;
 const TEXT_EFFECT_SHADOW = 0.5 / 64.0;
-const TEXT_GROUP = 0.5 / 128.0;
+const PICTURE = 0.5 / 128.0;
 const TEXT_GRADIENT = 0.5 / 256.0;
 
 // The flags of shader_flags in lib.rs without the gaps between them. That makes them small enough
@@ -140,8 +140,12 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     if !enabled(in.flags, TEXTURED) {
         return vec4(in.color.rgb, in.color.a * node_coverage(in));
     }
-    if enabled(in.flags, TEXT_GROUP) {
-        return vec4(texel.rgb / max(texel.a, 0.00001), texel.a * in.color.a);
+    if enabled(in.flags, PICTURE) {
+        var alpha = texel.a * in.color.a;
+        if enabled(in.flags, VIEWPORT_TEXTURE) {
+            alpha *= node_coverage(in);
+        }
+        return vec4(texel.rgb / max(texel.a, 0.00001), alpha);
     }
     if enabled(in.flags, TEXT_EFFECT_SHADOW) {
         var ink = texel.a;
