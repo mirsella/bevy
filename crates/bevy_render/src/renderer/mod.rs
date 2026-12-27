@@ -5,7 +5,7 @@ mod render_device;
 mod wgpu_wrapper;
 
 pub use render_context::{
-    CurrentView, FlushCommands, PendingCommandBuffers, RenderContext, RenderContextState, ViewQuery,
+    CurrentView, FlushCommands, PendingCommandBuffers, RenderContext, ViewQuery,
 };
 pub use render_device::*;
 

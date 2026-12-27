@@ -7,145 +7,130 @@ use bevy_ecs::change_detection::Tick;
 use bevy_ecs::component::ComponentId;
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::{FilteredAccessSet, QueryData, QueryFilter, QueryState};
-use bevy_ecs::system::{
-    Deferred, SystemBuffer, SystemMeta, SystemParam, SystemParamValidationError,
-};
+use bevy_ecs::system::{SystemMeta, SystemParam, SystemParamValidationError};
 use bevy_ecs::world::unsafe_world_cell::UnsafeWorldCell;
-use bevy_ecs::world::DeferredWorld;
-#[cfg(feature = "trace")]
-use bevy_log::info_span;
 use core::marker::PhantomData;
+use std::sync::{Mutex, MutexGuard};
 use wgpu::CommandBuffer;
 
 #[derive(Default)]
-struct PendingCommandBuffersInner {
+struct FrameCommands {
     buffers: Vec<CommandBuffer>,
-    encoders: Vec<CommandEncoder>,
+    /// Records what comes after `buffers`.
+    encoder: Option<CommandEncoder>,
 }
 
-wgpu_wrapper!(struct WgpuPendingCommandBuffersInner(PendingCommandBuffersInner));
+impl FrameCommands {
+    fn finish_encoder(&mut self) {
+        if let Some(encoder) = self.encoder.take() {
+            self.buffers.push(encoder.finish());
+        }
+    }
 
-/// A resource that holds command buffers and encoders that are pending submission to the render queue.
+    fn push(&mut self, buffers: impl IntoIterator<Item = CommandBuffer>) {
+        self.finish_encoder();
+        self.buffers.extend(buffers);
+    }
+
+    fn take_encoder(&mut self, render_device: &RenderDevice) -> CommandEncoder {
+        self.encoder.take().unwrap_or_else(|| {
+            render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
+        })
+    }
+}
+
+wgpu_wrapper! {
+    struct SharedFrameCommands(Mutex<FrameCommands>);
+    struct HeldEncoder(Option<CommandEncoder>);
+}
+
+impl Default for HeldEncoder {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+/// A resource that holds the commands of this frame until they are submitted to the render queue.
+///
+/// All systems record into one encoder, one after the other, since every encoder has memory and
+/// command buffers of its own that the driver has to set up for each frame.
 #[derive(Resource)]
-pub struct PendingCommandBuffers(WgpuPendingCommandBuffersInner);
+pub struct PendingCommandBuffers(SharedFrameCommands);
 
 impl Default for PendingCommandBuffers {
     fn default() -> Self {
-        Self(WgpuPendingCommandBuffersInner::new(
-            PendingCommandBuffersInner::default(),
-        ))
+        Self(SharedFrameCommands::new(Mutex::default()))
     }
 }
 
 impl PendingCommandBuffers {
-    pub fn push(&mut self, buffers: impl IntoIterator<Item = CommandBuffer>) {
-        self.0.buffers.extend(buffers);
+    fn lock(&self) -> MutexGuard<'_, FrameCommands> {
+        self.0.lock().unwrap()
     }
 
-    pub fn push_encoder(&mut self, encoder: CommandEncoder) {
-        self.0.encoders.push(encoder);
+    /// Adds finished command buffers, to run after everything recorded so far.
+    pub fn push(&self, buffers: impl IntoIterator<Item = CommandBuffer>) {
+        self.lock().push(buffers);
     }
 
-    pub fn take(&mut self) -> Vec<CommandBuffer> {
-        let encoders: Vec<_> = self.0.encoders.drain(..).collect();
-        for encoder in encoders {
-            self.0.buffers.push(encoder.finish());
-        }
-        core::mem::take(&mut self.0.buffers)
+    /// Returns the encoder that all systems of a frame share, creating it if there is none.
+    pub fn encoder(&mut self, render_device: &RenderDevice) -> &mut CommandEncoder {
+        let commands = self.0.get_mut().unwrap();
+        let encoder = commands.take_encoder(render_device);
+        commands.encoder.insert(encoder)
+    }
+
+    /// Finishes and returns everything recorded so far.
+    pub fn take(&self) -> Vec<CommandBuffer> {
+        let mut commands = self.lock();
+        commands.finish_encoder();
+        core::mem::take(&mut commands.buffers)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.buffers.is_empty() && self.0.encoders.is_empty()
+        self.len() == 0
     }
 
     pub fn len(&self) -> usize {
-        self.0.buffers.len() + self.0.encoders.len()
-    }
-}
-
-#[derive(Default)]
-struct RenderContextStateInner {
-    command_encoder: Option<CommandEncoder>,
-    command_buffers: Vec<CommandBuffer>,
-    render_device: Option<RenderDevice>,
-}
-
-wgpu_wrapper!(struct WgpuRenderContextStateInner(RenderContextStateInner));
-
-/// A resource that holds the current render context state, including command encoder and command buffers.
-/// This is used internally by the [`RenderContext`] system parameter. Implements [`SystemBuffer`] to flush
-/// command buffers at the end of each render system in topological system order.
-pub struct RenderContextState(WgpuRenderContextStateInner);
-
-impl Default for RenderContextState {
-    fn default() -> Self {
-        Self(WgpuRenderContextStateInner::new(
-            RenderContextStateInner::default(),
-        ))
-    }
-}
-
-impl RenderContextState {
-    fn flush_encoder(&mut self) {
-        if let Some(encoder) = self.0.command_encoder.take() {
-            self.0.command_buffers.push(encoder.finish());
-        }
-    }
-
-    fn command_encoder(&mut self) -> &mut CommandEncoder {
-        let render_device = self
-            .0
-            .render_device
-            .clone()
-            .expect("RenderDevice must be set before accessing command_encoder");
-
-        self.0.command_encoder.get_or_insert_with(|| {
-            render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
-        })
-    }
-
-    pub fn finish(&mut self) -> Vec<CommandBuffer> {
-        self.flush_encoder();
-        core::mem::take(&mut self.0.command_buffers)
-    }
-}
-
-impl SystemBuffer for RenderContextState {
-    fn queue(&mut self, _system_meta: &SystemMeta, mut world: DeferredWorld) {
-        #[cfg(feature = "trace")]
-        let _span =
-            info_span!("RenderContextState::apply", system = %_system_meta.name()).entered();
-
-        let inner = &mut *self.0;
-
-        // flush to ensure correct submission order
-        if let Some(encoder) = inner.command_encoder.take() {
-            inner.command_buffers.push(encoder.finish());
-        }
-
-        if !inner.command_buffers.is_empty() {
-            let mut pending = world.resource_mut::<PendingCommandBuffers>();
-            pending.push(core::mem::take(&mut inner.command_buffers));
-        }
-
-        inner.render_device = None;
+        let commands = self.lock();
+        commands.buffers.len() + usize::from(commands.encoder.is_some())
     }
 }
 
 /// A system parameter that provides access to a command encoder and render device for issuing
 /// rendering commands inside any system running beneath the root [`super::RenderGraph`] schedule in the
 /// [`super::render_system`] system.
+///
+/// Commands run in the order in which the systems ran. That is a fixed order because schedules run
+/// their systems one after the other by default in this fork: with a multithreaded executor, two
+/// systems could record at the same time, each into an encoder of its own.
 #[derive(SystemParam)]
 pub struct RenderContext<'w, 's> {
-    state: Deferred<'s, RenderContextState>,
+    // Not `ResMut`: systems that draw also read the whole `World`.
+    pending: Res<'w, PendingCommandBuffers>,
+    /// The encoder of the frame, from the system's first command until the system ends.
+    encoder: Local<'s, HeldEncoder>,
     render_device: Res<'w, RenderDevice>,
     diagnostics_recorder: Option<Res<'w, DiagnosticsRecorder>>,
 }
 
+impl Drop for RenderContext<'_, '_> {
+    fn drop(&mut self) {
+        self.return_encoder();
+    }
+}
+
 impl<'w, 's> RenderContext<'w, 's> {
-    fn ensure_device(&mut self) {
-        if self.state.0.render_device.is_none() {
-            self.state.0.render_device = Some(self.render_device.clone());
+    fn return_encoder(&mut self) {
+        if let Some(encoder) = self.encoder.take() {
+            let mut commands = self.pending.lock();
+            debug_assert!(
+                commands.encoder.is_none(),
+                "systems that record commands ran at the same time, so their order is not known"
+            );
+            // Loses no commands even then.
+            commands.finish_encoder();
+            commands.encoder = Some(encoder);
         }
     }
 
@@ -161,8 +146,8 @@ impl<'w, 's> RenderContext<'w, 's> {
 
     /// Returns the current command encoder, creating one if it does not already exist.
     pub fn command_encoder(&mut self) -> &mut CommandEncoder {
-        self.ensure_device();
-        self.state.command_encoder()
+        self.encoder
+            .get_or_insert_with(|| self.pending.lock().take_encoder(&self.render_device))
     }
 
     /// Begins a tracked render pass with the given descriptor.
@@ -170,30 +155,27 @@ impl<'w, 's> RenderContext<'w, 's> {
         &'a mut self,
         descriptor: RenderPassDescriptor<'_>,
     ) -> TrackedRenderPass<'a> {
-        self.ensure_device();
-
-        let command_encoder = self.state.0.command_encoder.get_or_insert_with(|| {
-            self.render_device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
-        });
-
-        let render_pass = command_encoder.begin_render_pass(&descriptor);
-        TrackedRenderPass::new(&self.render_device, render_pass)
+        let render_device = Res::clone(&self.render_device);
+        let render_pass = self.command_encoder().begin_render_pass(&descriptor);
+        TrackedRenderPass::new(&render_device, render_pass)
     }
 
     /// Adds a finished command buffer to be submitted later.
     pub fn add_command_buffer(&mut self, command_buffer: CommandBuffer) {
-        self.state.flush_encoder();
-        self.state.0.command_buffers.push(command_buffer);
+        self.return_encoder();
+        self.pending.push([command_buffer]);
     }
 }
 
 /// A system parameter that can be used to explicitly flush pending command buffers to the render queue.
-/// This is typically not necessary, as command buffers are automatically flushed at the end of each
-/// render system. However, in some cases it may be useful to flush command buffers earlier.
+/// This is typically not necessary, as they are submitted together after all cameras. However, in
+/// some cases it may be useful to flush command buffers earlier.
+///
+/// Flush before the system records anything: from its first command on, its [`RenderContext`] holds
+/// the encoder with what other systems recorded.
 #[derive(SystemParam)]
 pub struct FlushCommands<'w> {
-    pending: ResMut<'w, PendingCommandBuffers>,
+    pending: Res<'w, PendingCommandBuffers>,
     queue: Res<'w, super::RenderQueue>,
 }
 
@@ -305,4 +287,16 @@ unsafe impl<'a, D: QueryData + 'static, F: QueryFilter + 'static> SystemParam
 unsafe impl<'w, 's, D: bevy_ecs::query::ReadOnlyQueryData + 'static, F: QueryFilter + 'static>
     bevy_ecs::system::ReadOnlySystemParam for ViewQuery<'w, 's, D, F>
 {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_system_that_draws_can_read_the_world() {
+        // Panics if the parameters conflict.
+        IntoSystem::into_system(|_: &World, _: RenderContext, _: FlushCommands| {})
+            .initialize(&mut World::new());
+    }
 }

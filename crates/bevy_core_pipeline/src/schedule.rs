@@ -234,7 +234,7 @@ impl Display for RootView {
 }
 
 pub(crate) fn submit_pending_command_buffers(world: &mut World) {
-    let mut pending = world.resource_mut::<PendingCommandBuffers>();
+    let pending = world.resource::<PendingCommandBuffers>();
     #[cfg(feature = "trace")]
     let buffer_count = pending.len();
     let buffers = pending.take();
