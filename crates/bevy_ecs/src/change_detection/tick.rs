@@ -70,7 +70,7 @@ impl Tick {
     ///
     /// Nothing may write to `ticks` during this call.
     #[inline]
-    pub(crate) unsafe fn any_newer_than(
+    pub unsafe fn any_newer_than(
         ticks: &[UnsafeCell<Tick>],
         last_run: Tick,
         this_run: Tick,
