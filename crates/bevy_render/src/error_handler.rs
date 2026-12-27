@@ -2,9 +2,12 @@ use alloc::sync::Arc;
 use bevy_app::AppExit;
 use bevy_ecs::{
     event::Event,
+    message::MessageReader,
     resource::Resource,
+    system::Commands,
     world::{Mut, World},
 };
+use bevy_window::AppLifecycle;
 use std::sync::Mutex;
 use wgpu::ErrorSource;
 pub use wgpu_types::error::ErrorType;
@@ -14,7 +17,7 @@ use crate::{
     render_resource::PipelineCache,
     renderer::{wgpu_wrapper, RenderDevice},
     settings::RenderCreation,
-    FutureRenderResources, RenderStartup,
+    Extract, FutureRenderResources, RenderStartup,
 };
 
 /// Resource to indicate renderer behavior upon error.
@@ -51,8 +54,8 @@ pub struct RenderErrorHandler(
 
 impl RenderErrorHandler {
     fn handle(&self, error: &RenderError, main_world: &mut World, render_world: &mut World) {
-        if render_world.event_key::<RenderErrorDetected>().is_some() {
-            render_world.trigger(RenderErrorDetected);
+        if render_world.event_key::<DrawnFramesLost>().is_some() {
+            render_world.trigger(DrawnFramesLost);
         }
         match self.0(error, main_world, render_world) {
             RenderErrorPolicy::Ignore => {
@@ -70,9 +73,25 @@ impl RenderErrorHandler {
     }
 }
 
-/// Triggered in the render world before the error policy is applied.
+/// Triggered in the render world when the GPU may not have run the last frames: after an error,
+/// before its policy is applied, and when the app returns from the background, because iOS refuses
+/// what is submitted there and `wgpu` reports no error for it.
+///
+/// Whatever keeps something that it drew has to draw it again.
 #[derive(Event)]
-pub struct RenderErrorDetected;
+pub struct DrawnFramesLost;
+
+/// Reads the messages instead of the current state, because an app may resume in an update that
+/// leaves out the render world.
+pub(crate) fn redraw_after_resume(
+    mut lifecycle: Extract<MessageReader<AppLifecycle>>,
+    mut commands: Commands,
+) {
+    let resumed = |message: &&AppLifecycle| **message == AppLifecycle::WillResume;
+    if lifecycle.read().filter(resumed).count() > 0 {
+        commands.trigger(DrawnFramesLost);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -97,14 +116,12 @@ mod tests {
             &mut main,
             &mut render,
         );
-        assert!(render.event_key::<RenderErrorDetected>().is_none());
+        assert!(render.event_key::<DrawnFramesLost>().is_none());
 
         render.init_resource::<Notified>();
-        render.add_observer(
-            |_: On<RenderErrorDetected>, mut notified: ResMut<Notified>| {
-                notified.0 = true;
-            },
-        );
+        render.add_observer(|_: On<DrawnFramesLost>, mut notified: ResMut<Notified>| {
+            notified.0 = true;
+        });
         RenderErrorHandler(|_, _, render| {
             assert!(render.resource::<Notified>().0);
             RenderErrorPolicy::Ignore

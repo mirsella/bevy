@@ -19,7 +19,7 @@ use bevy_math::{Affine2, Mat2, UVec2, Vec2, Vec4, Vec4Swizzles};
 use bevy_mesh::VertexBufferLayout;
 use bevy_platform::collections::HashMap;
 use bevy_render::{
-    error_handler::RenderErrorDetected,
+    error_handler::DrawnFramesLost,
     render_phase::*,
     render_resource::{
         binding_types::{sampler, texture_2d, uniform_buffer},
@@ -101,10 +101,9 @@ pub(crate) fn add_picture_pass<T: 'static, Marker>(
         );
 }
 
-/// The frame that failed may have been the one to draw them. If the app goes on, they would stay
-/// empty.
+/// The lost frames may have been the ones to draw them, and they would stay empty.
 fn forget_pictures<T: 'static>(
-    _: On<RenderErrorDetected>,
+    _: On<DrawnFramesLost>,
     If(mut retained): If<ResMut<Retained<T>>>,
     If(mut total): If<ResMut<PictureBytes>>,
 ) {
@@ -659,6 +658,46 @@ impl<P: PhaseItem, T: 'static> RenderCommand<P> for SetPicture<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        prelude::{MaterialNode, UiMaterial, UiMaterialPlugin},
+        test_app::{assert_draws_again_after_a_resume, show, test_app},
+        RetainedUiMaterialPlugin,
+    };
+    use bevy_asset::{Asset, Assets};
+    use bevy_reflect::TypePath;
+    use bevy_ui::{px, Node};
+
+    #[derive(Asset, AsBindGroup, TypePath, Clone)]
+    struct Panel {}
+
+    impl UiMaterial for Panel {}
+
+    #[test]
+    fn pictures_are_drawn_again_after_a_resume() {
+        let mut app = test_app();
+        app.add_plugins((
+            UiMaterialPlugin::<Panel>::default(),
+            RetainedUiMaterialPlugin::<Panel>(|_| true),
+        ));
+        let panel = app
+            .world_mut()
+            .resource_mut::<Assets<Panel>>()
+            .add(Panel {});
+        let node = Node {
+            width: px(20),
+            height: px(20),
+            ..Default::default()
+        };
+        show(&mut app, (MaterialNode(panel), node));
+        assert_draws_again_after_a_resume(&mut app, |world| {
+            let mut entries = world
+                .resource::<Retained<Panel>>()
+                .pictures
+                .entries
+                .values();
+            entries.any(|entry| entry.picture.is_some() && entry.frames == PACE.stable_frames)
+        });
+    }
 
     #[test]
     fn nodes_between_pixels_read_whole_texels() {

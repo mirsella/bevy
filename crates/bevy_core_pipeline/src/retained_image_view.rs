@@ -19,7 +19,7 @@ use std::sync::{
 };
 
 use bevy_app::{App, Plugin};
-use bevy_render::error_handler::RenderErrorDetected;
+use bevy_render::error_handler::DrawnFramesLost;
 use bevy_render::{extract_component::ExtractComponentPlugin, RenderApp};
 
 /// Enables retention for private image views.
@@ -30,14 +30,12 @@ impl Plugin for RetainedImageViewPlugin {
         app.add_plugins(ExtractComponentPlugin::<RetainedImageView>::default());
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app.init_resource::<RetainedImageViews>();
-            render_app
-                .world_mut()
-                .add_observer(invalidate_on_render_error);
+            render_app.world_mut().add_observer(forget_lost_views);
         }
     }
 }
 
-fn invalidate_on_render_error(_: On<RenderErrorDetected>, mut views: ResMut<RetainedImageViews>) {
+fn forget_lost_views(_: On<DrawnFramesLost>, mut views: ResMut<RetainedImageViews>) {
     views.submitted.clear();
     views.next.clear();
     views.recorded.clear();
@@ -300,8 +298,8 @@ mod tests {
             stage: AtomicU8::new(Stage::Output as u8),
         });
         world.insert_resource(state);
-        world.add_observer(invalidate_on_render_error);
-        world.trigger(RenderErrorDetected);
+        world.add_observer(forget_lost_views);
+        world.trigger(DrawnFramesLost);
         let mut state = world.resource_mut::<RetainedImageViews>();
         assert!(state.submitted.is_empty());
         state.finish();

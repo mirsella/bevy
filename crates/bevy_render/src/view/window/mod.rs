@@ -1,6 +1,7 @@
 use crate::camera::extract_cameras;
 use crate::renderer::wgpu_wrapper;
 use crate::{
+    error_handler::redraw_after_resume,
     render_resource::{SurfaceTexture, TextureView},
     renderer::{RenderAdapter, RenderDevice, RenderInstance},
     Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderSystems,
@@ -35,7 +36,10 @@ impl Plugin for WindowRenderPlugin {
             render_app
                 .init_gpu_resource::<ExtractedWindows>()
                 .init_gpu_resource::<WindowSurfaces>()
-                .add_systems(ExtractSchedule, extract_windows.before(extract_cameras))
+                .add_systems(
+                    ExtractSchedule,
+                    (extract_windows.before(extract_cameras), redraw_after_resume),
+                )
                 .add_systems(
                     Render,
                     create_surfaces

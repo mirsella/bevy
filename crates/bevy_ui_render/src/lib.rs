@@ -17,6 +17,8 @@ pub use pictures::materials::RetainedUiMaterialPlugin;
 pub mod render_pass;
 mod surface;
 pub use surface::cache::UiCachedSurfaces;
+#[cfg(test)]
+mod test_app;
 mod text;
 pub mod ui_material;
 mod ui_material_pipeline;
@@ -2370,7 +2372,26 @@ pub fn prepare_uinodes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_app::{assert_draws_again_after_a_resume, show, test_app};
     use bevy_render::render_phase::DrawFunctionId;
+    use bevy_text::Font;
+    use bevy_ui::widget::Text;
+
+    #[test]
+    fn text_pages_are_drawn_again_after_a_resume() {
+        let mut app = test_app();
+        let font = include_bytes!("../../bevy_text/src/FiraMono-subset.ttf").to_vec();
+        let mut fonts = app.world_mut().resource_mut::<Assets<Font>>();
+        let font = TextFont {
+            font: fonts.add(Font::from_bytes(font)).into(),
+            ..Default::default()
+        };
+        // Only text with an opacity has a stored page.
+        show(&mut app, (Text::new("Text"), font, TextOpacity::default()));
+        assert_draws_again_after_a_resume(&mut app, |world| {
+            world.resource::<TextGroupCache>().stats().redrawn_groups > 0
+        });
+    }
 
     #[test]
     fn ui_items_get_their_own_entity_and_reuse_it_next_frame() {

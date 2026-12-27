@@ -26,7 +26,7 @@ use bevy_platform::collections::{HashMap, HashSet};
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_render::{
     camera::{ExtractedCamera, TemporalJitter},
-    error_handler::RenderErrorDetected,
+    error_handler::DrawnFramesLost,
     render_phase::{AddRenderCommand, RenderCommand, RenderCommandResult, TrackedRenderPass},
     render_resource::{
         binding_types::{sampler, texture_2d, uniform_buffer},
@@ -113,9 +113,8 @@ impl Plugin for SurfaceCachePlugin {
     }
 }
 
-/// The frame that failed may have been the one to rasterize them. If the app goes on, they would
-/// stay empty.
-fn forget_surfaces(_: On<RenderErrorDetected>, If(mut cache): If<ResMut<SurfaceCache>>) {
+/// The lost frames may have been the ones to rasterize them, and they would stay empty.
+fn forget_surfaces(_: On<DrawnFramesLost>, If(mut cache): If<ResMut<SurfaceCache>>) {
     *cache = SurfaceCache::default();
 }
 

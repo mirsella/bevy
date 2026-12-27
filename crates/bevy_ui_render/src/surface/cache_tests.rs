@@ -10,6 +10,7 @@ use crate::{
         tests::{projection as target_projection, shader_with_defs, Gpu, HEIGHT, WIDTH},
         ExtractedSurfaces, SurfacePipelineVariants, SurfaceShader,
     },
+    test_app::{assert_draws_again_after_a_resume, show, test_app},
     ui_mesh::DrawUiMesh,
     UiShaderVariants, QUAD_VERTEX_POSITIONS,
 };
@@ -23,8 +24,8 @@ use bevy_render::{
 };
 use bevy_sprite::BorderRect;
 use bevy_ui::{
-    ColorStop, ComputedUiRenderTargetInfo, Gradient, InterpolationColorSpace, LinearGradient,
-    ResolvedBorderRadius,
+    px, BackgroundColor, ColorStop, ComputedUiRenderTargetInfo, Gradient, InterpolationColorSpace,
+    LinearGradient, Node, ResolvedBorderRadius,
 };
 use wgpu::util::DeviceExt;
 use UiSurfaceCacheState::{Building, MemoryLimit, Reused, Warming};
@@ -83,6 +84,21 @@ fn every_raster_input_bit_participates_in_the_snapshot() {
     let mut matrix = original.projection;
     matrix[1] = (-0f32).to_bits();
     invalidates!(projection, matrix);
+}
+
+#[test]
+fn surfaces_are_drawn_again_after_a_resume() {
+    let mut app = test_app();
+    let node = Node {
+        width: px(20),
+        height: px(20),
+        ..Default::default()
+    };
+    show(&mut app, (node, BackgroundColor(Color::WHITE)));
+    assert_draws_again_after_a_resume(&mut app, |world| {
+        let mut entries = world.resource::<SurfaceCache>().entries.values();
+        entries.any(|entry| matches!(&entry.pixels, Some(pixels) if pixels.source.is_some()))
+    });
 }
 
 #[test]

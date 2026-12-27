@@ -13,6 +13,7 @@ use bevy_mesh::VertexBufferLayout;
 use bevy_platform::{collections::HashMap, time::Instant};
 use bevy_render::{
     diagnostic::RecordDiagnostics,
+    error_handler::DrawnFramesLost,
     render_asset::RenderAssets,
     render_resource::{binding_types::*, *},
     renderer::{
@@ -37,6 +38,7 @@ impl Plugin for TextGroupPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "text_group.wgsl");
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app.world_mut().add_observer(redraw_groups);
             render_app
                 .init_resource::<TextGroupCache>()
                 .add_systems(RenderStartup, init_pipeline)
@@ -51,6 +53,13 @@ impl Plugin for TextGroupPlugin {
                         .before(RenderGraphSystems::Render),
                 );
         }
+    }
+}
+
+/// The lost frames may have been the ones to draw them, and they would stay empty.
+fn redraw_groups(_: On<DrawnFramesLost>, mut cache: ResMut<TextGroupCache>) {
+    for group in cache.groups.values_mut() {
+        group.dirty |= !group.tiles.is_empty();
     }
 }
 
