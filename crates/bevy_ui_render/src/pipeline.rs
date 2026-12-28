@@ -1,4 +1,4 @@
-use crate::{UiShaderVariants, UiViewTarget};
+use crate::{kept::UiLayers, UiShaderVariants, UiViewTarget};
 use bevy_asset::{load_embedded_asset, AssetServer, Handle};
 use bevy_core_pipeline::FullscreenShader;
 use bevy_ecs::prelude::*;
@@ -14,6 +14,7 @@ use bevy_render::{
     view::{ExtractedView, ViewUniform},
 };
 use bevy_shader::Shader;
+use bevy_sprite_render::SrgbSpriteTexture;
 use bevy_utils::default;
 
 #[cfg(test)]
@@ -241,32 +242,43 @@ pub fn prepare_srgb_ui_textures(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
     mut texture_cache: ResMut<TextureCache>,
+    layers: Res<UiLayers>,
     views: Query<(Entity, &ExtractedView, &UiViewTarget)>,
-    cameras: Query<&bevy_render::camera::ExtractedCamera>,
+    cameras: Query<(
+        &bevy_render::camera::ExtractedCamera,
+        Option<&SrgbSpriteTexture>,
+    )>,
 ) {
     for (entity, view, camera) in &views {
         // UI uses the camera's offset viewport while drawing. Keep the full
         // attachment so that offset viewports fit and composite in place.
-        let size = cameras
-            .get(camera.0)
-            .expect("extracted UI camera")
+        let (camera, sprites) = cameras.get(camera.0).expect("extracted UI camera");
+        let size = camera
             .physical_target_size
             .expect("UI camera target size")
             .to_extents();
+        let format = ui_render_target_format(view.target_format);
 
-        let texture = texture_cache.get(
-            &render_device,
-            TextureDescriptor {
-                label: Some("srgb_ui_texture"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: ui_render_target_format(view.target_format),
-                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-        );
+        // The camera's sprites are in its main texture before the UI is drawn, so the UI can
+        // take over the texture they were drawn into, unless the UI's drawing is kept.
+        let sprites = sprites.map(SrgbSpriteTexture::result).filter(|sprites| {
+            !layers.enabled && sprites.texture.size() == size && sprites.texture.format() == format
+        });
+        let texture = sprites.cloned().unwrap_or_else(|| {
+            texture_cache.get(
+                &render_device,
+                TextureDescriptor {
+                    label: Some("srgb_ui_texture"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format,
+                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+            )
+        });
 
         commands.entity(entity).insert(SrgbUiTexture { texture });
     }

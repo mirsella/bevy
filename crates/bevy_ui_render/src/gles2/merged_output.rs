@@ -187,7 +187,7 @@ fn choose_merged_output(
             let sprites = if sprites.get(key)?.items.is_empty() {
                 &nothing.texture_view
             } else {
-                sprite_texture.view()
+                &sprite_texture.result().default_view
             };
             Some([sprites, &ui_texture.texture.default_view])
         })();

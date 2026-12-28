@@ -38,7 +38,7 @@ use bevy_shader::{load_shader_library, Shader};
 use bevy_sprite_render::text_group::{
     TextGradientSpan, TextGroupCache, TextGroupEffects, TextGroupPlugin, TextGroupStyleQuery,
 };
-use bevy_sprite_render::SpriteAssetEvents;
+use bevy_sprite_render::{prepare_srgb_sprite_textures, SpriteAssetEvents};
 use bevy_text::{InheritedTextOpacity, TextOpacity};
 use bevy_ui::widget::{
     ImageNode, ImageNodeSize, NodeImageMode, TextOutline, TextScroll, TextShadow, ViewportNode,
@@ -364,7 +364,9 @@ impl Plugin for UiRenderPlugin {
                     queue_uinodes.in_set(RenderSystems::Queue),
                     queue_srgb_ui_composite_pipelines.in_set(RenderSystems::Queue),
                     sort_phase_system::<TransparentUi>.in_set(RenderSystems::PhaseSort),
-                    prepare_srgb_ui_textures.in_set(RenderSystems::PrepareResources),
+                    prepare_srgb_ui_textures
+                        .in_set(RenderSystems::PrepareResources)
+                        .after(prepare_srgb_sprite_textures),
                     kept::prepare_layers
                         .in_set(RenderSystems::PrepareBindGroups)
                         .before(prepare_uinodes)

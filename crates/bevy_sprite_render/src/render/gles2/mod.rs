@@ -172,11 +172,3 @@ fn draw_alpha_planes(
         }
     }
 }
-
-impl SrgbSpriteTexture {
-    /// The result of [`srgb_sprite_pass`].
-    pub fn view(&self) -> &TextureView {
-        let resolved = self.resolve_texture.as_ref();
-        &resolved.unwrap_or(&self.texture).default_view
-    }
-}

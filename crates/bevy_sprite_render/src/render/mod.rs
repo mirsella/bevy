@@ -1093,6 +1093,13 @@ pub struct SrgbSpriteTexture {
     composite_bind_group: BindGroup,
 }
 
+impl SrgbSpriteTexture {
+    /// The result of [`srgb_sprite_pass`]. Nothing reads it after the camera's main pass.
+    pub fn result(&self) -> &CachedTexture {
+        self.resolve_texture.as_ref().unwrap_or(&self.texture)
+    }
+}
+
 pub fn prepare_srgb_sprite_textures(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
