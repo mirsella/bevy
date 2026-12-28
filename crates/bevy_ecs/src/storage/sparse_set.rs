@@ -10,20 +10,18 @@ use bevy_ptr::{OwningPtr, Ptr};
 use core::{cell::UnsafeCell, hash::Hash, marker::PhantomData, num::NonZero, panic::Location};
 use nonmax::{NonMaxU16, NonMaxU32, NonMaxUsize};
 
-/// A map from `I` to `V` implemented as a `Vec<Option<V>>` that begins at its lowest key.
+/// A map from `I` to `V` implemented as a `Vec<Option<V>>`.
 ///
 /// The key type, `I`, must implement [`SparseSetIndex`]
 /// to allow conversion to and from array indexes.
 ///
-/// This supports fast O(1) lookups, since they are a subtraction and an array indexing operation.
+/// This supports fast O(1) lookups, since they are simple
+/// array indexing operations with no calculations.
 ///
 /// However, it may use a lot of excess memory if the
-/// values are large or its keys lie far apart. A single key takes a single value, however high it is,
-/// which matters for resources: each has a set of its own with one entity in it.
+/// values are large or the set is sparsely populated.
 #[derive(Debug)]
 pub(crate) struct SparseArray<I, V = I> {
-    /// The key of the first value.
-    start: usize,
     values: Vec<Option<V>>,
     marker: PhantomData<I>,
 }
@@ -108,7 +106,6 @@ impl<I, V> SparseArray<I, V> {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            start: 0,
             values: Vec::new(),
             marker: PhantomData,
         }
@@ -116,12 +113,6 @@ impl<I, V> SparseArray<I, V> {
 }
 
 impl<I: SparseSetIndex, V> SparseArray<I, V> {
-    /// The place of `index` in `values`, out of bounds for an index below the first one.
-    #[inline]
-    fn place(&self, index: I) -> usize {
-        index.sparse_set_index().wrapping_sub(self.start)
-    }
-
     /// Returns `true` if the collection contains a value for the specified `index`.
     #[inline]
     pub fn contains(&self, index: I) -> bool {
@@ -133,7 +124,8 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
     /// Returns `None` if `index` does not have a value or if `index` is out of bounds.
     #[inline]
     pub fn get(&self, index: I) -> Option<&V> {
-        self.values.get(self.place(index)).and_then(Option::as_ref)
+        let index = index.sparse_set_index();
+        self.values.get(index).and_then(Option::as_ref)
     }
 
     /// Inserts `value` at `index` in the array.
@@ -146,27 +138,10 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
     #[inline]
     pub fn insert(&mut self, index: I, value: V) {
         let index = index.sparse_set_index();
-        if self.values.is_empty() {
-            self.start = index;
-        } else if index < self.start {
-            self.start_at_or_below(index);
+        if index >= self.values.len() {
+            self.values.resize_with(index + 1, || None);
         }
-        let place = index - self.start;
-        if place >= self.values.len() {
-            self.values.resize_with(place + 1, || None);
-        }
-        self.values[place] = Some(value);
-    }
-
-    /// Moves the values up, so that `index` has a place below them.
-    #[cold]
-    fn start_at_or_below(&mut self, index: usize) {
-        // At least as many new places as there are values, so that a run of falling keys does not move them each time.
-        let start = index.min(self.start.saturating_sub(self.values.len()));
-        let added = self.start - start;
-        self.values
-            .splice(0..0, core::iter::repeat_with(|| None).take(added));
-        self.start = start;
+        self.values[index] = Some(value);
     }
 
     /// Returns a mutable reference to the value at `index`.
@@ -174,8 +149,8 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
     /// Returns `None` if `index` does not have a value or if `index` is out of bounds.
     #[inline]
     pub fn get_mut(&mut self, index: I) -> Option<&mut V> {
-        let place = self.place(index);
-        self.values.get_mut(place).and_then(Option::as_mut)
+        let index = index.sparse_set_index();
+        self.values.get_mut(index).and_then(Option::as_mut)
     }
 
     /// Removes and returns the value stored at `index`.
@@ -183,8 +158,8 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
     /// Returns `None` if `index` did not have a value or if `index` is out of bounds.
     #[inline]
     pub fn remove(&mut self, index: I) -> Option<V> {
-        let place = self.place(index);
-        self.values.get_mut(place).and_then(Option::take)
+        let index = index.sparse_set_index();
+        self.values.get_mut(index).and_then(Option::take)
     }
 
     /// Removes all of the values stored within.
@@ -198,14 +173,74 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
     /// which may be slow even if the array is sparsely populated.
     #[inline]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (I, &V)> {
-        self.values
-            .iter()
-            .enumerate()
-            .filter_map(|(place, value)| {
-                value
-                    .as_ref()
-                    .map(|value| (SparseSetIndex::get_sparse_set_index(self.start + place), value))
-            })
+        self.values.iter().enumerate().filter_map(|(index, value)| {
+            value
+                .as_ref()
+                .map(|value| (SparseSetIndex::get_sparse_set_index(index), value))
+        })
+    }
+}
+
+/// The rows of the entities in a sparse set, in an array that begins at the lowest entity.
+///
+/// Every resource type has a set of its own with one entity in it, however high that entity's index is.
+#[derive(Debug, Default)]
+struct EntityRows {
+    /// The index of the entity whose row comes first.
+    start: usize,
+    rows: SparseArray<usize, TableRow>,
+}
+
+impl EntityRows {
+    /// The place of `entity` in `rows`, out of bounds for an entity below the first one.
+    #[inline]
+    fn place(&self, entity: EntityIndex) -> usize {
+        entity.sparse_set_index().wrapping_sub(self.start)
+    }
+
+    #[inline]
+    fn contains(&self, entity: EntityIndex) -> bool {
+        self.rows.contains(self.place(entity))
+    }
+
+    #[inline]
+    fn get(&self, entity: EntityIndex) -> Option<&TableRow> {
+        self.rows.get(self.place(entity))
+    }
+
+    #[inline]
+    fn get_mut(&mut self, entity: EntityIndex) -> Option<&mut TableRow> {
+        self.rows.get_mut(self.place(entity))
+    }
+
+    #[inline]
+    fn insert(&mut self, entity: EntityIndex, row: TableRow) {
+        let index = entity.sparse_set_index();
+        if self.rows.values.is_empty() {
+            self.start = index;
+        } else if index < self.start {
+            self.start_at_or_below(index);
+        }
+        self.rows.insert(index - self.start, row);
+    }
+
+    /// Moves the rows up, so that `index` has a place below them.
+    #[cold]
+    fn start_at_or_below(&mut self, index: usize) {
+        let rows = &mut self.rows.values;
+        // At least as many new places as there are rows, so that a run of falling entities does not move them each time.
+        let start = index.min(self.start.saturating_sub(rows.len()));
+        rows.splice(0..0, core::iter::repeat_n(None, self.start - start));
+        self.start = start;
+    }
+
+    #[inline]
+    fn remove(&mut self, entity: EntityIndex) -> Option<TableRow> {
+        self.rows.remove(self.place(entity))
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
     }
 }
 
@@ -223,7 +258,7 @@ pub struct ComponentSparseSet {
     entities: Vec<EntityIndex>,
     #[cfg(debug_assertions)]
     entities: Vec<Entity>,
-    sparse: SparseArray<EntityIndex, TableRow>,
+    sparse: EntityRows,
     /// The entity whose value resource lookups return. Follows [`ResourceEntities`], and is `None`
     /// for components that are not resources.
     ///
@@ -974,13 +1009,14 @@ impl SparseSets {
 
 #[cfg(test)]
 mod tests {
-    use super::{SparseArray, SparseSets};
+    use super::{EntityRows, SparseSets};
     use crate::{
         component::{Component, ComponentDescriptor, ComponentId, ComponentInfo},
         entity::{Entity, EntityIndex},
-        storage::{ImmutableSparseSet, SparseSet},
+        storage::{ImmutableSparseSet, SparseSet, TableRow},
     };
     use alloc::{vec, vec::Vec};
+    use nonmax::NonMaxU32;
 
     #[derive(Debug, Eq, PartialEq)]
     struct Foo(usize);
@@ -1013,32 +1049,34 @@ mod tests {
     }
 
     #[test]
-    fn a_sparse_array_holds_its_own_range_of_keys_only() {
-        let mut array = SparseArray::<usize, usize>::new();
-        assert_eq!(array.get(0), None);
+    fn a_sets_rows_reach_from_its_lowest_to_its_highest_entity_only() {
+        let entity = |index| EntityIndex::from_raw_u32(index).unwrap();
+        let row = |index| TableRow::new(NonMaxU32::new(index).unwrap());
+        let mut rows = EntityRows::default();
+        assert_eq!(rows.get(entity(0)), None);
 
-        array.insert(5000, 0);
-        assert_eq!(array.values.capacity(), 4, "one key takes one allocation");
+        rows.insert(entity(5000), row(0));
+        assert_eq!(rows.rows.values.len(), 1, "one entity takes one place");
 
         // Above, below, right below, far below, and over an existing one.
-        let keys = [5000, 5003, 4990, 4989, 7, 5003];
-        for (value, key) in keys.into_iter().enumerate() {
-            array.insert(key, value);
+        for (value, index) in (0..).zip([5000, 5003, 4990, 4989, 7, 5003]) {
+            rows.insert(entity(index), row(value));
         }
         let held = [(7, 4), (4989, 3), (4990, 2), (5000, 0), (5003, 5)];
-        assert!(array.iter().map(|(key, value)| (key, *value)).eq(held));
-        for key in 0..5010 {
-            let expected = held.iter().find(|(held, _)| *held == key);
-            assert_eq!(array.get(key), expected.map(|(_, value)| value));
-            assert_eq!(array.contains(key), expected.is_some());
+        for index in 0..5010 {
+            let expected = held.iter().find(|(held, _)| *held == index);
+            let expected = expected.map(|(_, value)| row(*value));
+            assert_eq!(rows.get(entity(index)).copied(), expected);
+            assert_eq!(rows.contains(entity(index)), expected.is_some());
         }
 
-        assert_eq!(array.remove(7), Some(4));
-        assert_eq!(array.remove(6), None);
-        assert_eq!(array.get_mut(7), None);
-        array.clear();
-        array.insert(3, 1);
-        assert!(array.iter().map(|(key, value)| (key, *value)).eq([(3, 1)]));
+        assert_eq!(rows.remove(entity(7)), Some(row(4)));
+        assert_eq!(rows.remove(entity(6)), None);
+        assert_eq!(rows.get_mut(entity(7)), None);
+        rows.clear();
+        rows.insert(entity(3), row(1));
+        assert_eq!(rows.get(entity(3)), Some(&row(1)));
+        assert_eq!(rows.get(entity(5000)), None);
     }
 
     #[test]
