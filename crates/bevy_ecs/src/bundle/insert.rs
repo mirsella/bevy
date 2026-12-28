@@ -610,8 +610,8 @@ impl BundleInfo {
                     components,
                     observers,
                     table_id,
-                    table_components,
-                    sparse_set_components,
+                    &table_components,
+                    &sparse_set_components,
                 )
             };
 

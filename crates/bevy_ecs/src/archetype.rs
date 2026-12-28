@@ -29,11 +29,11 @@ use crate::{
     storage::{TableId, TableRow},
 };
 use alloc::{boxed::Box, vec, vec::Vec};
-use bevy_platform::collections::{hash_map::Entry, HashMap};
-use core::{
-    hash::Hash,
-    ops::{Index, IndexMut, RangeFrom},
+use bevy_platform::{
+    collections::{HashMap, HashTable},
+    hash::fixed_hash_one,
 };
+use core::ops::{Index, IndexMut, RangeFrom};
 use nonmax::NonMaxU32;
 
 #[derive(Event)]
@@ -416,13 +416,12 @@ impl Archetype {
         observers: &Observers,
         id: ArchetypeId,
         table_id: TableId,
-        table_components: impl Iterator<Item = ComponentId>,
-        sparse_set_components: impl Iterator<Item = ComponentId>,
+        table_components: &[ComponentId],
+        sparse_set_components: &[ComponentId],
     ) -> Self {
         let mut flags = ArchetypeFlags::empty();
-        let mut ids: Vec<ComponentId> = table_components.collect();
-        let table_component_count = ids.len();
-        ids.extend(sparse_set_components);
+        let ids: Box<[ComponentId]> = [table_components, sparse_set_components].concat().into();
+        let table_component_count = table_components.len();
         let len = ids
             .iter()
             .map(|id| ComponentBits::position(*id).0 + 1)
@@ -444,7 +443,7 @@ impl Archetype {
             id,
             table_id,
             entities: Vec::new(),
-            components: ids.into_boxed_slice(),
+            components: ids,
             table_component_count,
             component_bits: component_bits.into_boxed_slice(),
             edges: Default::default(),
@@ -521,6 +520,11 @@ impl Archetype {
         self.components[self.table_component_count..]
             .iter()
             .copied()
+    }
+
+    /// The components in tables and those in sparse sets, which no two archetypes share.
+    fn identity(&self) -> (&[ComponentId], &[ComponentId]) {
+        self.components.split_at(self.table_component_count)
     }
 
     /// Returns a slice of all of the components in the archetype.
@@ -760,12 +764,6 @@ impl ArchetypeGeneration {
     }
 }
 
-#[derive(Hash, PartialEq, Eq)]
-struct ArchetypeComponents {
-    table_components: Box<[ComponentId]>,
-    sparse_set_components: Box<[ComponentId]>,
-}
-
 /// Maps a [`ComponentId`] to the [`Archetypes`]([`Archetype`]) that contain the [`Component`](crate::component::Component),
 /// in the order in which they were created.
 pub type ComponentIndex = HashMap<ComponentId, Vec<ArchetypeId>>;
@@ -778,8 +776,8 @@ pub type ComponentIndex = HashMap<ComponentId, Vec<ArchetypeId>>;
 /// [module level documentation]: crate::archetype
 pub struct Archetypes {
     pub(crate) archetypes: Vec<Archetype>,
-    /// find the archetype id by the archetype's components
-    by_components: HashMap<ArchetypeComponents, ArchetypeId>,
+    /// Finds an archetype by its components, which only the archetype itself lists.
+    by_components: HashTable<ArchetypeId>,
     /// find all the archetypes that contain a component
     pub(crate) by_component: ComponentIndex,
 }
@@ -788,7 +786,7 @@ impl Archetypes {
     pub(crate) fn new() -> Self {
         let mut archetypes = Archetypes {
             archetypes: Vec::new(),
-            by_components: Default::default(),
+            by_components: HashTable::new(),
             by_component: Default::default(),
         };
         // SAFETY: Empty archetype has no components
@@ -797,8 +795,8 @@ impl Archetypes {
                 &Components::default(),
                 &Observers::default(),
                 TableId::empty(),
-                Vec::new(),
-                Vec::new(),
+                &[],
+                &[],
             );
         }
         archetypes
@@ -901,37 +899,32 @@ impl Archetypes {
         components: &Components,
         observers: &Observers,
         table_id: TableId,
-        table_components: Vec<ComponentId>,
-        sparse_set_components: Vec<ComponentId>,
+        table_components: &[ComponentId],
+        sparse_set_components: &[ComponentId],
     ) -> (ArchetypeId, bool) {
-        let archetype_identity = ArchetypeComponents {
-            sparse_set_components: sparse_set_components.into_boxed_slice(),
-            table_components: table_components.into_boxed_slice(),
-        };
-
         let archetypes = &mut self.archetypes;
-        let component_index = &mut self.by_component;
-        match self.by_components.entry(archetype_identity) {
-            Entry::Occupied(occupied) => (*occupied.get(), false),
-            Entry::Vacant(vacant) => {
-                let ArchetypeComponents {
-                    table_components,
-                    sparse_set_components,
-                } = vacant.key();
-                let id = ArchetypeId::new(archetypes.len());
-                archetypes.push(Archetype::new(
-                    components,
-                    component_index,
-                    observers,
-                    id,
-                    table_id,
-                    table_components.iter().copied(),
-                    sparse_set_components.iter().copied(),
-                ));
-                vacant.insert(id);
-                (id, true)
-            }
+        let identity = (table_components, sparse_set_components);
+        let hash = fixed_hash_one(identity);
+        if let Some(id) = self
+            .by_components
+            .find(hash, |id| archetypes[id.index()].identity() == identity)
+        {
+            return (*id, false);
         }
+        let id = ArchetypeId::new(archetypes.len());
+        archetypes.push(Archetype::new(
+            components,
+            &mut self.by_component,
+            observers,
+            id,
+            table_id,
+            table_components,
+            sparse_set_components,
+        ));
+        self.by_components.insert_unique(hash, id, |id| {
+            fixed_hash_one(archetypes[id.index()].identity())
+        });
+        (id, true)
     }
 
     /// Clears all entities from all archetypes.

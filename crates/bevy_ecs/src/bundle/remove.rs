@@ -415,8 +415,8 @@ impl BundleInfo {
                 components,
                 observers,
                 next_table_id,
-                next_table_components,
-                next_sparse_set_components,
+                &next_table_components,
+                &next_sparse_set_components,
             );
             (Some(new_archetype_id), is_new_created)
         };

@@ -5,8 +5,8 @@ use crate::{
     query::DebugCheckedUnwrap,
     storage::{AbortOnPanic, ImmutableSparseSet},
 };
-use alloc::{boxed::Box, vec, vec::Vec};
-use bevy_platform::collections::HashMap;
+use alloc::{vec, vec::Vec};
+use bevy_platform::{collections::HashTable, hash::fixed_hash_one};
 use bevy_ptr::{OwningPtr, Ptr, UnsafeCellDeref};
 pub use column::*;
 use core::{
@@ -644,7 +644,8 @@ impl Table {
 /// Can be accessed via [`Storages`](crate::storage::Storages)
 pub struct Tables {
     tables: Vec<Table>,
-    table_ids: HashMap<Box<[ComponentId]>, TableId>,
+    /// Finds a table by its components, which only the table itself lists.
+    ids: HashTable<TableId>,
     /// Every table that holds entities, so queries can pass over the others without reading them.
     pub(crate) occupied: FixedBitSet,
 }
@@ -654,7 +655,7 @@ impl Default for Tables {
         let empty_table = TableBuilder::with_capacity(0, 0).build();
         Tables {
             tables: vec![empty_table],
-            table_ids: HashMap::default(),
+            ids: HashTable::new(),
             occupied: FixedBitSet::with_capacity(1),
         }
     }
@@ -716,22 +717,23 @@ impl Tables {
         }
 
         let tables = &mut self.tables;
-        let occupied = &mut self.occupied;
-        let (_key, value) = self
-            .table_ids
-            .raw_entry_mut()
-            .from_key(component_ids)
-            .or_insert_with(|| {
-                let mut table = TableBuilder::with_capacity(0, component_ids.len());
-                for component_id in component_ids {
-                    table = table.add_column(components.get_info_unchecked(*component_id));
-                }
-                tables.push(table.build());
-                occupied.grow(tables.len());
-                (component_ids.into(), TableId::from_usize(tables.len() - 1))
-            });
-
-        *value
+        let hash = fixed_hash_one(component_ids);
+        if let Some(id) = self.ids.find(hash, |id| {
+            tables[id.as_usize()].columns.indices() == component_ids
+        }) {
+            return *id;
+        }
+        let mut table = TableBuilder::with_capacity(0, component_ids.len());
+        for component_id in component_ids {
+            table = table.add_column(components.get_info_unchecked(*component_id));
+        }
+        let id = TableId::from_usize(tables.len());
+        tables.push(table.build());
+        self.occupied.grow(tables.len());
+        self.ids.insert_unique(hash, id, |id| {
+            fixed_hash_one(tables[id.as_usize()].columns.indices())
+        });
+        id
     }
 
     /// Iterates through all of the tables stored within in [`TableId`] order.
