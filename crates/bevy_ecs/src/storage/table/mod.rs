@@ -410,7 +410,13 @@ impl Table {
     pub(crate) fn reserve(&mut self, additional: usize) {
         if (self.capacity() - self.entity_count() as usize) < additional {
             let column_cap = self.capacity();
-            self.entities.reserve(additional);
+            if column_cap == 0 && additional == 1 {
+                // Many tables only see entities pass through, one at a time, on the way to the table
+                // of their last component. A `Vec` would start with room for four.
+                self.entities.reserve_exact(1);
+            } else {
+                self.entities.reserve(additional);
+            }
 
             // use entities vector capacity as driving capacity for all related allocations
             let new_capacity = self.entities.capacity();
@@ -994,7 +1000,7 @@ mod tests {
         world.release_empty_tables();
         let tables = &world.storages().tables;
         assert_eq!(tables[emptied].entity_capacity(), 0);
-        assert_ne!(tables[kept].entity_capacity(), 0);
+        assert_eq!(tables[kept].entity_capacity(), 1);
         assert_eq!(world.get(stays), Some(&Name("stays".into())));
 
         // Once more, now that there is nothing left to free.
