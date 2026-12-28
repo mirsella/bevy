@@ -52,7 +52,7 @@ use core::time::Duration;
 pub use crossbeam_channel::TrySendError;
 
 #[cfg(feature = "std")]
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
 
 /// Adds time functionality to Apps.
 #[derive(Default)]
@@ -159,13 +159,15 @@ pub fn time_system(
             *has_received_time = true;
             Some(new_time)
         }
-        Some(Err(_)) => {
+        // No render update came before this one, as in the background on iOS. The clock below is
+        // later than any time sent so far and earlier than any still to come.
+        Some(Err(TryRecvError::Empty)) | None => None,
+        Some(Err(TryRecvError::Disconnected)) => {
             if *has_received_time {
-                log::warn!("time_system did not receive the time from the render world! Calculations depending on the time may be incorrect.");
+                log::warn!("time_system lost the render world, which sends it the time! Calculations depending on the time may be incorrect.");
             }
             None
         }
-        None => None,
     };
 
     match update_strategy.as_ref() {
@@ -189,7 +191,7 @@ pub fn time_system(
 #[cfg(test)]
 #[expect(clippy::print_stdout, reason = "Allowed in tests.")]
 mod tests {
-    use crate::{Fixed, Time, TimePlugin, TimeUpdateStrategy, Virtual};
+    use crate::{Fixed, Real, Time, TimePlugin, TimeUpdateStrategy, Virtual};
     use bevy_app::{App, FixedUpdate, Startup, Update};
     use bevy_ecs::{
         message::{
@@ -198,6 +200,7 @@ mod tests {
         resource::Resource,
         system::{Local, Res, ResMut},
     };
+    use bevy_platform::time::Instant;
     use core::error::Error;
     use core::time::Duration;
     use std::println;
@@ -242,6 +245,29 @@ mod tests {
         );
 
         *frame_count += 1;
+    }
+
+    #[test]
+    fn updates_without_a_sent_time_read_the_clock() {
+        let (sender, receiver) = crate::create_time_channels();
+        let mut app = App::new();
+        app.add_plugins(TimePlugin).insert_resource(receiver);
+        let mut update = || {
+            app.update();
+            app.world().resource::<Time<Real>>().last_update().unwrap()
+        };
+
+        let sent = Instant::now();
+        sender.0.try_send(sent).unwrap();
+        assert_eq!(update(), sent);
+
+        let before = Instant::now();
+        let unsent = update();
+        assert!(before <= unsent && unsent <= Instant::now());
+
+        let resumed = Instant::now();
+        sender.0.try_send(resumed).unwrap();
+        assert_eq!(update(), resumed);
     }
 
     #[test]
