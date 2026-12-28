@@ -649,6 +649,37 @@ mod tests {
     }
 
     #[test]
+    fn a_glyph_leaves_older_atlases_as_they_are() {
+        let font = swash::FontRef::from_index(include_bytes!("FiraMono-subset.ttf"), 0).unwrap();
+        let mut context = swash::scale::ScaleContext::new();
+        let mut textures = Assets::default();
+        let mut atlases = FontAtlasSet::default();
+        for _ in 0..3 {
+            let size = UVec2::splat(INITIAL_ATLAS_SIZE);
+            atlases.add_atlas(FontAtlas::new(
+                &mut textures,
+                size,
+                FontSmoothing::AntiAliased,
+            ));
+        }
+        let mut scaler = context.builder(font).size(12.0).hint(false).build();
+        atlases
+            .font(font_atlas_key(12.0, None))
+            .add(&mut textures, &mut scaler, font.charmap().map('A'))
+            .unwrap();
+        let filled = |atlas: &FontAtlas| !atlas.texture_atlas.textures.is_empty();
+        assert!(!filled(&atlases.atlases()[0]));
+        assert_eq!(
+            atlases
+                .atlases()
+                .iter()
+                .filter(|atlas| filled(atlas))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn effects_without_strokes_only_need_a_filtering_texel() {
         let font = swash::FontRef::from_index(include_bytes!("FiraMono-subset.ttf"), 0).unwrap();
         let mut context = swash::scale::ScaleContext::new();

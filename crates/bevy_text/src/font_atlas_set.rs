@@ -31,6 +31,11 @@ pub struct FontAtlasKey {
     pub outline_width_bits: Option<u32>,
 }
 
+/// A new glyph is packed into one of this many newest atlases of its smoothing, or a new one. Glyphs
+/// that come together then lie together, so their atlases are free again once their texts are gone.
+/// An older atlas may have room left, but one lasting glyph would keep all of it.
+const ATLASES_FILLED: usize = 2;
+
 /// The rasterized glyphs of all fonts, by their ID, and the [`FontAtlas`]es they lie in together.
 #[derive(Debug, Default, Resource)]
 pub struct FontAtlasSet {
@@ -101,7 +106,7 @@ impl FontGlyphs<'_> {
         self.glyphs.get(&glyph_id).cloned()
     }
 
-    /// Rasterizes a glyph with `scaler` and adds it to the first atlas with room for it.
+    /// Rasterizes a glyph with `scaler` and adds it to the newest atlases with room for it.
     pub fn add(
         &mut self,
         textures: &mut Assets<Image>,
@@ -118,10 +123,14 @@ impl FontGlyphs<'_> {
         )?;
 
         let mut place = None;
-        for atlas in self.atlases.iter_mut() {
-            if atlas.font_smoothing == font_smoothing
-                && let Some(rect) = atlas.add_glyph(textures, &glyph)?
-            {
+        for atlas in self
+            .atlases
+            .iter_mut()
+            .rev()
+            .filter(|atlas| atlas.font_smoothing == font_smoothing)
+            .take(ATLASES_FILLED)
+        {
+            if let Some(rect) = atlas.add_glyph(textures, &glyph)? {
                 place = Some((atlas.texture.id(), rect));
                 break;
             }
