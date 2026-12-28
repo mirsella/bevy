@@ -192,6 +192,7 @@ impl<M: Message> Messages<M> {
     /// If you need access to the messages that were removed, consider using [`Messages::update_drain`].
     pub fn update(&mut self) {
         core::mem::swap(&mut self.messages_a, &mut self.messages_b);
+        self.messages_b.release_unused();
         self.messages_b.clear();
         self.messages_b.start_message_count = self.message_count;
         debug_assert_eq!(
@@ -333,6 +334,20 @@ pub(crate) struct MessageSequence<M: Message> {
     pub(crate) start_message_count: usize,
 }
 
+impl<M: Message> MessageSequence<M> {
+    /// The room for messages that a sequence keeps when none arrive.
+    const ROOM_KEPT: usize = 4;
+
+    /// Gives the memory back if the sequence stayed empty since it was last cleared. Otherwise every
+    /// type would keep room for its largest burst. Those come when a whole scene despawns, which
+    /// writes one message for each component of each entity.
+    fn release_unused(&mut self) {
+        if self.messages.is_empty() && self.messages.capacity() > Self::ROOM_KEPT {
+            self.messages = Vec::new();
+        }
+    }
+}
+
 // Derived Default impl would incorrectly require M: Default
 impl<M: Message> Default for MessageSequence<M> {
     fn default() -> Self {
@@ -429,6 +444,36 @@ mod tests {
         // Writing zero messages
         assert_eq!(test_messages.len(), 2); // Messages are double-buffered, so we see 2 + 0 = 2
         assert_eq!(test_messages.iter_current_update_messages().count(), 0);
+    }
+
+    #[test]
+    fn room_for_a_burst_is_given_back_once_messages_stop() {
+        #[derive(Message, Clone)]
+        struct TestMessage;
+
+        let room = |messages: &Messages<TestMessage>| {
+            messages
+                .messages_a
+                .capacity()
+                .max(messages.messages_b.capacity())
+        };
+        let mut messages = Messages::<TestMessage>::default();
+
+        // While messages keep coming, their buffers are reused.
+        for _ in 0..6 {
+            messages.write_batch([const { TestMessage }; 100]);
+            messages.update();
+        }
+        let used = room(&messages);
+        messages.write_batch([const { TestMessage }; 100]);
+        messages.update();
+        assert_eq!(messages.len(), 100);
+        assert_eq!(room(&messages), used);
+
+        for _ in 0..4 {
+            messages.update();
+        }
+        assert_eq!(room(&messages), 0);
     }
 
     #[test]
