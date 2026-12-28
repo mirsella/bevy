@@ -988,7 +988,15 @@ impl ViewDepthTexture {
         }
     }
 
+    /// The depths of a [`TextureUsages::TRANSIENT`] texture are cleared before each pass and
+    /// never stored.
     pub fn get_attachment(&self, store: StoreOp) -> RenderPassDepthStencilAttachment<'_> {
+        let is_transient = self.texture.usage().contains(TextureUsages::TRANSIENT);
+        let store = if is_transient {
+            StoreOp::Discard
+        } else {
+            store
+        };
         self.attachment.get_attachment(store)
     }
 

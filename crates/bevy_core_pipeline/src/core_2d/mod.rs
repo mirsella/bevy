@@ -27,9 +27,9 @@ use bevy_render::{
     camera::ExtractedCamera,
     extract_component::ExtractComponentPlugin,
     render_phase::{
-        sort_phase_system, BinnedPhaseItem, CachedRenderPipelinePhaseItem, DrawFunctionId,
-        DrawFunctions, PhaseItem, PhaseItemExtraIndex, SortedPhaseItem, ViewBinnedRenderPhases,
-        ViewSortedRenderPhases,
+        sort_phase_system, BinnedPhaseItem, BinnedRenderPhase, CachedRenderPipelinePhaseItem,
+        DrawFunctionId, DrawFunctions, PhaseItem, PhaseItemExtraIndex, SortedPhaseItem,
+        ViewBinnedRenderPhases, ViewSortedRenderPhases,
     },
     render_resource::{
         BindGroupId, CachedRenderPipelineId, TextureDescriptor, TextureDimension, TextureFormat,
@@ -428,23 +428,33 @@ pub fn prepare_core_2d_depth_textures(
     render_device: Res<RenderDevice>,
     transparent_2d_phases: Res<ViewSortedRenderPhases<Transparent2d>>,
     opaque_2d_phases: Res<ViewBinnedRenderPhases<Opaque2d>>,
+    alpha_mask_2d_phases: Res<ViewBinnedRenderPhases<AlphaMask2d>>,
     views_2d: Query<(Entity, &ExtractedCamera, &ExtractedView, &Msaa), (With<Camera2d>,)>,
 ) {
     let mut textures = <HashMap<_, _>>::default();
     for (view, camera, extracted_view, msaa) in &views_2d {
-        if !opaque_2d_phases.contains_key(&extracted_view.retained_view_entity)
-            || !transparent_2d_phases.contains_key(&extracted_view.retained_view_entity)
+        let phase = &extracted_view.retained_view_entity;
+        let Some(opaque_phase) = opaque_2d_phases.get(phase) else {
+            continue;
+        };
+        if !transparent_2d_phases.contains_key(phase)
             || matches!(camera.output_mode, CameraOutputMode::Direct)
         {
             continue;
         };
+        // Only the opaque pass writes depths, for the transparent one to read. Without it, no
+        // depth outlives a pass, so a tile-based GPU can keep them in its tiles alone.
+        let is_transient = opaque_phase.is_empty()
+            && alpha_mask_2d_phases
+                .get(phase)
+                .is_none_or(BinnedRenderPhase::is_empty);
 
         let Some(physical_target_size) = camera.physical_target_size else {
             continue;
         };
 
         let cached_texture = textures
-            .entry((camera.target.clone(), *msaa))
+            .entry((camera.target.clone(), *msaa, is_transient))
             .or_insert_with(|| {
                 let descriptor = TextureDescriptor {
                     label: Some("view_depth_texture"),
@@ -454,7 +464,11 @@ pub fn prepare_core_2d_depth_textures(
                     sample_count: msaa.samples(),
                     dimension: TextureDimension::D2,
                     format: CORE_2D_DEPTH_FORMAT,
-                    usage: TextureUsages::RENDER_ATTACHMENT,
+                    usage: if is_transient {
+                        TextureUsages::RENDER_ATTACHMENT | TextureUsages::TRANSIENT
+                    } else {
+                        TextureUsages::RENDER_ATTACHMENT
+                    },
                     view_formats: &[],
                 };
 
