@@ -3,8 +3,6 @@ use bevy_ptr::{OwningPtr, Ptr, PtrMut};
 use bevy_utils::OnDrop;
 use core::{alloc::Layout, cell::UnsafeCell, num::NonZeroUsize, ptr::NonNull};
 
-use crate::query::DebugCheckedUnwrap;
-
 /// A flat, type-erased data storage type.
 ///
 /// Used to densely store homogeneous ECS data. A blob is usually just an arbitrary block of contiguous memory without any identity, and
@@ -251,7 +249,7 @@ impl BlobArray {
     }
 
     /// Allocate a block of memory for the array. This should be used to initialize the array, do not use this
-    /// method if there are already elements stored in the array - use [`Self::realloc`] instead.
+    /// method if there are already elements stored in the array.
     ///
     /// # Panics
     /// - Panics if the new capacity overflows `isize::MAX` bytes.
@@ -272,48 +270,23 @@ impl BlobArray {
         }
     }
 
-    /// Reallocate memory for this array.
-    /// For example, if the length (number of stored elements) reached the capacity (number of elements the current allocation can store),
-    /// you might want to use this method to increase the allocation, so more data can be stored in the array.
-    ///
-    /// # Panics
-    /// - Panics if the new capacity overflows `isize::MAX` bytes.
-    /// - Panics if the allocation causes an out-of-memory error.
+    /// Uses the array that starts at `data`, without freeing the one before.
     ///
     /// # Safety
-    /// - `current_capacity` is indeed the current capacity of this array.
-    /// - After calling this method, the caller must update their saved capacity to reflect the change.
-    pub(super) unsafe fn realloc(
-        &mut self,
-        current_capacity: NonZeroUsize,
-        new_capacity: NonZeroUsize,
-    ) {
-        #[cfg(debug_assertions)]
-        debug_assert_eq!(self.capacity, current_capacity.get());
-        if !self.is_zst() {
-            let new_layout = self.item_layout.repeat_packed(new_capacity.get());
-            let new_layout = new_layout.expect("array layout should be valid");
-            let layout = self.item_layout.repeat_packed(current_capacity.get());
-            // SAFETY:
-            // - ptr was be allocated via this allocator
-            // - the layout used to previously allocate this array is equivalent to `self.item_layout.repeat_packed(current_capacity.get())`
-            // - `item_layout.size() > 0` (`self.is_zst`==false) and `new_capacity > 0`, so the layout size is non-zero
-            // - "new_size, when rounded up to the nearest multiple of layout.align(), must not overflow (i.e., the rounded value must be less than usize::MAX)",
-            // since the item size is always a multiple of its align, the rounding cannot happen
-            // here and the overflow is handled in `Layout::repeat_packed`
-            let new_data = unsafe {
-                alloc::alloc::realloc(
-                    self.get_ptr_mut().as_ptr(),
-                    // SAFETY: This is the Layout of the current array, it must be valid, if it hadn't have been, there would have been a panic on a previous allocation
-                    layout.debug_checked_unwrap(),
-                    new_layout.size(),
-                )
-            };
-            self.data = NonNull::new(new_data).unwrap_or_else(|| handle_alloc_error(new_layout));
-        }
+    /// `data` must be valid for `capacity` elements and aligned for them. [`Self::drop`] must not
+    /// be called if it isn't an allocation of its own.
+    #[inline]
+    pub(super) unsafe fn set_data(&mut self, data: NonNull<u8>, capacity: usize) {
+        self.data = data;
+        self.set_capacity(capacity);
+    }
+
+    /// Notes the capacity in debug builds, which check indexes against it.
+    #[inline(always)]
+    pub(super) fn set_capacity(&mut self, _capacity: usize) {
         #[cfg(debug_assertions)]
         {
-            self.capacity = new_capacity.into();
+            self.capacity = _capacity;
         }
     }
 

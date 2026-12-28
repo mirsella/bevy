@@ -3,14 +3,24 @@ use crate::{
     change_detection::MaybeLocation,
     storage::{blob_array::BlobArray, thin_array_ptr::ThinArrayPtr},
 };
-use core::{mem::needs_drop, panic::Location};
+use alloc::alloc::{alloc, dealloc, handle_alloc_error, realloc};
+use bevy_utils::OnDrop;
+use core::{
+    alloc::{Layout, LayoutError},
+    mem::needs_drop,
+    panic::Location,
+    ptr::{self, NonNull},
+};
 
 /// A type-erased contiguous container for data of a homogeneous type.
 ///
 /// Conceptually, a `Column` is very similar to a type-erased `Box<[T]>`.
 /// It also stores the change detection ticks for its components, kept in two separate
-/// contiguous buffers internally. An element shares its data across these buffers by using the
+/// contiguous arrays internally. An element shares its data across these arrays by using the
 /// same index (i.e. the entity at row 3 has it's data at index 3 and its change detection ticks at index 3).
+///
+/// The components and both arrays of ticks lie in one allocation, see [`Block`]. Most tables hold
+/// very few rows, where three small allocations take much more room than one.
 ///
 /// Like many other low-level storage types, `Column` has a limited and highly unsafe
 /// interface. It's highly advised to use higher level types and their safe abstractions
@@ -29,19 +39,69 @@ pub struct Column {
     pub(super) changed_by: MaybeLocation<ThinArrayPtr<UnsafeCell<&'static Location<'static>>>>,
 }
 
+/// How the allocation of a [`Column`] is divided: first the components, at its start, then the ticks.
+struct Block {
+    layout: Layout,
+    /// Where the added ticks start, in bytes.
+    added_ticks: usize,
+    /// Where the changed ticks start, in bytes. Never before the added ticks.
+    changed_ticks: usize,
+}
+
+impl Block {
+    /// # Panics
+    /// Panics if the size overflows `isize::MAX` bytes.
+    fn new(item_layout: Layout, capacity: NonZeroUsize) -> Self {
+        let parts = || -> Result<Self, LayoutError> {
+            let ticks = Layout::array::<UnsafeCell<Tick>>(capacity.get())?;
+            let components = item_layout.repeat_packed(capacity.get())?;
+            let (layout, added_ticks) = components.extend(ticks)?;
+            let (layout, changed_ticks) = layout.extend(ticks)?;
+            Ok(Self {
+                layout,
+                added_ticks,
+                changed_ticks,
+            })
+        };
+        parts().expect("column layout should be valid (arithmetic overflow)")
+    }
+}
+
 impl Column {
     /// Create a new [`Column`] with the given `capacity`.
     pub fn with_capacity(component_info: &ComponentInfo, capacity: usize) -> Self {
-        Self {
+        let mut column = Self {
             // SAFETY:
             // * The components stored in this columns will match the information in `component_info`
             // * `ComponentInfo` ensures that `layout().size()` is a multiple of `layout().align()`
             data: unsafe {
-                BlobArray::with_capacity(component_info.layout(), component_info.drop(), capacity)
+                BlobArray::with_capacity(component_info.layout(), component_info.drop(), 0)
             },
-            added_ticks: ThinArrayPtr::with_capacity(capacity),
-            changed_ticks: ThinArrayPtr::with_capacity(capacity),
-            changed_by: MaybeLocation::new_with(|| ThinArrayPtr::with_capacity(capacity)),
+            added_ticks: ThinArrayPtr::with_capacity(0),
+            changed_ticks: ThinArrayPtr::with_capacity(0),
+            changed_by: MaybeLocation::new_with(|| ThinArrayPtr::with_capacity(0)),
+        };
+        if let Some(capacity) = NonZeroUsize::new(capacity) {
+            column.alloc(capacity);
+        }
+        column
+    }
+
+    /// Points the arrays into `allocation`.
+    ///
+    /// # Safety
+    /// `allocation` must be an allocation of `block.layout`, where `block` was made for this
+    /// column's components and `capacity`.
+    unsafe fn set_allocation(&mut self, allocation: *mut u8, block: &Block, capacity: usize) {
+        let allocation =
+            NonNull::new(allocation).unwrap_or_else(|| handle_alloc_error(block.layout));
+        // SAFETY: `Block` gives each array room for `capacity` elements, aligned for them.
+        unsafe {
+            self.data.set_data(allocation, capacity);
+            self.added_ticks
+                .set_data(allocation.byte_add(block.added_ticks).cast(), capacity);
+            self.changed_ticks
+                .set_data(allocation.byte_add(block.changed_ticks).cast(), capacity);
         }
     }
 
@@ -125,7 +185,7 @@ impl Column {
         data
     }
 
-    /// Call [`realloc`](std::alloc::realloc) to expand / shrink the memory allocation for this [`Column`]
+    /// Call [`realloc`](std::alloc::realloc) to expand the memory allocation for this [`Column`]
     ///
     /// # Panics
     /// - Panics if the any of the new capacity overflows `isize::MAX` bytes.
@@ -133,15 +193,36 @@ impl Column {
     ///
     /// # Safety
     /// - `current_capacity` must be the current capacity of this column (the capacity of `self.data`, `self.added_ticks`, `self.changed_tick`)
+    /// - `new_capacity` must not be smaller.
     /// -   The caller should make sure their saved `capacity` value is updated to `new_capacity` after this operation.
     pub(crate) unsafe fn realloc(
         &mut self,
         current_capacity: NonZeroUsize,
         new_capacity: NonZeroUsize,
     ) {
-        self.data.realloc(current_capacity, new_capacity);
-        self.added_ticks.realloc(current_capacity, new_capacity);
-        self.changed_ticks.realloc(current_capacity, new_capacity);
+        debug_assert!(current_capacity <= new_capacity);
+        let before = Block::new(self.data.layout(), current_capacity);
+        let after = Block::new(self.data.layout(), new_capacity);
+        // SAFETY:
+        // - The components start the allocation, which was made with `before.layout`.
+        // - Both layouts have the same alignment and a size above 0, as ticks have one.
+        // - Growing moves both arrays of ticks towards the end, so moving the last one first
+        //   overwrites nothing that is still needed. The new places are inside the new allocation.
+        unsafe {
+            let allocation = realloc(
+                self.data.get_ptr_mut().as_ptr(),
+                before.layout,
+                after.layout.size(),
+            );
+            self.set_allocation(allocation, &after, new_capacity.get());
+            let ticks = current_capacity.get() * size_of::<Tick>();
+            for (from, to) in [
+                (before.changed_ticks, after.changed_ticks),
+                (before.added_ticks, after.added_ticks),
+            ] {
+                ptr::copy(allocation.byte_add(from), allocation.byte_add(to), ticks);
+            }
+        }
         self.changed_by
             .as_mut()
             .map(|changed_by| changed_by.realloc(current_capacity, new_capacity));
@@ -154,9 +235,9 @@ impl Column {
     /// - Panics if the any of the new capacity overflows `isize::MAX` bytes.
     /// - Panics if the any of the allocations causes an out-of-memory error.
     pub(crate) fn alloc(&mut self, new_capacity: NonZeroUsize) {
-        self.data.alloc(new_capacity);
-        self.added_ticks.alloc(new_capacity);
-        self.changed_ticks.alloc(new_capacity);
+        let block = Block::new(self.data.layout(), new_capacity);
+        // SAFETY: the size is above 0, as ticks have one, and the block was made for this column.
+        unsafe { self.set_allocation(alloc(block.layout), &block, new_capacity.get()) };
         self.changed_by
             .as_mut()
             .map(|changed_by| changed_by.alloc(new_capacity));
@@ -297,12 +378,21 @@ impl Column {
     /// - `cap` is indeed the capacity of the column
     /// - the data stored in `self` will never be used again
     pub(crate) unsafe fn drop(&mut self, cap: usize, len: usize) {
-        self.added_ticks.drop(cap, len);
-        self.changed_ticks.drop(cap, len);
-        self.data.drop(cap, len);
+        const { assert!(!needs_drop::<UnsafeCell<Tick>>()) };
         self.changed_by
             .as_mut()
             .map(|changed_by| changed_by.drop(cap, len));
+        if let Some(capacity) = NonZeroUsize::new(cap) {
+            let block = Block::new(self.data.layout(), capacity);
+            let allocation = self.data.get_ptr_mut().as_ptr();
+            // Also frees it if dropping a component panics.
+            // SAFETY: the components start the allocation, which was made with this layout.
+            let _free = OnDrop::new(|| unsafe { dealloc(allocation, block.layout) });
+            self.data.clear(len);
+            self.data.set_capacity(0);
+            self.added_ticks.set_capacity(0);
+            self.changed_ticks.set_capacity(0);
+        }
     }
 
     /// Drops the last component in this column.

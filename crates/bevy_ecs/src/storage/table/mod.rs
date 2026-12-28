@@ -984,6 +984,48 @@ mod tests {
     }
 
     #[test]
+    fn a_growing_table_keeps_its_components_and_ticks() {
+        #[derive(Component, Clone, Debug, PartialEq)]
+        struct Name(alloc::string::String);
+        #[derive(Component, Clone, Debug, PartialEq)]
+        struct Byte(u8);
+        #[derive(Component, Clone, Debug, PartialEq)]
+        #[repr(align(64))]
+        struct Aligned([u8; 64]);
+        #[derive(Component, Clone, Debug, PartialEq)]
+        struct Marker;
+
+        let mut world = World::new();
+        let bundle = |i: u8| {
+            let name = alloc::format!("entity {i}");
+            (Name(name), Byte(i), Aligned([i; 64]), Marker)
+        };
+        let mut spawned = Vec::new();
+        for i in 0..50 {
+            let added = world.increment_change_tick();
+            let entity = world.spawn(bundle(i)).id();
+            world.increment_change_tick();
+            let changed = world.change_tick();
+            world.get_mut::<Byte>(entity).unwrap().0 += 100;
+            spawned.push((entity, added, changed));
+        }
+        for (i, (entity, added, changed)) in (0..).zip(spawned) {
+            let (name, _, aligned, marker) = bundle(i);
+            let entity = world.entity(entity);
+            assert_eq!(entity.get::<Name>(), Some(&name));
+            assert_eq!(entity.get::<Byte>(), Some(&Byte(i + 100)));
+            assert_eq!(entity.get::<Aligned>(), Some(&aligned));
+            assert_eq!(entity.get::<Marker>(), Some(&marker));
+            let byte = entity.get_change_ticks::<Byte>().unwrap();
+            let marker = entity.get_change_ticks::<Marker>().unwrap();
+            assert!(added.get() < byte.added.get() && byte.added.get() <= changed.get());
+            assert_eq!(byte.added, marker.added);
+            assert_eq!(marker.added, marker.changed);
+            assert_eq!(byte.changed, changed);
+        }
+    }
+
+    #[test]
     fn an_empty_table_frees_its_columns_and_can_be_used_again() {
         #[derive(Component, Debug, PartialEq)]
         struct Name(alloc::string::String);

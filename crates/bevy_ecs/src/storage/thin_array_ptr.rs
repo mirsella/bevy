@@ -30,11 +30,22 @@ impl<T> ThinArrayPtr<T> {
     }
 
     #[inline(always)]
-    fn set_capacity(&mut self, _capacity: usize) {
+    pub(super) fn set_capacity(&mut self, _capacity: usize) {
         #[cfg(debug_assertions)]
         {
             self.capacity = _capacity;
         }
+    }
+
+    /// Uses the array that starts at `data`, without freeing the one before.
+    ///
+    /// # Safety
+    /// `data` must be valid for `capacity` elements and aligned for them. [`Self::realloc`] and
+    /// [`Self::drop`] must not be called if it isn't an allocation of its own.
+    #[inline]
+    pub(super) unsafe fn set_data(&mut self, data: NonNull<T>, capacity: usize) {
+        self.data = data;
+        self.set_capacity(capacity);
     }
 
     /// Create a new [`ThinArrayPtr`] with a given capacity. If the `capacity` is 0, this will no allocate any memory.
