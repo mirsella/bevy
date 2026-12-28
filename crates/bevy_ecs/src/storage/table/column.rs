@@ -3,13 +3,14 @@ use crate::{
     change_detection::MaybeLocation,
     storage::{blob_array::BlobArray, thin_array_ptr::ThinArrayPtr},
 };
-use alloc::alloc::{alloc, dealloc, handle_alloc_error, realloc};
+use alloc::alloc::{alloc, dealloc, handle_alloc_error};
 use bevy_utils::OnDrop;
 use core::{
     alloc::{Layout, LayoutError},
     mem::needs_drop,
     panic::Location,
     ptr::{self, NonNull},
+    slice,
 };
 
 /// A type-erased contiguous container for data of a homogeneous type.
@@ -20,32 +21,30 @@ use core::{
 /// same index (i.e. the entity at row 3 has it's data at index 3 and its change detection ticks at index 3).
 ///
 /// The components and both arrays of ticks lie in one allocation, see [`Block`]. Most tables hold
-/// very few rows, where three small allocations take much more room than one.
+/// very few rows, where three small allocations take much more room than one. An app can also have
+/// thousands of tables with dozens of columns, so a column only keeps where its components are.
 ///
 /// Like many other low-level storage types, `Column` has a limited and highly unsafe
 /// interface. It's highly advised to use higher level types and their safe abstractions
 /// instead of working directly with `Column`.
 ///
-/// For performance reasons, `Column` does not does not store it's capacity and length.
-/// This type is used by [`Table`] and [`ComponentSparseSet`], where the corresponding capacity
-/// and length can be found.
+/// `Column` does not store its length. This type is used by [`Table`] and [`ComponentSparseSet`],
+/// where it can be found.
 ///
 /// [`ComponentSparseSet`]: crate::storage::ComponentSparseSet
 #[derive(Debug)]
 pub struct Column {
+    /// The components, in the allocation described by [`Block`]. The ticks are found from here.
     pub(super) data: BlobArray,
-    pub(super) added_ticks: ThinArrayPtr<UnsafeCell<Tick>>,
-    pub(super) changed_ticks: ThinArrayPtr<UnsafeCell<Tick>>,
     pub(super) changed_by: MaybeLocation<ThinArrayPtr<UnsafeCell<&'static Location<'static>>>>,
 }
 
-/// How the allocation of a [`Column`] is divided: first the components, at its start, then the ticks.
+/// The allocation of a [`Column`]: the added ticks, then the changed ticks, then the components, with
+/// nothing between them. Padding for the alignment of the components comes before the ticks.
 struct Block {
     layout: Layout,
-    /// Where the added ticks start, in bytes.
-    added_ticks: usize,
-    /// Where the changed ticks start, in bytes. Never before the added ticks.
-    changed_ticks: usize,
+    /// Where the components start, in bytes.
+    components: usize,
 }
 
 impl Block {
@@ -53,32 +52,86 @@ impl Block {
     /// Panics if the size overflows `isize::MAX` bytes.
     fn new(item_layout: Layout, capacity: NonZeroUsize) -> Self {
         let parts = || -> Result<Self, LayoutError> {
-            let ticks = Layout::array::<UnsafeCell<Tick>>(capacity.get())?;
+            let ticks = Layout::array::<[UnsafeCell<Tick>; 2]>(capacity.get())?;
             let components = item_layout.repeat_packed(capacity.get())?;
-            let (layout, added_ticks) = components.extend(ticks)?;
-            let (layout, changed_ticks) = layout.extend(ticks)?;
-            Ok(Self {
-                layout,
-                added_ticks,
-                changed_ticks,
-            })
+            let (layout, components) = ticks.extend(components)?;
+            Ok(Self { layout, components })
         };
         parts().expect("column layout should be valid (arithmetic overflow)")
+    }
+}
+
+/// Where the ticks of a row lie, counted in ticks from the start of a column's components.
+///
+/// This is the same in every column of a table, so code that visits many of them works it out once.
+#[derive(Clone, Copy)]
+pub(super) struct TicksOfRow {
+    added: isize,
+    changed: isize,
+}
+
+impl TicksOfRow {
+    /// For `row` in columns with room for `capacity` rows.
+    #[inline]
+    pub(super) fn new(capacity: usize, row: usize) -> Self {
+        debug_assert!(row < capacity);
+        // `Block` puts the changed ticks right before the components, and the added ones before those.
+        let (capacity, row) = (capacity as isize, row as isize);
+        Self {
+            added: row - 2 * capacity,
+            changed: row - capacity,
+        }
+    }
+}
+
+/// A row that moves to another table, for [`Column::initialize_from_unchecked`].
+pub(super) struct MovedRow {
+    from: usize,
+    to: usize,
+    /// The last row of the old table, which takes the place of the one that moves.
+    last: usize,
+    from_ticks: TicksOfRow,
+    to_ticks: TicksOfRow,
+    last_ticks: TicksOfRow,
+}
+
+impl MovedRow {
+    /// For the row `from` in columns with room for `from_capacity` rows, of which `last` is the last
+    /// in use, to the row `to` in columns with room for `to_capacity`.
+    pub(super) fn new(
+        from_capacity: usize,
+        from: TableRow,
+        last: usize,
+        to_capacity: usize,
+        to: TableRow,
+    ) -> Self {
+        debug_assert!(from.index() <= last);
+        Self {
+            from: from.index(),
+            to: to.index(),
+            last,
+            from_ticks: TicksOfRow::new(from_capacity, from.index()),
+            to_ticks: TicksOfRow::new(to_capacity, to.index()),
+            last_ticks: TicksOfRow::new(from_capacity, last),
+        }
     }
 }
 
 impl Column {
     /// Create a new [`Column`] with the given `capacity`.
     pub fn with_capacity(component_info: &ComponentInfo, capacity: usize) -> Self {
+        let layout = component_info.layout();
+        // SAFETY:
+        // * The components stored in this columns will match the information in `component_info`
+        // * `ComponentInfo` ensures that `layout().size()` is a multiple of `layout().align()`
+        let mut data = unsafe { BlobArray::with_capacity(layout, component_info.drop(), 0) };
+        // The ticks end where the components start, also when there are none of either.
+        let align = layout.align().max(align_of::<Tick>());
+        let dangling = NonZeroUsize::new(align).expect("alignment must be > 0");
+        // SAFETY: a capacity of 0 needs no allocation, only an aligned pointer.
+        unsafe { data.set_data(NonNull::without_provenance(dangling), 0) };
         let mut column = Self {
-            // SAFETY:
-            // * The components stored in this columns will match the information in `component_info`
-            // * `ComponentInfo` ensures that `layout().size()` is a multiple of `layout().align()`
-            data: unsafe {
-                BlobArray::with_capacity(component_info.layout(), component_info.drop(), 0)
-            },
-            added_ticks: ThinArrayPtr::with_capacity(0),
-            changed_ticks: ThinArrayPtr::with_capacity(0),
+            data,
             changed_by: MaybeLocation::new_with(|| ThinArrayPtr::with_capacity(0)),
         };
         if let Some(capacity) = NonZeroUsize::new(capacity) {
@@ -87,7 +140,7 @@ impl Column {
         column
     }
 
-    /// Points the arrays into `allocation`.
+    /// Moves the column into `allocation`, without its contents and without freeing the one before.
     ///
     /// # Safety
     /// `allocation` must be an allocation of `block.layout`, where `block` was made for this
@@ -95,13 +148,59 @@ impl Column {
     unsafe fn set_allocation(&mut self, allocation: *mut u8, block: &Block, capacity: usize) {
         let allocation =
             NonNull::new(allocation).unwrap_or_else(|| handle_alloc_error(block.layout));
-        // SAFETY: `Block` gives each array room for `capacity` elements, aligned for them.
+        // SAFETY: `Block` gives the components room for `capacity` of them, aligned for them.
         unsafe {
-            self.data.set_data(allocation, capacity);
-            self.added_ticks
-                .set_data(allocation.byte_add(block.added_ticks).cast(), capacity);
-            self.changed_ticks
-                .set_data(allocation.byte_add(block.changed_ticks).cast(), capacity);
+            self.data
+                .set_data(allocation.byte_add(block.components), capacity);
+        }
+    }
+
+    /// Where the added ticks start.
+    #[inline]
+    fn added_ticks(&self) -> *mut UnsafeCell<Tick> {
+        let components = self.data.get_ptr().as_ptr().cast::<UnsafeCell<Tick>>();
+        // SAFETY: `Block` puts them right before the changed ticks, which are as many. Without an
+        // allocation, the capacity is 0.
+        unsafe { components.sub(2 * self.data.capacity()) }
+    }
+
+    /// Where the changed ticks start.
+    #[inline]
+    fn changed_ticks(&self) -> *mut UnsafeCell<Tick> {
+        let components = self.data.get_ptr().as_ptr().cast::<UnsafeCell<Tick>>();
+        // SAFETY: `Block` puts them right before the components. Without an allocation, the
+        // capacity is 0.
+        unsafe { components.sub(self.data.capacity()) }
+    }
+
+    /// Sets both ticks of a component, which may be uninitialized.
+    ///
+    /// # Safety
+    /// `row` must have been made for the capacity of this column.
+    #[inline]
+    pub(super) unsafe fn initialize_ticks(&mut self, row: TicksOfRow, ticks: ComponentTicks) {
+        debug_assert_eq!(row.changed - row.added, self.data.capacity() as isize);
+        let components = self.data.get_ptr_mut().as_ptr().cast::<Tick>();
+        // SAFETY: both are in bounds, and `self` is borrowed mutably.
+        unsafe {
+            components.offset(row.added).write(ticks.added);
+            components.offset(row.changed).write(ticks.changed);
+        }
+    }
+
+    /// Moves the last ticks to `row`, which may be the last one itself.
+    ///
+    /// # Safety
+    /// - `last_element_index` must be the index of the last element.
+    /// - `row.index()` <= `last_element_index`
+    #[inline]
+    unsafe fn swap_remove_ticks(&mut self, last_element_index: usize, row: TableRow) {
+        debug_assert!(last_element_index < self.data.capacity());
+        // SAFETY: both are in bounds and initialized, and `self` is borrowed mutably.
+        unsafe {
+            for ticks in [self.added_ticks(), self.changed_ticks()] {
+                ptr::copy(ticks.add(last_element_index), ticks.add(row.index()), 1);
+            }
         }
     }
 
@@ -119,10 +218,7 @@ impl Column {
     ) {
         self.data
             .swap_remove_and_drop_unchecked_nonoverlapping(row.index(), last_element_index);
-        self.added_ticks
-            .swap_remove_unchecked_nonoverlapping(row.index(), last_element_index);
-        self.changed_ticks
-            .swap_remove_unchecked_nonoverlapping(row.index(), last_element_index);
+        self.swap_remove_ticks(last_element_index, row);
         self.changed_by.as_mut().map(|changed_by| {
             changed_by.swap_remove_unchecked_nonoverlapping(row.index(), last_element_index);
         });
@@ -151,10 +247,7 @@ impl Column {
                 .data
                 .swap_remove_unchecked(row.index(), last_element_index);
         }
-        self.added_ticks
-            .swap_remove_unchecked(row.index(), last_element_index);
-        self.changed_ticks
-            .swap_remove_unchecked(row.index(), last_element_index);
+        self.swap_remove_ticks(last_element_index, row);
         self.changed_by.as_mut().map(|changed_by| {
             changed_by.swap_remove_unchecked(row.index(), last_element_index);
         });
@@ -172,27 +265,22 @@ impl Column {
         last_element_index: usize,
         row: TableRow,
     ) -> OwningPtr<'_> {
-        let data = self
-            .data
-            .swap_remove_unchecked_nonoverlapping(row.index(), last_element_index);
-        self.added_ticks
-            .swap_remove_unchecked_nonoverlapping(row.index(), last_element_index);
-        self.changed_ticks
-            .swap_remove_unchecked_nonoverlapping(row.index(), last_element_index);
+        self.swap_remove_ticks(last_element_index, row);
         self.changed_by.as_mut().map(|changed_by| {
             changed_by.swap_remove_unchecked_nonoverlapping(row.index(), last_element_index);
         });
-        data
+        self.data
+            .swap_remove_unchecked_nonoverlapping(row.index(), last_element_index)
     }
 
-    /// Call [`realloc`](std::alloc::realloc) to expand the memory allocation for this [`Column`]
+    /// Moves this [`Column`] into a larger allocation.
     ///
     /// # Panics
     /// - Panics if the any of the new capacity overflows `isize::MAX` bytes.
-    /// - Panics if the any of the reallocations causes an out-of-memory error.
+    /// - Panics if the any of the allocations causes an out-of-memory error.
     ///
     /// # Safety
-    /// - `current_capacity` must be the current capacity of this column (the capacity of `self.data`, `self.added_ticks`, `self.changed_tick`)
+    /// - `current_capacity` must be the current capacity of this column
     /// - `new_capacity` must not be smaller.
     /// -   The caller should make sure their saved `capacity` value is updated to `new_capacity` after this operation.
     pub(crate) unsafe fn realloc(
@@ -200,28 +288,28 @@ impl Column {
         current_capacity: NonZeroUsize,
         new_capacity: NonZeroUsize,
     ) {
+        debug_assert_eq!(current_capacity.get(), self.data.capacity());
         debug_assert!(current_capacity <= new_capacity);
-        let before = Block::new(self.data.layout(), current_capacity);
-        let after = Block::new(self.data.layout(), new_capacity);
+        let item_layout = self.data.layout();
+        let before = Block::new(item_layout, current_capacity);
+        let after = Block::new(item_layout, new_capacity);
+        let count = current_capacity.get();
+        let (added, changed) = (self.added_ticks(), self.changed_ticks());
+        let components = self.data.get_ptr_mut().as_ptr();
         // SAFETY:
-        // - The components start the allocation, which was made with `before.layout`.
-        // - Both layouts have the same alignment and a size above 0, as ticks have one.
-        // - Growing moves both arrays of ticks towards the end, so moving the last one first
-        //   overwrites nothing that is still needed. The new places are inside the new allocation.
+        // - Both sizes are above 0, as ticks have one, and the blocks were made for this column.
+        // - The components lie at `before.components` in an allocation of `before.layout`.
+        // - Each array has room for `count` elements in both allocations, which are apart.
         unsafe {
-            let allocation = realloc(
+            self.set_allocation(alloc(after.layout), &after, new_capacity.get());
+            ptr::copy_nonoverlapping(added, self.added_ticks(), count);
+            ptr::copy_nonoverlapping(changed, self.changed_ticks(), count);
+            ptr::copy_nonoverlapping(
+                components,
                 self.data.get_ptr_mut().as_ptr(),
-                before.layout,
-                after.layout.size(),
+                count * item_layout.size(),
             );
-            self.set_allocation(allocation, &after, new_capacity.get());
-            let ticks = current_capacity.get() * size_of::<Tick>();
-            for (from, to) in [
-                (before.changed_ticks, after.changed_ticks),
-                (before.added_ticks, after.added_ticks),
-            ] {
-                ptr::copy(allocation.byte_add(from), allocation.byte_add(to), ticks);
-            }
+            dealloc(components.sub(before.components), before.layout);
         }
         self.changed_by
             .as_mut()
@@ -259,8 +347,8 @@ impl Column {
         caller: MaybeLocation,
     ) {
         self.data.initialize_unchecked(row.index(), data);
-        *self.added_ticks.get_unchecked_mut(row.index()).get_mut() = tick;
-        *self.changed_ticks.get_unchecked_mut(row.index()).get_mut() = tick;
+        let ticks = TicksOfRow::new(self.data.capacity(), row.index());
+        self.initialize_ticks(ticks, ComponentTicks::new(tick));
         self.changed_by
             .as_mut()
             .map(|changed_by| changed_by.get_unchecked_mut(row.index()).get_mut())
@@ -282,56 +370,70 @@ impl Column {
         caller: MaybeLocation,
     ) {
         self.data.replace_unchecked(row.index(), data);
-        *self.changed_ticks.get_unchecked_mut(row.index()).get_mut() = change_tick;
+        *self.get_changed_tick_unchecked(row).get() = change_tick;
         self.changed_by
             .as_mut()
             .map(|changed_by| changed_by.get_unchecked_mut(row.index()).get_mut())
             .assign(caller);
     }
 
-    /// Removes the element from `other` at `src_row` and inserts it
-    /// into the current column to initialize the values at `dst_row`.
+    /// Removes the element from `other` at the row that moves and inserts it into the current column
+    /// to initialize the values at its new row.
     /// Does not do any bounds checking.
     ///
     /// # Safety
     ///  - `other` must have the same data layout as `self`
-    ///  - `src_row` must be in bounds for `other`
-    ///  - `dst_row` must be in bounds for `self`
-    ///  - `other[src_row]` must be initialized to a valid value.
-    ///  - `self[dst_row]` must not be initialized yet.
+    ///  - `row` must have been made for the capacities of `other` and `self`
+    ///  - The old row and the last one must be in bounds for `other` and initialized to valid values.
+    ///  - The new row must be in bounds for `self` and must not be initialized yet.
+    ///  - The caller should update the length of `other`, whose last row is no longer initialized.
     #[inline]
-    pub(crate) unsafe fn initialize_from_unchecked(
-        &mut self,
-        other: &mut Column,
-        other_last_element_index: usize,
-        src_row: TableRow,
-        dst_row: TableRow,
-    ) {
+    pub(super) unsafe fn initialize_from_unchecked(&mut self, other: &mut Column, row: &MovedRow) {
         debug_assert!(self.data.layout() == other.data.layout());
-        // Init the data
-        let src_val = other
-            .data
-            .swap_remove_unchecked(src_row.index(), other_last_element_index);
-        self.data.initialize_unchecked(dst_row.index(), src_val);
-        // Init added_ticks
-        let added_tick = other
-            .added_ticks
-            .swap_remove_unchecked(src_row.index(), other_last_element_index);
-        self.added_ticks
-            .initialize_unchecked(dst_row.index(), added_tick);
-        // Init changed_ticks
-        let changed_tick = other
-            .changed_ticks
-            .swap_remove_unchecked(src_row.index(), other_last_element_index);
-        self.changed_ticks
-            .initialize_unchecked(dst_row.index(), changed_tick);
+        debug_assert!(row.last < other.data.capacity() && row.to < self.data.capacity());
         self.changed_by.as_mut().zip(other.changed_by.as_mut()).map(
             |(self_changed_by, other_changed_by)| {
-                let changed_by = other_changed_by
-                    .swap_remove_unchecked(src_row.index(), other_last_element_index);
-                self_changed_by.initialize_unchecked(dst_row.index(), changed_by);
+                let changed_by = other_changed_by.swap_remove_unchecked(row.from, row.last);
+                self_changed_by.initialize_unchecked(row.to, changed_by);
             },
         );
+        let size = self.data.layout().size();
+        let from = other.data.get_ptr_mut().as_ptr();
+        let to = self.data.get_ptr_mut().as_ptr();
+        let replace = row.from != row.last;
+        // SAFETY:
+        // - The caller promises that all rows are in bounds, and which of them are initialized.
+        // - Both columns are borrowed mutably, and rows that differ do not overlap.
+        unsafe {
+            for (from_row, to_row, last_row) in [
+                (
+                    row.from_ticks.added,
+                    row.to_ticks.added,
+                    row.last_ticks.added,
+                ),
+                (
+                    row.from_ticks.changed,
+                    row.to_ticks.changed,
+                    row.last_ticks.changed,
+                ),
+            ] {
+                let from = from.cast::<Tick>();
+                to.cast::<Tick>()
+                    .offset(to_row)
+                    .write(from.offset(from_row).read());
+                if replace {
+                    from.offset(from_row).write(from.offset(last_row).read());
+                }
+            }
+            // Many components only mark an entity.
+            if size != 0 {
+                let component = from.add(row.from * size);
+                ptr::copy_nonoverlapping(component, to.add(row.to * size), size);
+                if replace {
+                    ptr::copy_nonoverlapping(from.add(row.last * size), component, size);
+                }
+            }
+        }
     }
 
     /// Call [`Tick::check_tick`] on all of the ticks stored in this column.
@@ -340,19 +442,12 @@ impl Column {
     /// `len` is the actual length of this column
     #[inline]
     pub(crate) unsafe fn check_change_ticks(&mut self, len: usize, check: CheckChangeTicks) {
-        for i in 0..len {
-            // SAFETY:
-            // - `i` < `len`
-            // we have a mutable reference to `self`
-            unsafe { self.added_ticks.get_unchecked_mut(i) }
-                .get_mut()
-                .check_tick(check);
-            // SAFETY:
-            // - `i` < `len`
-            // we have a mutable reference to `self`
-            unsafe { self.changed_ticks.get_unchecked_mut(i) }
-                .get_mut()
-                .check_tick(check);
+        debug_assert!(len <= self.data.capacity());
+        for ticks in [self.added_ticks(), self.changed_ticks()] {
+            // SAFETY: the first `len` ticks are initialized, and `self` is borrowed mutably.
+            for tick in unsafe { slice::from_raw_parts_mut(ticks, len) } {
+                tick.get_mut().check_tick(check);
+            }
         }
     }
 
@@ -362,8 +457,6 @@ impl Column {
     /// - `len` must match the actual length of the column
     /// -   The caller must not use the elements this column's data until [`initializing`](Self::initialize) it again (set `len` to 0).
     pub(crate) unsafe fn clear(&mut self, len: usize) {
-        self.added_ticks.clear_elements(len);
-        self.changed_ticks.clear_elements(len);
         self.data.clear(len);
         self.changed_by
             .as_mut()
@@ -384,14 +477,13 @@ impl Column {
             .map(|changed_by| changed_by.drop(cap, len));
         if let Some(capacity) = NonZeroUsize::new(cap) {
             let block = Block::new(self.data.layout(), capacity);
-            let allocation = self.data.get_ptr_mut().as_ptr();
+            // SAFETY: the components lie there in an allocation of `block.layout`.
+            let allocation = unsafe { self.data.get_ptr_mut().as_ptr().sub(block.components) };
             // Also frees it if dropping a component panics.
-            // SAFETY: the components start the allocation, which was made with this layout.
+            // SAFETY: the allocation was made with this layout.
             let _free = OnDrop::new(|| unsafe { dealloc(allocation, block.layout) });
             self.data.clear(len);
             self.data.set_capacity(0);
-            self.added_ticks.set_capacity(0);
-            self.changed_ticks.set_capacity(0);
         }
     }
 
@@ -424,7 +516,7 @@ impl Column {
     /// - `len` must match the actual length of this column (number of elements stored)
     pub unsafe fn get_added_ticks_slice(&self, len: usize) -> &[UnsafeCell<Tick>] {
         // SAFETY: Upheld by caller
-        unsafe { self.added_ticks.as_slice(len) }
+        unsafe { slice::from_raw_parts(self.added_ticks(), len) }
     }
 
     /// Get a slice to the changed [`ticks`](Tick) in this [`Column`].
@@ -433,7 +525,7 @@ impl Column {
     /// - `len` must match the actual length of this column (number of elements stored)
     pub unsafe fn get_changed_ticks_slice(&self, len: usize) -> &[UnsafeCell<Tick>] {
         // SAFETY: Upheld by caller
-        unsafe { self.changed_ticks.as_slice(len) }
+        unsafe { slice::from_raw_parts(self.changed_ticks(), len) }
     }
 
     /// Get a slice to the calling locations that last changed each value in this [`Column`]
@@ -484,7 +576,7 @@ impl Column {
     #[inline]
     pub unsafe fn get_added_tick_unchecked(&self, row: TableRow) -> &UnsafeCell<Tick> {
         // SAFETY: Upheld by caller
-        unsafe { self.added_ticks.get_unchecked(row.index()) }
+        unsafe { &*self.added_ticks().add(row.index()) }
     }
 
     /// Fetches the "changed" change detection tick for the value at `row`
@@ -495,7 +587,7 @@ impl Column {
     #[inline]
     pub unsafe fn get_changed_tick_unchecked(&self, row: TableRow) -> &UnsafeCell<Tick> {
         // SAFETY: Upheld by caller
-        unsafe { self.changed_ticks.get_unchecked(row.index()) }
+        unsafe { &*self.changed_ticks().add(row.index()) }
     }
 
     /// Fetches the change detection ticks for the value at `row`.
@@ -506,8 +598,8 @@ impl Column {
     #[inline]
     pub unsafe fn get_ticks_unchecked(&self, row: TableRow) -> ComponentTicks {
         ComponentTicks {
-            added: self.added_ticks.get_unchecked(row.index()).read(),
-            changed: self.changed_ticks.get_unchecked(row.index()).read(),
+            added: self.get_added_tick_unchecked(row).read(),
+            changed: self.get_changed_tick_unchecked(row).read(),
         }
     }
 

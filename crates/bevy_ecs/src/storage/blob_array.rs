@@ -9,20 +9,55 @@ use core::{alloc::Layout, cell::UnsafeCell, num::NonZeroUsize, ptr::NonNull};
 /// could be used to represent any arbitrary data (i.e. string, arrays, etc). This type only stores meta-data about the blob that it stores,
 /// and a pointer to the location of the start of the array, similar to a C-style `void*` array.
 ///
-/// This type is reliant on its owning type to store the capacity and length information.
+/// This type is reliant on its owning type to store the length.
+///
+/// There is one for each component of each table, which can be more than a hundred thousand, so it is
+/// kept small.
 #[derive(Debug)]
 pub(super) struct BlobArray {
-    /// The layout of the data.
-    /// This always has `size()` as a multiple of `align()`,
-    /// meaning we can use `repeat_packed` for layout and can
-    /// index the array by multiplying `size()` by the index.
-    item_layout: Layout,
     // the `data` ptr's layout is always `array_layout(item_layout, capacity)`
     data: NonNull<u8>,
     // None if the underlying type doesn't need to be dropped
     pub drop: Option<unsafe fn(OwningPtr<'_>)>,
-    #[cfg(debug_assertions)]
-    capacity: usize,
+    item_layout: ItemLayout,
+    capacity: u32,
+}
+
+/// A [`Layout`] in four bytes: the size, above [`ItemLayout::ALIGN_BITS`] for the power of the alignment.
+///
+/// This always has `size()` as a multiple of `align()`,
+/// meaning we can use `repeat_packed` for layout and can
+/// index the array by multiplying `size()` by the index.
+#[derive(Clone, Copy, Debug)]
+struct ItemLayout(u32);
+
+impl ItemLayout {
+    /// Holds every power of two that can be an alignment.
+    const ALIGN_BITS: u32 = 5;
+
+    /// # Panics
+    /// Panics if an item takes 128 MiB or more.
+    fn new(layout: Layout) -> Self {
+        let size = u32::try_from(layout.size())
+            .ok()
+            .filter(|size| *size <= u32::MAX >> Self::ALIGN_BITS)
+            .expect("a component must be smaller than 128 MiB");
+        let align = layout.align().trailing_zeros();
+        assert!(align < 1 << Self::ALIGN_BITS, "alignment of a component");
+        Self(size << Self::ALIGN_BITS | align)
+    }
+
+    #[inline]
+    fn size(self) -> usize {
+        (self.0 >> Self::ALIGN_BITS) as usize
+    }
+
+    #[inline]
+    fn get(self) -> Layout {
+        let align = 1 << (self.0 & ((1 << Self::ALIGN_BITS) - 1));
+        // SAFETY: `new` took both from a `Layout`.
+        unsafe { Layout::from_size_align_unchecked(self.size(), align) }
+    }
 }
 
 impl BlobArray {
@@ -59,11 +94,10 @@ impl BlobArray {
             let data = NonNull::without_provenance(align);
 
             Self {
-                item_layout,
-                drop: drop_fn,
                 data,
-                #[cfg(debug_assertions)]
-                capacity,
+                drop: drop_fn,
+                item_layout: ItemLayout::new(item_layout),
+                capacity: 0,
             }
         } else {
             // SAFETY: Upheld by caller
@@ -77,7 +111,13 @@ impl BlobArray {
     /// Returns the [`Layout`] of the element type stored in the vector.
     #[inline]
     pub fn layout(&self) -> Layout {
-        self.item_layout
+        self.item_layout.get()
+    }
+
+    /// Returns the number of elements there is room for.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity as usize
     }
 
     /// Return `true` if this [`BlobArray`] stores `ZSTs`.
@@ -104,8 +144,7 @@ impl BlobArray {
     /// [`Vec::len`]: alloc::vec::Vec::len
     #[inline]
     pub unsafe fn get_unchecked(&self, index: usize) -> Ptr<'_> {
-        #[cfg(debug_assertions)]
-        debug_assert!(index < self.capacity);
+        debug_assert!(index < self.capacity());
         let size = self.item_layout.size();
         // SAFETY:
         // - The caller ensures that `index` fits in this array,
@@ -127,8 +166,7 @@ impl BlobArray {
     /// [`Vec::len`]: alloc::vec::Vec::len
     #[inline]
     pub unsafe fn get_unchecked_mut(&mut self, index: usize) -> PtrMut<'_> {
-        #[cfg(debug_assertions)]
-        debug_assert!(index < self.capacity);
+        debug_assert!(index < self.capacity());
         let size = self.item_layout.size();
         // SAFETY:
         // - The caller ensures that `index` fits in this vector,
@@ -164,8 +202,7 @@ impl BlobArray {
     ///
     /// [`Vec::len`]: alloc::vec::Vec::len
     pub unsafe fn get_sub_slice<T>(&self, slice_len: usize) -> &[UnsafeCell<T>] {
-        #[cfg(debug_assertions)]
-        debug_assert!(slice_len <= self.capacity);
+        debug_assert!(slice_len <= self.capacity());
         // SAFETY: the inner data will remain valid for as long as 'self.
         unsafe {
             core::slice::from_raw_parts(self.data.as_ptr() as *const UnsafeCell<T>, slice_len)
@@ -183,8 +220,7 @@ impl BlobArray {
     ///
     /// [`Vec::clear`]: alloc::vec::Vec::clear
     pub unsafe fn clear(&mut self, len: usize) {
-        #[cfg(debug_assertions)]
-        debug_assert!(self.capacity >= len);
+        debug_assert!(self.capacity() >= len);
         if let Some(drop) = self.drop {
             // We set `self.drop` to `None` before dropping elements for unwind safety. This ensures we don't
             // accidentally drop elements twice in the event of a drop impl panicking.
@@ -211,19 +247,15 @@ impl BlobArray {
     /// - `cap` and `len` are indeed the capacity and length of this [`BlobArray`]
     /// - This [`BlobArray`] mustn't be used after calling this method.
     pub unsafe fn drop(&mut self, cap: usize, len: usize) {
-        #[cfg(debug_assertions)]
-        debug_assert_eq!(self.capacity, cap);
+        debug_assert_eq!(self.capacity(), cap);
         if cap != 0 {
             self.clear(len);
             if !self.is_zst() {
-                let layout = self.item_layout.repeat_packed(cap);
+                let layout = self.layout().repeat_packed(cap);
                 let layout = layout.expect("array layout should be valid");
                 alloc::alloc::dealloc(self.data.as_ptr().cast(), layout);
             }
-            #[cfg(debug_assertions)]
-            {
-                self.capacity = 0;
-            }
+            self.capacity = 0;
         }
     }
 
@@ -234,8 +266,7 @@ impl BlobArray {
     // - After this method is called, the last element must not be used
     // unless [`Self::initialize_unchecked`] is called to set the value of the last element.
     pub unsafe fn drop_last_element(&mut self, last_element_index: usize) {
-        #[cfg(debug_assertions)]
-        debug_assert!(self.capacity > last_element_index);
+        debug_assert!(self.capacity() > last_element_index);
         if let Some(drop) = self.drop {
             // We set `self.drop` to `None` before dropping elements for unwind safety. This ensures we don't
             // accidentally drop elements twice in the event of a drop impl panicking.
@@ -255,19 +286,15 @@ impl BlobArray {
     /// - Panics if the new capacity overflows `isize::MAX` bytes.
     /// - Panics if the allocation causes an out-of-memory error.
     pub(super) fn alloc(&mut self, capacity: NonZeroUsize) {
-        #[cfg(debug_assertions)]
-        debug_assert_eq!(self.capacity, 0);
+        debug_assert_eq!(self.capacity(), 0);
         if !self.is_zst() {
-            let new_layout = self.item_layout.repeat_packed(capacity.get());
+            let new_layout = self.layout().repeat_packed(capacity.get());
             let new_layout = new_layout.expect("array layout should be valid");
             // SAFETY: layout has non-zero size because capacity > 0, and the blob isn't ZST (`self.is_zst` == false)
             let new_data = unsafe { alloc::alloc::alloc(new_layout) };
             self.data = NonNull::new(new_data).unwrap_or_else(|| handle_alloc_error(new_layout));
         }
-        #[cfg(debug_assertions)]
-        {
-            self.capacity = capacity.into();
-        }
+        self.set_capacity(capacity.get());
     }
 
     /// Uses the array that starts at `data`, without freeing the one before.
@@ -277,17 +304,17 @@ impl BlobArray {
     /// be called if it isn't an allocation of its own.
     #[inline]
     pub(super) unsafe fn set_data(&mut self, data: NonNull<u8>, capacity: usize) {
-        self.data = data;
         self.set_capacity(capacity);
+        self.data = data;
     }
 
-    /// Notes the capacity in debug builds, which check indexes against it.
-    #[inline(always)]
-    pub(super) fn set_capacity(&mut self, _capacity: usize) {
-        #[cfg(debug_assertions)]
-        {
-            self.capacity = _capacity;
-        }
+    /// Notes the capacity.
+    ///
+    /// # Panics
+    /// Panics if it does not fit in 32 bits, which is more than the number of possible entities.
+    #[inline]
+    pub(super) fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = u32::try_from(capacity).expect("capacity should fit in 32 bits");
     }
 
     /// Initializes the value at `index` to `value`. This function does not do any bounds checking.
@@ -299,8 +326,7 @@ impl BlobArray {
     /// - `value` must not point to the same value that is being initialized.
     #[inline]
     pub unsafe fn initialize_unchecked(&mut self, index: usize, value: OwningPtr<'_>) {
-        #[cfg(debug_assertions)]
-        debug_assert!(self.capacity > index);
+        debug_assert!(self.capacity() > index);
         let size = self.item_layout.size();
         let dst = self.get_unchecked_mut(index);
         core::ptr::copy::<u8>(value.as_ptr(), dst.as_ptr(), size);
@@ -314,8 +340,7 @@ impl BlobArray {
     ///   and it must be safe to use the `drop` function of this [`BlobArray`] to drop `value`.
     /// - `value` must not point to the same value that is being replaced.
     pub unsafe fn replace_unchecked(&mut self, index: usize, value: OwningPtr<'_>) {
-        #[cfg(debug_assertions)]
-        debug_assert!(self.capacity > index);
+        debug_assert!(self.capacity() > index);
         // Pointer to the value in the vector that will get replaced.
         // SAFETY: The caller ensures that `index` fits in this vector.
         let destination = NonNull::from(unsafe { self.get_unchecked_mut(index) });
@@ -381,11 +406,8 @@ impl BlobArray {
         index_to_remove: usize,
         index_to_keep: usize,
     ) -> OwningPtr<'_> {
-        #[cfg(debug_assertions)]
-        {
-            debug_assert!(self.capacity > index_to_keep);
-            debug_assert!(self.capacity > index_to_remove);
-        }
+        debug_assert!(self.capacity() > index_to_keep);
+        debug_assert!(self.capacity() > index_to_remove);
         if index_to_remove != index_to_keep {
             return self.swap_remove_unchecked_nonoverlapping(index_to_remove, index_to_keep);
         }
@@ -409,12 +431,8 @@ impl BlobArray {
         index_to_remove: usize,
         index_to_keep: usize,
     ) -> OwningPtr<'_> {
-        #[cfg(debug_assertions)]
-        {
-            debug_assert!(self.capacity > index_to_keep);
-            debug_assert!(self.capacity > index_to_remove);
-            debug_assert_ne!(index_to_keep, index_to_remove);
-        }
+        debug_assert!(self.capacity() > index_to_keep);
+        debug_assert!(self.capacity() > index_to_remove);
         debug_assert_ne!(index_to_keep, index_to_remove);
         core::ptr::swap_nonoverlapping::<u8>(
             self.get_unchecked_mut(index_to_keep).as_ptr(),
@@ -440,11 +458,8 @@ impl BlobArray {
         index_to_remove: usize,
         index_to_keep: usize,
     ) {
-        #[cfg(debug_assertions)]
-        {
-            debug_assert!(self.capacity > index_to_keep);
-            debug_assert!(self.capacity > index_to_remove);
-        }
+        debug_assert!(self.capacity() > index_to_keep);
+        debug_assert!(self.capacity() > index_to_remove);
         let drop = self.drop;
         let value = self.swap_remove_unchecked(index_to_remove, index_to_keep);
         if let Some(drop) = drop {
@@ -467,12 +482,9 @@ impl BlobArray {
         index_to_remove: usize,
         index_to_keep: usize,
     ) {
-        #[cfg(debug_assertions)]
-        {
-            debug_assert!(self.capacity > index_to_keep);
-            debug_assert!(self.capacity > index_to_remove);
-            debug_assert_ne!(index_to_keep, index_to_remove);
-        }
+        debug_assert!(self.capacity() > index_to_keep);
+        debug_assert!(self.capacity() > index_to_remove);
+        debug_assert_ne!(index_to_keep, index_to_remove);
         let drop = self.drop;
         let value = self.swap_remove_unchecked_nonoverlapping(index_to_remove, index_to_keep);
         if let Some(drop) = drop {
@@ -483,6 +495,7 @@ impl BlobArray {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use bevy_ecs::prelude::*;
 
     #[derive(Component)]
@@ -491,6 +504,15 @@ mod tests {
     impl Drop for PanicOnDrop {
         fn drop(&mut self) {
             panic!("PanicOnDrop is being Dropped");
+        }
+    }
+
+    #[test]
+    fn an_array_is_small_and_keeps_its_layout() {
+        assert!(size_of::<BlobArray>() <= 2 * size_of::<usize>() + 8);
+        for (size, align) in [(0, 1), (0, 128), (3, 1), (24, 8), (1 << 26, 1 << 20)] {
+            let layout = Layout::from_size_align(size, align).unwrap();
+            assert_eq!(ItemLayout::new(layout).get(), layout);
         }
     }
 

@@ -322,7 +322,7 @@ impl Table {
 
         // SAFETY: `row.index()` < `len`
         self.get_column(component_id)
-            .map(|col| unsafe { col.changed_ticks.get_unchecked(row.index()) })
+            .map(|col| unsafe { col.get_changed_tick_unchecked(row) })
     }
 
     /// Get the specific [`added tick`](Tick) of the component matching `component_id` in `row`.
@@ -337,7 +337,7 @@ impl Table {
 
         // SAFETY: `row.index()` < `len`
         self.get_column(component_id)
-            .map(|col| unsafe { col.added_ticks.get_unchecked(row.index()) })
+            .map(|col| unsafe { col.get_added_tick_unchecked(row) })
     }
 
     /// Get the specific calling location that changed the component matching `component_id` in `row`
@@ -369,10 +369,8 @@ impl Table {
         component_id: ComponentId,
         row: TableRow,
     ) -> Option<ComponentTicks> {
-        self.get_column(component_id).map(|col| ComponentTicks {
-            added: col.added_ticks.get_unchecked(row.index()).read(),
-            changed: col.changed_ticks.get_unchecked(row.index()).read(),
-        })
+        self.get_column(component_id)
+            .map(|col| col.get_ticks_unchecked(row))
     }
 
     /// Fetches a read-only reference to the [`Column`] for a given [`Component`] within the table.
@@ -509,11 +507,9 @@ impl Table {
         let row = unsafe { TableRow::new(NonMaxU32::new_unchecked(len)) };
         let len = len as usize;
         self.entities.push(entity);
+        let ticks = TicksOfRow::new(self.capacity(), len);
         for col in self.columns.values_mut() {
-            col.added_ticks
-                .initialize_unchecked(len, UnsafeCell::new(Tick::new(0)));
-            col.changed_ticks
-                .initialize_unchecked(len, UnsafeCell::new(Tick::new(0)));
+            col.initialize_ticks(ticks, ComponentTicks::new(Tick::new(0)));
             col.changed_by
                 .as_mut()
                 .zip(MaybeLocation::caller())
@@ -840,6 +836,13 @@ impl Tables {
         self.occupied.set(old_table_id.as_usize(), last_index != 0);
         self.occupied.insert(new_table_id.as_usize());
 
+        let moved = MovedRow::new(
+            src_table.capacity(),
+            row,
+            last_index,
+            dst_table.capacity(),
+            dst_row,
+        );
         let mut dst_iter = dst_table.columns.iter_mut().peekable();
 
         for (src_component_id, src_column) in src_table.columns.iter_mut() {
@@ -863,7 +866,7 @@ impl Tables {
                 //   or by a previous caller.
                 // - `dst_row` was just allocated and has not been written to.
                 unsafe {
-                    dst_column.initialize_from_unchecked(src_column, last_index, row, dst_row);
+                    dst_column.initialize_from_unchecked(src_column, &moved);
                 }
             } else {
                 // SAFETY:
