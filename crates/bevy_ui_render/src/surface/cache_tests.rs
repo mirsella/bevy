@@ -545,8 +545,7 @@ impl Frames {
             view: view(square.view),
         };
         let views: HashSet<_> = squares.iter().map(|square| view(square.view)).collect();
-        self.cache
-            .begin_frame(&squares.iter().map(key).collect(), &views);
+        self.cache.begin_frame(&squares.iter().map(key).collect());
         // Squares share a mesh and a paint table, as surfaces do, so their
         // snapshots must not depend on addresses.
         let mut vertices = Vec::new();
@@ -597,16 +596,14 @@ impl Frames {
         }
         self.cache.finish_frame();
         if self.pass {
-            let mut encoder = self.device.create_command_encoder(&Default::default());
             for view in &views {
                 let mut builds = 0;
-                for (entry, pixels, _) in self.cache.pending(*view) {
-                    pixels.store(&self.cache.rasters[view], entry.contents.rect, &mut encoder);
+                for (_, pixels, _) in self.cache.pending(*view) {
+                    pixels.set_valid();
                     builds += 1;
                 }
                 assert!(builds <= MAX_BUILDS_PER_VIEW);
             }
-            self.queue.submit([encoder.finish()]);
         }
         states
     }
@@ -669,7 +666,8 @@ fn an_input_held_for_fewer_frames_than_the_count_is_never_built() {
                 "hold {hold}, frame {frame}"
             );
         }
-        assert!(frames.cache.rasters.is_empty());
+        let mut entries = frames.cache.entries.values();
+        assert!(entries.all(|entry| entry.pixels.is_none()));
     }
 }
 
@@ -1029,10 +1027,8 @@ impl Replay {
                 format: TextureFormat::Rgba8Unorm,
                 projection: target_projection(),
             };
-            self.cache.begin_frame(
-                &(0..scene.draws.len()).map(key).collect(),
-                &HashSet::from_iter([target.view]),
-            );
+            self.cache
+                .begin_frame(&(0..scene.draws.len()).map(key).collect());
             for (index, draw) in scene.draws.iter().enumerate() {
                 let state = self.cache.observe(
                     &self.device,
@@ -1057,23 +1053,26 @@ impl Replay {
             }
             self.cache.finish_frame();
             for (entry, pixels, source) in self.cache.pending(target.view) {
-                let raster = &self.cache.rasters[&target.view];
                 {
                     let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                         label: None,
-                        color_attachments: &[Some(raster.attachment())],
+                        color_attachments: &[Some(pixels.attachment())],
                         depth_stencil_attachment: None,
                         timestamp_writes: None,
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
+                    let viewport = entry.contents.viewport();
+                    let (min, size) = (viewport.min, viewport.size());
+                    pass.set_viewport(min.x, min.y, size.x, size.y, 0., 1.);
                     pass.set_pipeline(&self.gpu.pipeline);
                     pass.set_bind_group(0, &reference, &[]);
                     pass.set_vertex_buffer(0, vertices.slice(..));
                     pass.set_index_buffer(indices.slice(..), IndexFormat::Uint32);
                     pass.draw_indexed(source.range.clone(), 0, 0..1);
                 }
-                pixels.store(raster, entry.contents.rect, &mut encoder);
+                pixels.end_pass(&mut encoder);
+                pixels.set_valid();
             }
         }
         let target = self.gpu.target();

@@ -21,7 +21,7 @@ use bevy_ecs::{
         SystemParam, SystemParamItem,
     },
 };
-use bevy_math::{Mat4, URect, UVec2, UVec4, Vec2, Vec3};
+use bevy_math::{Mat4, Rect, URect, UVec2, UVec4, Vec2, Vec3};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_render::{
@@ -233,6 +233,15 @@ struct Contents {
 }
 
 impl Contents {
+    /// The whole target, moved so that `rect` covers the pixels that are kept.
+    fn viewport(&self) -> Rect {
+        let min = -self.rect.min.as_vec2();
+        Rect {
+            min,
+            max: min + self.full_size.as_vec2(),
+        }
+    }
+
     fn snapshot_bytes(&self) -> usize {
         self.vertices.len() + self.indices.len() * 4 + self.paint.len() * 16 + 1024
     }
@@ -340,27 +349,6 @@ fn occupied_pixels(vertices: &[SurfaceVertex], projection: Mat4, size: UVec2) ->
     (!rect.is_empty()).then_some(rect)
 }
 
-struct Raster {
-    texture: Texture,
-    view: TextureView,
-    size: UVec2,
-    format: TextureFormat,
-}
-
-impl Raster {
-    fn attachment(&self) -> RenderPassColorAttachment<'_> {
-        RenderPassColorAttachment {
-            view: &self.view,
-            resolve_target: None,
-            ops: Operations {
-                load: LoadOp::Clear(LinearRgba::NONE.into()),
-                store: StoreOp::Store,
-            },
-            depth_slice: None,
-        }
-    }
-}
-
 struct SourceDraw {
     range: Range<u32>,
     pipeline: CachedRenderPipelineId,
@@ -375,53 +363,64 @@ struct Entry {
 }
 
 struct Pixels {
-    texture: Texture,
+    view: TextureView,
     bind_group: BindGroup,
     valid: AtomicBool,
     source: Option<SourceDraw>,
 }
 
 impl Pixels {
-    /// Copies `rect` out of the view's raster, which the source was just drawn to.
-    fn store(&self, raster: &Raster, rect: URect, encoder: &mut CommandEncoder) {
-        let mut source = raster.texture.as_image_copy();
-        source.origin = Origin3d {
-            x: rect.min.x,
-            y: rect.min.y,
-            z: 0,
-        };
-        encoder.copy_texture_to_texture(
-            source,
-            self.texture.as_image_copy(),
-            Extent3d {
-                width: rect.width(),
-                height: rect.height(),
-                depth_or_array_layers: 1,
+    /// What the source draw is rasterized into, in the viewport of [`Contents::viewport`].
+    fn attachment(&self) -> RenderPassColorAttachment<'_> {
+        RenderPassColorAttachment {
+            view: &self.view,
+            resolve_target: None,
+            ops: Operations {
+                load: LoadOp::Clear(LinearRgba::NONE.into()),
+                store: StoreOp::Store,
             },
+            depth_slice: None,
+        }
+    }
+
+    /// Readies the pixels for the replay at once instead of in the next frame. This also ends the
+    /// source's pass before the UI's begins: on AMD's open Vulkan driver, a draw of the UI's pass
+    /// got wrong pixels when the two overlapped.
+    fn end_pass(&self, encoder: &mut CommandEncoder) {
+        encoder.transition_resources(
+            [].into_iter(),
+            [TextureTransition {
+                texture: self.view.texture(),
+                selector: None,
+                state: TextureUses::RESOURCE,
+            }]
+            .into_iter(),
         );
-        // Only acknowledge a source after its render and copy were encoded. The
-        // main pass uses reference shading this frame; replay starts next frame.
+    }
+
+    /// Only acknowledges a source after its render pass was encoded. The main pass uses reference
+    /// shading this frame; replay starts next frame.
+    fn set_valid(&self) {
         self.valid.store(true, Ordering::Release);
     }
 }
 
-// Includes scratch rasters, retained pixels and CPU snapshots, not merely entry count.
+// Includes retained pixels and CPU snapshots, not merely entry count.
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 512;
 /// Consecutive frames of bit-identical raster inputs before a surface is
 /// rasterized. An animation that updates below the display rate holds each
-/// input for a few frames; building on every hold would cost a full-target
-/// pass and its allocations each time, only to discard them.
+/// input for a few frames; building on every hold would cost a pass and its
+/// texture each time, only to discard them.
 const STABLE_FRAMES: u32 = 8;
 /// Surfaces of one view that may await their rasterization at a time. Each is
-/// a full-target clear and store, which a tile-based GPU cannot absorb once
-/// per surface in the frame that opens a screen.
+/// a pass of its own, which a tile-based GPU cannot absorb once per surface in
+/// the frame that opens a screen.
 const MAX_BUILDS_PER_VIEW: usize = 1;
 
 #[derive(Resource, Default)]
 pub(super) struct SurfaceCache {
     entries: HashMap<CacheKey, Entry>,
-    rasters: HashMap<RetainedViewEntity, Raster>,
     /// Entries per view whose pixels are allocated but not rasterized yet.
     building: HashMap<RetainedViewEntity, usize>,
     scratch: Option<Contents>,
@@ -434,27 +433,21 @@ impl SurfaceCache {
             .values()
             .map(|entry| entry.contents.bytes())
             .sum::<usize>()
-            + self
-                .rasters
-                .values()
-                .map(|raster| raster.size.x as usize * raster.size.y as usize * 4)
-                .sum::<usize>()
             // Reserve a reusable snapshot even when all entries currently own
             // their buffers, so the next hit cannot exceed the cache budget.
             + self.entries.values().map(|entry| entry.contents.snapshot_bytes()).max()
                 .unwrap_or(0).max(self.scratch.as_ref().map_or(0, Contents::snapshot_bytes))
     }
 
-    /// Whether an entry for `contents`, its next snapshot and `extra` bytes fit.
-    fn fits(&self, contents: &Contents, extra: usize) -> bool {
+    /// Whether an entry for `contents` and its next snapshot fit.
+    fn fits(&self, contents: &Contents) -> bool {
         self.bytes()
             .checked_add(contents.bytes())
             .and_then(|bytes| bytes.checked_add(contents.snapshot_bytes()))
-            .and_then(|bytes| bytes.checked_add(extra))
             .is_some_and(|bytes| bytes <= MAX_BYTES)
     }
 
-    fn begin_frame(&mut self, surfaces: &HashSet<CacheKey>, views: &HashSet<RetainedViewEntity>) {
+    fn begin_frame(&mut self, surfaces: &HashSet<CacheKey>) {
         self.building.clear();
         self.entries.retain(|key, entry| {
             entry.touched = false;
@@ -471,9 +464,6 @@ impl SurfaceCache {
             }
             true
         });
-        // Keep scratch targets while their views remain active. Dropping them on
-        // every all-hit frame caused a full-target allocation at the next miss.
-        self.rasters.retain(|key, _| views.contains(key));
     }
 
     /// Decides how one surface is drawn this frame, and requests its
@@ -536,7 +526,7 @@ impl SurfaceCache {
             _ => 1,
         };
         self.scratch = previous.map(|entry| entry.contents);
-        if self.entries.len() >= MAX_ENTRIES || !self.fits(&contents, 0) {
+        if self.entries.len() >= MAX_ENTRIES || !self.fits(&contents) {
             return UiSurfaceCacheState::MemoryLimit;
         }
         // Animated surfaces use their reference draw. Only allocate and
@@ -557,43 +547,12 @@ impl SurfaceCache {
             );
             return UiSurfaceCacheState::Warming;
         }
-        if self
-            .rasters
-            .get(&key.view)
-            .is_some_and(|r| r.size != target.size || r.format != target.format)
-        {
-            self.rasters.remove(&key.view);
-        }
-        let raster_bytes = if self.rasters.contains_key(&key.view) {
-            0
-        } else {
-            target.size.x as usize * target.size.y as usize * 4
-        };
-        if !self.fits(&contents, raster_bytes) {
-            return UiSurfaceCacheState::MemoryLimit;
-        }
-        self.rasters.entry(key.view).or_insert_with(|| {
-            let texture = texture(
-                device,
-                target.size,
-                target.format,
-                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-                "ui_surface_cache_raster",
-            );
-            let view = texture.create_view(&TextureViewDescriptor::default());
-            Raster {
-                texture,
-                view,
-                size: target.size,
-                format: target.format,
-            }
-        });
         let rect = contents.rect;
         let texture = texture(
             device,
             rect.size(),
             target.format,
-            TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
             "ui_surface_cache_pixels",
         );
         let texture_view = texture.create_view(&TextureViewDescriptor::default());
@@ -626,7 +585,7 @@ impl SurfaceCache {
                 contents,
                 stable_frames,
                 pixels: Some(Pixels {
-                    texture,
+                    view: texture_view,
                     bind_group,
                     valid: AtomicBool::new(false),
                     source: Some(draw),
@@ -733,7 +692,6 @@ impl SurfaceCachePreparation<'_, '_> {
 
     pub(super) fn begin_frame(&mut self, nodes: &[ExtractedSurface]) {
         let mut keys = HashSet::<CacheKey>::default();
-        let mut views = HashSet::<RetainedViewEntity>::default();
         for node in nodes {
             if let Ok((camera, ..)) = self.cameras.get(node.camera)
                 && let Ok((view, true, _)) = self.views.get(camera.0)
@@ -742,10 +700,9 @@ impl SurfaceCachePreparation<'_, '_> {
                     entity: node.entity,
                     view: view.retained_view_entity,
                 });
-                views.insert(view.retained_view_entity);
             }
         }
-        self.state.begin_frame(&keys, &views);
+        self.state.begin_frame(&keys);
     }
 
     fn target(&self, camera: Entity) -> Option<Target> {
@@ -864,7 +821,7 @@ impl SurfaceCachePreparation<'_, '_> {
 #[path = "cache_tests.rs"]
 pub(crate) mod tests;
 
-/// Render/copy dirty surface sources before rendering the transparent UI phase.
+/// Render dirty surface sources before rendering the transparent UI phase.
 fn ui_surface_cache_pass(
     view: ViewQuery<&UiCameraView>,
     views: Query<(&ExtractedView, &ViewUniformOffset)>,
@@ -874,9 +831,6 @@ fn ui_surface_cache_pass(
     mut ctx: RenderContext,
 ) {
     let Ok((view, offset)) = views.get(view.into_inner().0) else {
-        return;
-    };
-    let Some(raster) = state.rasters.get(&view.retained_view_entity) else {
         return;
     };
     let (Some(binding), Some(vertices), Some(indices)) = (
@@ -897,24 +851,28 @@ fn ui_surface_cache_pass(
         {
             let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
                 label: Some("ui_surface_cache_source"),
-                color_attachments: &[Some(raster.attachment())],
+                color_attachments: &[Some(pixels.attachment())],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            let viewport = entry.contents.viewport();
+            let (min, size) = (viewport.min, viewport.size());
+            pass.set_viewport(min.x, min.y, size.x, size.y, 0., 1.);
             pass.set_render_pipeline(pipeline);
             pass.set_bind_group(0, binding, &[offset.offset]);
             pass.set_vertex_buffer(0, vertices.slice(..));
             pass.set_index_buffer(indices.slice(..), IndexFormat::Uint32);
             pass.draw_indexed(source.range.clone(), 0, 0..1);
         }
-        pixels.store(raster, entry.contents.rect, ctx.command_encoder());
+        pixels.end_pass(ctx.command_encoder());
+        pixels.set_valid();
         builds += 1;
     }
     debug_assert!(
         builds <= MAX_BUILDS_PER_VIEW,
-        "{builds} full-target surface cache passes were encoded for one view"
+        "{builds} surface cache passes were encoded for one view"
     );
 }
 
