@@ -8,7 +8,7 @@ use crate::{
 use alloc::{boxed::Box, vec, vec::Vec};
 use bevy_ptr::{OwningPtr, Ptr};
 use core::{cell::UnsafeCell, hash::Hash, marker::PhantomData, num::NonZero, panic::Location};
-use nonmax::{NonMaxU16, NonMaxU32, NonMaxUsize};
+use nonmax::{NonMaxU32, NonMaxUsize};
 
 /// A map from `I` to `V` implemented as a `Vec<Option<V>>`.
 ///
@@ -24,76 +24,6 @@ use nonmax::{NonMaxU16, NonMaxU32, NonMaxUsize};
 pub(crate) struct SparseArray<I, V = I> {
     values: Vec<Option<V>>,
     marker: PhantomData<I>,
-}
-
-/// How many keys share a page of an [`ImmutableSparseArray`].
-const PAGE_LEN: usize = 16;
-
-/// A map from `I` to `V` that is built once and keeps its values in pages of [`PAGE_LEN`] keys.
-///
-/// This uses less space than [`SparseArray`] when most keys have no value,
-/// because every run of keys without one shares the same empty page.
-///
-/// The key type, `I`, must implement [`SparseSetIndex`]
-/// to allow conversion to and from array indexes.
-///
-/// This supports fast O(1) lookups, since they are two array indexing operations.
-#[derive(Debug)]
-pub(crate) struct ImmutableSparseArray<I, V = I> {
-    /// The page of each run of [`PAGE_LEN`] keys. The first page is the empty one.
-    page_of: Box<[u16]>,
-    pages: Box<[[Option<V>; PAGE_LEN]]>,
-    marker: PhantomData<I>,
-}
-
-impl<I: SparseSetIndex, V> ImmutableSparseArray<I, V> {
-    /// # Panics
-    /// - Panics if a key repeats.
-    /// - Panics if the keys fill `u16::MAX` pages.
-    fn new<'a>(entries: impl Iterator<Item = (&'a I, V)>) -> Self
-    where
-        I: 'a,
-    {
-        let mut page_of = Vec::new();
-        let mut pages = vec![[const { None }; PAGE_LEN]];
-        for (index, value) in entries {
-            let index = index.sparse_set_index();
-            let run = index / PAGE_LEN;
-            if run >= page_of.len() {
-                page_of.resize(run + 1, 0);
-            }
-            if page_of[run] == 0 {
-                page_of[run] =
-                    u16::try_from(pages.len()).expect("a set fills at most u16::MAX pages");
-                pages.push([const { None }; PAGE_LEN]);
-            }
-            let repeated = pages[usize::from(page_of[run])][index % PAGE_LEN].replace(value);
-            assert!(repeated.is_none(), "every key may appear once");
-        }
-        Self {
-            page_of: page_of.into_boxed_slice(),
-            pages: pages.into_boxed_slice(),
-            marker: PhantomData,
-        }
-    }
-
-    /// Returns `true` if the collection contains a value for the specified `index`.
-    #[inline]
-    pub fn contains(&self, index: I) -> bool {
-        self.get(index).is_some()
-    }
-
-    /// Returns a reference to the value at `index`.
-    ///
-    /// Returns `None` if `index` does not have a value or if `index` is out of bounds.
-    #[inline]
-    pub fn get(&self, index: I) -> Option<&V> {
-        let index = index.sparse_set_index();
-        let page = usize::from(*self.page_of.get(index / PAGE_LEN)?);
-        // SAFETY: `page_of` only holds indexes of `pages`, and neither changes after `new`.
-        let page = unsafe { self.pages.get_unchecked(page) };
-        page[index % PAGE_LEN].as_ref()
-    }
 }
 
 impl<I: SparseSetIndex, V> Default for SparseArray<I, V> {
@@ -693,11 +623,15 @@ pub(crate) struct ImmutableSparseSet<I, V: 'static> {
     /// `indices[sparse[k]] == k`
     indices: Box<[I]>,
 
-    /// The mapping from keys to dense indexes.
+    /// The page of each run of [`PAGE_LEN`] keys. The first page is the empty one, so runs of keys
+    /// without a value share it.
     ///
-    /// Every table has one of these, and tables are never freed, so it has to stay small even when
-    /// there are thousands of component IDs.
-    sparse: ImmutableSparseArray<I, NonMaxU16>,
+    /// Every table has one of these sets, and tables are never freed, so the mapping from keys to
+    /// dense indexes has to stay small even when there are thousands of component IDs.
+    page_of: Box<[u8]>,
+
+    /// The dense index of each key of a page, or [`NO_VALUE`].
+    pages: Box<[[u8; PAGE_LEN]]>,
 }
 
 macro_rules! impl_sparse_set {
@@ -707,33 +641,6 @@ macro_rules! impl_sparse_set {
             #[inline]
             pub fn len(&self) -> usize {
                 self.dense.len()
-            }
-
-            /// Returns `true` if the sparse set contains a value for `index`.
-            #[inline]
-            pub fn contains(&self, index: I) -> bool {
-                self.sparse.contains(index)
-            }
-
-            /// Returns a reference to the value for `index`.
-            ///
-            /// Returns `None` if `index` does not have a value in the sparse set.
-            pub fn get(&self, index: I) -> Option<&V> {
-                self.sparse.get(index).map(|dense_index| {
-                    // SAFETY: if the sparse index points to something in the dense vec, it exists
-                    unsafe { self.dense.get_unchecked(usize::from(dense_index.get())) }
-                })
-            }
-
-            /// Returns a mutable reference to the value for `index`.
-            ///
-            /// Returns `None` if `index` does not have a value in the sparse set.
-            pub fn get_mut(&mut self, index: I) -> Option<&mut V> {
-                let dense = &mut self.dense;
-                self.sparse.get(index).map(move |dense_index| {
-                    // SAFETY: if the sparse index points to something in the dense vec, it exists
-                    unsafe { dense.get_unchecked_mut(usize::from(dense_index.get())) }
-                })
             }
 
             /// Returns an iterator visiting all keys (indices) in arbitrary order.
@@ -780,6 +687,33 @@ impl<I, V> SparseSet<I, V> {
 }
 
 impl<I: SparseSetIndex, V> SparseSet<I, V> {
+    /// Returns `true` if the sparse set contains a value for `index`.
+    #[inline]
+    pub fn contains(&self, index: I) -> bool {
+        self.sparse.contains(index)
+    }
+
+    /// Returns a reference to the value for `index`.
+    ///
+    /// Returns `None` if `index` does not have a value in the sparse set.
+    pub fn get(&self, index: I) -> Option<&V> {
+        self.sparse.get(index).map(|dense_index| {
+            // SAFETY: if the sparse index points to something in the dense vec, it exists
+            unsafe { self.dense.get_unchecked(dense_index.get()) }
+        })
+    }
+
+    /// Returns a mutable reference to the value for `index`.
+    ///
+    /// Returns `None` if `index` does not have a value in the sparse set.
+    pub fn get_mut(&mut self, index: I) -> Option<&mut V> {
+        let dense = &mut self.dense;
+        self.sparse.get(index).map(move |dense_index| {
+            // SAFETY: if the sparse index points to something in the dense vec, it exists
+            unsafe { dense.get_unchecked_mut(dense_index.get()) }
+        })
+    }
+
     /// Creates a new [`SparseSet`] with a specified initial capacity.
     ///
     /// # Panics
@@ -881,23 +815,89 @@ impl<I: SparseSetIndex, V> SparseSet<I, V> {
     }
 }
 
+/// How many consecutive keys of an [`ImmutableSparseSet`] share a page.
+const PAGE_LEN: usize = 16;
+
+/// Marks a key of an [`ImmutableSparseSet`] that has no value.
+const NO_VALUE: u8 = u8::MAX;
+
+/// The most values an [`ImmutableSparseSet`] can hold, so that a dense index fits in a byte. Queries
+/// look up each column of each table they visit, so a longer way for larger sets would cost every
+/// lookup.
+const MAX_VALUES: usize = NO_VALUE as usize;
+
 impl<I: SparseSetIndex, V> ImmutableSparseSet<I, V> {
     /// Creates a set from its keys and the value of each, in the same order.
     ///
     /// # Panics
-    /// - Panics if there is not one value for each key, or if a key repeats.
-    /// - Panics if there are more than `u16::MAX` keys.
+    /// Panics if there is not one value for each key, if a key repeats, or if there are more than
+    /// [`MAX_VALUES`] values.
     pub(crate) fn new(indices: Vec<I>, dense: Vec<V>) -> Self {
         assert_eq!(indices.len(), dense.len(), "every key needs one value");
-        let sparse = ImmutableSparseArray::new(indices.iter().enumerate().map(|(dense, index)| {
-            let dense = u16::try_from(dense).ok().and_then(NonMaxU16::new);
-            (index, dense.expect("a set holds at most u16::MAX keys"))
-        }));
+        assert!(
+            indices.len() <= MAX_VALUES,
+            "an entity can have at most {MAX_VALUES} components stored in tables, not {}",
+            indices.len()
+        );
+        let mut page_of = Vec::new();
+        let mut pages = vec![[NO_VALUE; PAGE_LEN]];
+        for (place, index) in indices.iter().enumerate() {
+            let index = index.sparse_set_index();
+            let run = index / PAGE_LEN;
+            if run >= page_of.len() {
+                page_of.resize(run + 1, 0);
+            }
+            if page_of[run] == 0 {
+                // There are no more pages than values besides the empty one, so the numbers fit.
+                page_of[run] = pages.len() as u8;
+                pages.push([NO_VALUE; PAGE_LEN]);
+            }
+            let place_of = &mut pages[usize::from(page_of[run])][index % PAGE_LEN];
+            assert_eq!(*place_of, NO_VALUE, "every key may appear once");
+            *place_of = place as u8;
+        }
         Self {
             dense: dense.into_boxed_slice(),
             indices: indices.into_boxed_slice(),
-            sparse,
+            page_of: page_of.into_boxed_slice(),
+            pages: pages.into_boxed_slice(),
         }
+    }
+
+    /// The dense index of the value for `index`.
+    #[inline]
+    fn place(&self, index: I) -> Option<usize> {
+        let key = index.sparse_set_index();
+        let page = usize::from(*self.page_of.get(key / PAGE_LEN)?);
+        // SAFETY: `page_of` only holds indexes of `pages`, and neither changes after `new`.
+        let place = unsafe { self.pages.get_unchecked(page) }[key % PAGE_LEN];
+        (place != NO_VALUE).then_some(usize::from(place))
+    }
+
+    /// Returns `true` if the sparse set contains a value for `index`.
+    #[inline]
+    pub fn contains(&self, index: I) -> bool {
+        self.place(index).is_some()
+    }
+
+    /// Returns a reference to the value for `index`.
+    ///
+    /// Returns `None` if `index` does not have a value in the sparse set.
+    #[inline]
+    pub fn get(&self, index: I) -> Option<&V> {
+        let place = self.place(index)?;
+        // SAFETY: `pages` holds dense indexes besides `NO_VALUE`.
+        Some(unsafe { self.dense.get_unchecked(place) })
+    }
+
+    /// Returns a mutable reference to the value for `index`.
+    ///
+    /// Returns `None` if `index` does not have a value in the sparse set.
+    #[inline]
+    pub fn get_mut(&mut self, index: I) -> Option<&mut V> {
+        let place = self.place(index)?;
+        // SAFETY: `pages` holds dense indexes besides `NO_VALUE`.
+        Some(unsafe { self.dense.get_unchecked_mut(place) })
     }
 }
 
@@ -1009,7 +1009,7 @@ impl SparseSets {
 
 #[cfg(test)]
 mod tests {
-    use super::{EntityRows, SparseSets};
+    use super::{EntityRows, SparseSets, MAX_VALUES};
     use crate::{
         component::{Component, ComponentDescriptor, ComponentId, ComponentInfo},
         entity::{Entity, EntityIndex},
@@ -1046,6 +1046,26 @@ mod tests {
     #[should_panic(expected = "every key may appear once")]
     fn an_immutable_set_refuses_a_repeated_key() {
         ImmutableSparseSet::new(vec![1usize, 1], vec![Foo(0), Foo(1)]);
+    }
+
+    #[test]
+    fn an_immutable_set_finds_as_many_values_as_it_can_hold() {
+        // Neighbours share pages, the others need one each.
+        for step in [1, 3, 40] {
+            let keys: Vec<usize> = (0..MAX_VALUES).map(|place| place * step).collect();
+            let set = ImmutableSparseSet::new(keys.clone(), keys);
+            for key in 0..MAX_VALUES * step + 100 {
+                let held = key % step == 0 && key < MAX_VALUES * step;
+                assert_eq!(set.get(key), held.then_some(&key));
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "at most 255 components")]
+    fn an_immutable_set_refuses_more_values_than_it_can_number() {
+        let keys: Vec<usize> = (0..=MAX_VALUES).collect();
+        ImmutableSparseSet::new(keys.clone(), keys);
     }
 
     #[test]
