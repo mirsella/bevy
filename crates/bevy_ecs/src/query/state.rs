@@ -130,6 +130,16 @@ fn insert_growing(set: &mut FixedBitSet, index: usize) {
     set.insert(index);
 }
 
+/// Pushes `id`, growing by an eighth instead of doubling. An app can have thousands of queries that
+/// match thousands of archetypes each, and their lists only grow when new archetypes appear.
+#[inline]
+fn push_growing(ids: &mut Vec<StorageId>, id: StorageId) {
+    if ids.len() == ids.capacity() {
+        ids.reserve_exact(ids.len() / 8 + 4);
+    }
+    ids.push(id);
+}
+
 /// The part of a [`QueryState`] that records which archetypes it matches. Matching is the same for every
 /// query except for the checks of `D` and `F`, so everything else is here and compiled only once.
 struct Matched<'s> {
@@ -184,18 +194,24 @@ impl Matched<'_> {
         if !self.archetypes.contains(archetype_index) {
             insert_growing(self.archetypes, archetype_index);
             if !self.is_dense {
-                self.storage_ids.push(StorageId {
-                    archetype_id: archetype.id(),
-                });
+                push_growing(
+                    self.storage_ids,
+                    StorageId {
+                        archetype_id: archetype.id(),
+                    },
+                );
             }
         }
         let table_index = archetype.table_id().as_usize();
         if !self.tables.contains(table_index) {
             insert_growing(self.tables, table_index);
             if self.is_dense {
-                self.storage_ids.push(StorageId {
-                    table_id: archetype.table_id(),
-                });
+                push_growing(
+                    self.storage_ids,
+                    StorageId {
+                        table_id: archetype.table_id(),
+                    },
+                );
             }
         }
     }
