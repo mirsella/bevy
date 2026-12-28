@@ -19,10 +19,10 @@ use bevy_platform::hash::FixedHasher;
 use bevy_reflect::std_traits::ReflectDefault;
 use bevy_reflect::Reflect;
 use bevy_text::{
-    add_glyph_to_atlas, get_glyph_atlas_info, resolve_font_source, EditableText,
-    EditableTextGeneration, EditableTextPlaceholder, Font, FontAtlasKey, FontAtlasSet, FontCx,
-    FontHinting, FontSize, GlyphCacheKey, LayoutCx, LineBreak, LineHeight, PositionedGlyph,
-    RemSize, RunGeometry, ScaleCx, TextBrush, TextFont, TextLayout, TextLayoutInfo,
+    resolve_font_source, EditableText, EditableTextGeneration, EditableTextPlaceholder, Font,
+    FontAtlasKey, FontAtlasSet, FontCx, FontHinting, FontSize, LayoutCx, LineBreak, LineHeight,
+    PositionedGlyph, RemSize, RunGeometry, ScaleCx, TextBrush, TextFont, TextLayout,
+    TextLayoutInfo,
 };
 use bevy_time::{Real, Time};
 use parley::{BoundingBox, PositionedLayoutItem, StyleProperty};
@@ -390,40 +390,29 @@ pub fn update_editable_text_layout(
                                     outline_width_bits: None,
                                 };
 
-                                for glyph in glyph_run.positioned_glyphs() {
-                                    let font_atlases =
-                                        font_atlas_set.entry(font_atlas_key).or_default();
-                                    let Ok(atlas_info) = get_glyph_atlas_info(
-                                        font_atlases,
-                                        GlyphCacheKey {
-                                            glyph_id: glyph.id as u16,
-                                        },
-                                    )
-                                    .map(Ok)
-                                    .unwrap_or_else(|| {
-                                        let font_ref = FontRef::from_index(
-                                            font_data.data.as_ref(),
-                                            font_data.index as usize,
-                                        )
-                                        .unwrap();
-                                        let font_id = [font_data.data.id(), font_data.index.into()];
+                                let mut glyphs = font_atlas_set.font(font_atlas_key);
 
-                                        let mut scaler = scale_cx
-                                            .builder_with_id(font_ref, font_id)
-                                            .size(font_size)
-                                            .hint(matches!(*hinting, FontHinting::Enabled))
-                                            .normalized_coords(coords)
-                                            .build();
-                                        add_glyph_to_atlas(
-                                            font_atlases,
-                                            textures.as_mut(),
-                                            &mut scaler,
-                                            text_font.font_smoothing,
-                                            glyph.id as u16,
-                                            false,
-                                            None,
-                                        )
-                                    }) else {
+                                for glyph in glyph_run.positioned_glyphs() {
+                                    let glyph_id = glyph.id as u16;
+                                    let Ok(atlas_info) =
+                                        glyphs.get(glyph_id).map(Ok).unwrap_or_else(|| {
+                                            let font_ref = FontRef::from_index(
+                                                font_data.data.as_ref(),
+                                                font_data.index as usize,
+                                            )
+                                            .unwrap();
+                                            let font_id =
+                                                [font_data.data.id(), font_data.index.into()];
+
+                                            let mut scaler = scale_cx
+                                                .builder_with_id(font_ref, font_id)
+                                                .size(font_size)
+                                                .hint(matches!(*hinting, FontHinting::Enabled))
+                                                .normalized_coords(coords)
+                                                .build();
+                                            glyphs.add(textures.as_mut(), &mut scaler, glyph_id)
+                                        })
+                                    else {
                                         continue;
                                     };
 
@@ -635,6 +624,8 @@ fn update_editable_text_placeholder_layout(
                 outline_width_bits: None,
             };
 
+            let mut glyphs = font_atlas_set.font(font_atlas_key);
+
             for glyph in glyph_run.positioned_glyphs() {
                 let Ok(glyph_id) = u16::try_from(glyph.id) else {
                     continue;
@@ -645,27 +636,15 @@ fn update_editable_text_placeholder_layout(
                     continue;
                 };
 
-                let font_atlases = font_atlas_set.entry(font_atlas_key).or_default();
-                let Ok(atlas_info) = get_glyph_atlas_info(font_atlases, GlyphCacheKey { glyph_id })
-                    .map(Ok)
-                    .unwrap_or_else(|| {
-                        let mut scaler = scale_cx
-                            .builder(font_ref)
-                            .size(font_size)
-                            .hint(matches!(hinting, FontHinting::Enabled))
-                            .normalized_coords(coords)
-                            .build();
-                        add_glyph_to_atlas(
-                            font_atlases,
-                            textures,
-                            &mut scaler,
-                            text_font.font_smoothing,
-                            glyph_id,
-                            false,
-                            None,
-                        )
-                    })
-                else {
+                let Ok(atlas_info) = glyphs.get(glyph_id).map(Ok).unwrap_or_else(|| {
+                    let mut scaler = scale_cx
+                        .builder(font_ref)
+                        .size(font_size)
+                        .hint(matches!(hinting, FontHinting::Enabled))
+                        .normalized_coords(coords)
+                        .build();
+                    glyphs.add(textures, &mut scaler, glyph_id)
+                }) else {
                     continue;
                 };
 

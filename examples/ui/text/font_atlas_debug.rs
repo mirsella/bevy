@@ -42,12 +42,8 @@ fn atlas_render_system(
     font_atlas_set: Res<FontAtlasSet>,
     images: Res<Assets<Image>>,
 ) {
-    if let Some(font_atlases) = font_atlas_set.values().next() {
+    if let Some(font_atlas) = font_atlas_set.atlases().get(state.atlas_count as usize) {
         let x_offset = state.atlas_count as f32;
-        if state.atlas_count == font_atlases.len() as u32 {
-            return;
-        }
-        let font_atlas = &font_atlases[state.atlas_count as usize];
         let image = images.get(&font_atlas.texture).unwrap();
         state.atlas_count += 1;
         commands.spawn((

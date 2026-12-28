@@ -2,12 +2,11 @@ use bevy_asset::{Assets, Handle, RenderAssetUsages};
 use bevy_color::Srgba;
 use bevy_ecs::entity::Entity;
 use bevy_image::{prelude::*, DynamicTextureAtlasBuilderError, ImageSampler, ToExtents};
-use bevy_math::{UVec2, Vec2};
-use bevy_platform::collections::HashMap;
+use bevy_math::{URect, UVec2, Vec2};
 use swash::scale::Scaler;
 use wgpu_types::{Extent3d, TextureDimension, TextureFormat};
 
-use crate::{FontSmoothing, GlyphAtlasInfo, GlyphAtlasLocation, TextError};
+use crate::{FontSmoothing, TextError};
 
 /// A paint layer within a text block.
 #[doc(hidden)]
@@ -75,43 +74,28 @@ pub fn text_effect_outline_extent(
     Some(physical_stroke_width * 0.5)
 }
 
-/// Key identifying a glyph
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct GlyphCacheKey {
-    /// Id used to look up the glyph
-    pub glyph_id: u16,
-}
-
-/// A new [`FontAtlas`] texture starts at this size. Most font sizes only ever
-/// rasterize a few dozen glyphs, so a fixed large texture would sit mostly empty.
+/// A new [`FontAtlas`] starts at this size.
 const INITIAL_ATLAS_SIZE: u32 = 128;
-/// A [`FontAtlas`] doubles in place, keeping its glyphs where they are, until it
-/// reaches this size; further glyphs then start a new atlas.
-const MAX_GROWN_ATLAS_SIZE: u32 = 512;
+/// A [`FontAtlas`] doubles in place, keeping its glyphs where they are, until it reaches this size;
+/// further glyphs then start a new atlas. The whole atlas is uploaded again when a glyph is added,
+/// which keeps this small. An atlas for one larger glyph starts as large as that glyph needs.
+const MAX_GROWN_ATLAS_SIZE: u32 = 256;
 /// Gap between glyphs, and between glyphs and the atlas edge.
 const GLYPH_GAP: u32 = 2;
 
-/// Rasterized glyphs are cached, stored in, and retrieved from, a `FontAtlas`.
+/// A texture with rasterized glyphs, of any font, size and effect, packed into it.
 ///
-/// A `FontAtlas` contains one or more textures, each of which contains one or more glyphs packed into them.
-///
-/// A [`FontAtlasSet`](crate::FontAtlasSet) contains a `FontAtlas` for each font size in the same font face.
-///
-/// For the same font face and font size, a glyph will be rasterized differently for different subpixel offsets.
-/// In practice, ranges of subpixel offsets are grouped into subpixel bins to limit the number of rasterized glyphs,
-/// providing a trade-off between visual quality and performance.
-///
-/// A [`GlyphCacheKey`] encodes all of the information of a subpixel-offset glyph and is used to
-/// find that glyphs raster in a [`TextureAtlas`] through its corresponding [`GlyphAtlasLocation`].
+/// Its [`FontAtlasSet`](crate::FontAtlasSet) knows which glyph lies where. Most font sizes only ever
+/// rasterize a few dozen glyphs, so a texture for each of them would sit mostly empty.
 pub struct FontAtlas {
     /// Used to update the [`TextureAtlasLayout`].
     pub dynamic_texture_atlas_builder: DynamicTextureAtlasBuilder,
-    /// A mapping between subpixel-offset glyphs and their [`GlyphAtlasLocation`].
-    pub glyph_to_atlas_index: HashMap<GlyphCacheKey, GlyphAtlasLocation>,
     /// The layout for the font atlas.
     pub texture_atlas: TextureAtlasLayout,
     /// The texture where this font atlas is located
     pub texture: Handle<Image>,
+    /// The antialiasing method of its glyphs, which decides how the texture is sampled.
+    pub font_smoothing: FontSmoothing,
 }
 
 impl FontAtlas {
@@ -135,10 +119,22 @@ impl FontAtlas {
         let texture = textures.add(image);
         Self {
             texture_atlas: TextureAtlasLayout::new_empty(size),
-            glyph_to_atlas_index: HashMap::default(),
             dynamic_texture_atlas_builder: DynamicTextureAtlasBuilder::new(size, GLYPH_GAP),
             texture,
+            font_smoothing,
         }
+    }
+
+    /// Create a new [`FontAtlas`] with room for a glyph of `glyph_size`.
+    pub fn new_for(
+        textures: &mut Assets<Image>,
+        glyph_size: UVec2,
+        font_smoothing: FontSmoothing,
+    ) -> FontAtlas {
+        let size = (glyph_size.max_element() + 2 * GLYPH_GAP)
+            .next_power_of_two()
+            .max(INITIAL_ATLAS_SIZE);
+        Self::new(textures, UVec2::splat(size), font_smoothing)
     }
 
     /// Whether this atlas may grow to fit a glyph of `glyph_size` it has no room
@@ -148,48 +144,32 @@ impl FontAtlas {
             && glyph_size.max_element() + 2 * GLYPH_GAP <= MAX_GROWN_ATLAS_SIZE
     }
 
-    /// Get the [`GlyphAtlasLocation`] for a subpixel-offset glyph.
-    pub fn get_glyph_index(&self, cache_key: GlyphCacheKey) -> Option<GlyphAtlasLocation> {
-        self.glyph_to_atlas_index.get(&cache_key).copied()
-    }
-
-    /// Checks if the given subpixel-offset glyph is contained in this [`FontAtlas`].
-    pub fn has_glyph(&self, cache_key: GlyphCacheKey) -> bool {
-        self.glyph_to_atlas_index.contains_key(&cache_key)
-    }
-
-    /// Add a glyph to the atlas, updating both its texture and layout.
-    ///
-    /// The glyph is represented by `glyph`, and its image content is `glyph_texture`.
-    /// This content is copied into the atlas texture, and the atlas layout is updated
-    /// to store the location of that glyph into the atlas.
-    ///
-    /// # Returns
-    ///
-    /// Returns `()` if the glyph is successfully added, or [`TextError::FailedToAddGlyph`] otherwise.
-    /// In that case no glyph is added, though the atlas may have grown to its
-    /// largest size, which keeps the room for later glyphs.
+    /// Copies a rasterized glyph into the texture and returns where it lies, or `None` if the
+    /// atlas has no room for it. Without room the atlas may still have grown to its largest size,
+    /// which keeps the room for later glyphs.
     pub fn add_glyph(
         &mut self,
         textures: &mut Assets<Image>,
-        key: GlyphCacheKey,
-        texture: &Image,
-        offset: Vec2,
-        is_alpha_mask: bool,
-        padding: u32,
-    ) -> Result<(), TextError> {
+        glyph: &Image,
+    ) -> Result<Option<URect>, TextError> {
         let mut atlas_texture = textures
             .get_mut(&self.texture)
             .ok_or(TextError::MissingAtlasTexture)?;
 
-        let added = loop {
+        loop {
+            // A full atlas stays as it is, and must not be uploaded again.
             match self.dynamic_texture_atlas_builder.add_texture(
                 &mut self.texture_atlas,
-                texture,
-                &mut atlas_texture,
+                glyph,
+                atlas_texture.bypass_change_detection(),
             ) {
+                Ok(index) => {
+                    // Marks the texture as changed.
+                    atlas_texture.into_inner();
+                    return Ok(Some(self.texture_atlas.textures[index]));
+                }
                 Err(DynamicTextureAtlasBuilderError::FailedToAllocateSpace)
-                    if self.can_grow_for(texture.size()) =>
+                    if self.can_grow_for(glyph.size()) =>
                 {
                     let size =
                         (self.texture_atlas.size * 2).min(UVec2::splat(MAX_GROWN_ATLAS_SIZE));
@@ -199,33 +179,8 @@ impl FontAtlas {
                         &mut atlas_texture,
                     );
                 }
-                added => break added,
+                Err(_) => return Ok(None),
             }
-        };
-        if let Ok(glyph_index) = added {
-            if padding != 0 {
-                let glyph_rect = self
-                    .texture_atlas
-                    .textures
-                    .get_mut(glyph_index)
-                    .expect("newly added glyph must have an atlas rect");
-                let padding = UVec2::splat(padding);
-                glyph_rect.min += padding;
-                glyph_rect.max -= padding;
-            }
-
-            self.glyph_to_atlas_index.insert(
-                key,
-                GlyphAtlasLocation {
-                    glyph_index,
-                    offset,
-                    is_alpha_mask,
-                    padding,
-                },
-            );
-            Ok(())
-        } else {
-            Err(TextError::FailedToAddGlyph(key.glyph_id))
         }
     }
 }
@@ -233,71 +188,12 @@ impl FontAtlas {
 impl core::fmt::Debug for FontAtlas {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("FontAtlas")
-            .field("glyph_to_atlas_index", &self.glyph_to_atlas_index)
             .field("texture_atlas", &self.texture_atlas)
             .field("texture", &self.texture)
+            .field("font_smoothing", &self.font_smoothing)
             .field("dynamic_texture_atlas_builder", &"[...]")
             .finish()
     }
-}
-
-/// Adds the given subpixel-offset glyph to the given font atlases
-pub fn add_glyph_to_atlas(
-    font_atlases: &mut Vec<FontAtlas>,
-    textures: &mut Assets<Image>,
-    scaler: &mut Scaler,
-    font_smoothing: FontSmoothing,
-    glyph_id: u16,
-    text_effect_padding: bool,
-    outline_width: Option<f32>,
-) -> Result<GlyphAtlasInfo, TextError> {
-    let (glyph_texture, offset, is_alpha_mask, padding) = get_outlined_glyph_texture(
-        scaler,
-        glyph_id,
-        font_smoothing,
-        text_effect_padding,
-        outline_width,
-    )?;
-    let mut add_char_to_font_atlas = |atlas: &mut FontAtlas| -> Result<(), TextError> {
-        atlas.add_glyph(
-            textures,
-            GlyphCacheKey { glyph_id },
-            &glyph_texture,
-            offset,
-            is_alpha_mask,
-            padding,
-        )
-    };
-    if !font_atlases
-        .iter_mut()
-        .any(|atlas| add_char_to_font_atlas(atlas).is_ok())
-    {
-        // Find the largest dimension of the glyph, either its width or its height
-        let glyph_max_size: u32 = glyph_texture
-            .texture_descriptor
-            .size
-            .height
-            .max(glyph_texture.width());
-        // Pick the smallest power of 2 greater than glyph_max_size, at least the
-        // initial atlas size; the atlas grows as more glyphs need room.
-        let containing = (1u32 << (32 - glyph_max_size.leading_zeros())).max(INITIAL_ATLAS_SIZE);
-
-        let mut new_atlas = FontAtlas::new(textures, UVec2::splat(containing), font_smoothing);
-
-        new_atlas.add_glyph(
-            textures,
-            GlyphCacheKey { glyph_id },
-            &glyph_texture,
-            offset,
-            is_alpha_mask,
-            padding,
-        )?;
-
-        font_atlases.push(new_atlas);
-    }
-
-    get_glyph_atlas_info(font_atlases, GlyphCacheKey { glyph_id })
-        .ok_or(TextError::InconsistentAtlasState)
 }
 
 /// Get the glyph texture, its offset, whether it is an alpha mask, and its actual padding.
@@ -480,27 +376,10 @@ fn linear_u8_to_srgb_u8(value: u8) -> u8 {
     (srgb * 255.0).round() as u8
 }
 
-/// Generates the [`GlyphAtlasInfo`] for the given subpixel-offset glyph.
-pub fn get_glyph_atlas_info(
-    font_atlases: &mut [FontAtlas],
-    cache_key: GlyphCacheKey,
-) -> Option<GlyphAtlasInfo> {
-    font_atlases.iter().find_map(|atlas| {
-        atlas
-            .get_glyph_index(cache_key)
-            .map(|location| GlyphAtlasInfo {
-                offset: location.offset,
-                rect: atlas.texture_atlas.textures[location.glyph_index].as_rect(),
-                texture: atlas.texture.id(),
-                is_alpha_mask: location.is_alpha_mask,
-                padding: location.padding,
-            })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{FontAtlasKey, FontAtlasSet, FontHinting};
 
     #[test]
     fn centered_stroke_width_converts_to_physical_outward_extent() {
@@ -601,46 +480,35 @@ mod tests {
         }
     }
 
+    fn square(size: u32) -> Image {
+        Image::new_fill(
+            UVec2::splat(size).to_extents(),
+            TextureDimension::D2,
+            &[255; 4],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::MAIN_WORLD,
+        )
+    }
+
     #[test]
     fn an_atlas_grows_in_place_until_its_glyphs_need_another() {
         let mut textures = Assets::default();
-        let mut atlas = FontAtlas::new(
-            &mut textures,
-            UVec2::splat(INITIAL_ATLAS_SIZE),
-            FontSmoothing::AntiAliased,
-        );
-        let white = [255; 4];
-        let glyph = Image::new_fill(
-            UVec2::splat(60).to_extents(),
-            TextureDimension::D2,
-            &white,
-            TextureFormat::Rgba8UnormSrgb,
-            RenderAssetUsages::MAIN_WORLD,
-        );
-        let mut glyph_id = 0;
-        while atlas
-            .add_glyph(
-                &mut textures,
-                GlyphCacheKey { glyph_id },
-                &glyph,
-                Vec2::ZERO,
-                true,
-                0,
-            )
-            .is_ok()
-        {
-            glyph_id += 1;
+        let glyph = square(60);
+        let mut atlas = FontAtlas::new_for(&mut textures, glyph.size(), FontSmoothing::AntiAliased);
+        assert_eq!(atlas.texture_atlas.size, UVec2::splat(INITIAL_ATLAS_SIZE));
+        let mut rects = Vec::new();
+        while let Some(rect) = atlas.add_glyph(&mut textures, &glyph).unwrap() {
+            rects.push(rect);
         }
 
         // A 128 px atlas holds four of these glyphs; this one grew to hold more.
-        assert!(glyph_id > 4);
-        assert_eq!(atlas.glyph_to_atlas_index.len(), usize::from(glyph_id));
+        assert!(rects.len() > 4);
         let size = UVec2::splat(MAX_GROWN_ATLAS_SIZE);
         assert_eq!(atlas.texture_atlas.size, size);
         let texture = textures.get(&atlas.texture).unwrap();
         assert_eq!(texture.size(), size);
         let data = texture.data.as_ref().unwrap();
-        for rect in &atlas.texture_atlas.textures {
+        for rect in &rects {
             assert_eq!(rect.size(), UVec2::splat(60));
             for y in rect.min.y..rect.max.y {
                 let row = ((y * size.x + rect.min.x) * 4) as usize;
@@ -653,30 +521,16 @@ mod tests {
     }
 
     #[test]
-    fn a_glyph_just_under_the_grown_size_limit_still_fits() {
-        // `add_glyph_to_atlas` sizes this glyph's atlas at 256 px, which only
-        // fits it with its gap once grown.
+    fn a_new_atlas_fits_its_glyph_with_the_gap_around_it() {
         let mut textures = Assets::default();
-        let mut atlas =
-            FontAtlas::new(&mut textures, UVec2::splat(256), FontSmoothing::AntiAliased);
-        let glyph = Image::new_fill(
-            UVec2::splat(254).to_extents(),
-            TextureDimension::D2,
-            &[255; 4],
-            TextureFormat::Rgba8UnormSrgb,
-            RenderAssetUsages::MAIN_WORLD,
-        );
-        atlas
-            .add_glyph(
-                &mut textures,
-                GlyphCacheKey { glyph_id: 0 },
-                &glyph,
-                Vec2::ZERO,
-                true,
-                0,
-            )
-            .unwrap();
-        assert_eq!(atlas.texture_atlas.size, UVec2::splat(MAX_GROWN_ATLAS_SIZE));
+        for (size, atlas_size) in [(1, 128), (124, 128), (125, 256), (254, 512), (700, 1024)] {
+            let glyph = square(size);
+            let mut atlas =
+                FontAtlas::new_for(&mut textures, glyph.size(), FontSmoothing::AntiAliased);
+            assert_eq!(atlas.texture_atlas.size, UVec2::splat(atlas_size));
+            assert!(atlas.add_glyph(&mut textures, &glyph).unwrap().is_some());
+            assert_eq!(atlas.texture_atlas.size, UVec2::splat(atlas_size));
+        }
     }
 
     #[test]
@@ -699,17 +553,11 @@ mod tests {
         assert_transparent_border(&image);
 
         let mut textures = Assets::default();
-        let mut atlases = Vec::new();
-        let atlas = add_glyph_to_atlas(
-            &mut atlases,
-            &mut textures,
-            &mut scaler,
-            FontSmoothing::AntiAliased,
-            glyph_id,
-            true,
-            Some(extent),
-        )
-        .unwrap();
+        let mut atlases = FontAtlasSet::default();
+        let atlas = atlases
+            .font(font_atlas_key(12.0, Some(extent)))
+            .add(&mut textures, &mut scaler, glyph_id)
+            .unwrap();
         assert!(is_alpha_mask);
         assert_eq!(atlas.padding, padding);
         assert_eq!(atlas.offset, offset);
@@ -718,6 +566,86 @@ mod tests {
             Vec2::new(image.width() as f32, image.height() as f32)
                 - Vec2::splat(2.0 * padding as f32)
         );
+    }
+
+    fn font_atlas_key(font_size: f32, outline_width: Option<f32>) -> FontAtlasKey {
+        FontAtlasKey {
+            id: 1,
+            index: 0,
+            font_size_bits: font_size.to_bits(),
+            variations_hash: 0,
+            hinting: FontHinting::Disabled,
+            font_smoothing: FontSmoothing::AntiAliased,
+            text_effect_padding: true,
+            outline_width_bits: outline_width.map(f32::to_bits),
+        }
+    }
+
+    #[test]
+    fn fonts_share_an_atlas_and_lose_their_glyphs_with_it() {
+        let font = swash::FontRef::from_index(include_bytes!("FiraMono-subset.ttf"), 0).unwrap();
+        let mut context = swash::scale::ScaleContext::new();
+        let mut textures = Assets::default();
+        let mut atlases = FontAtlasSet::default();
+        let glyph_id = font.charmap().map('A');
+        let mut glyphs = Vec::new();
+        for size in [12.0, 14.0, 90.0, 140.0] {
+            let key = font_atlas_key(size, Some(1.0));
+            let mut scaler = context.builder(font).size(size).hint(false).build();
+            assert!(atlases.font(key).get(glyph_id).is_none());
+            let added = atlases
+                .font(key)
+                .add(&mut textures, &mut scaler, glyph_id)
+                .unwrap();
+            let found = atlases.font(key).get(glyph_id).unwrap();
+            assert_eq!((found.texture, found.rect), (added.texture, added.rect));
+
+            // The glyph lies in the atlas exactly as it was rasterized.
+            let (image, _, _, padding) = get_outlined_glyph_texture(
+                &mut scaler,
+                glyph_id,
+                FontSmoothing::AntiAliased,
+                true,
+                Some(1.0),
+            )
+            .unwrap();
+            let atlas = textures.get(added.texture).unwrap();
+            let corner = added.rect.min.as_uvec2() - UVec2::splat(padding);
+            for y in 0..image.height() {
+                for x in 0..image.width() {
+                    let pixel = UVec2::new(x, y);
+                    assert_eq!(
+                        image.pixel_bytes(pixel.extend(0)).unwrap(),
+                        atlas.pixel_bytes((corner + pixel).extend(0)).unwrap()
+                    );
+                }
+            }
+            glyphs.push((key, added));
+        }
+        assert_eq!(atlases.atlases().len(), 1);
+        for (index, (_, glyph)) in glyphs.iter().enumerate() {
+            for (_, other) in &glyphs[..index] {
+                assert!(glyph.rect.intersect(other.rect).is_empty());
+            }
+        }
+
+        // Glyphs that are sampled differently need a texture of their own.
+        let aliased = FontAtlasKey {
+            font_smoothing: FontSmoothing::None,
+            ..font_atlas_key(12.0, None)
+        };
+        let mut scaler = context.builder(font).size(12.0).hint(false).build();
+        let kept = atlases
+            .font(aliased)
+            .add(&mut textures, &mut scaler, glyph_id)
+            .unwrap();
+        assert_eq!(atlases.atlases().len(), 2);
+
+        atlases.retain_atlases(|atlas| atlas.texture.id() == kept.texture);
+        assert!(atlases.font(aliased).get(glyph_id).is_some());
+        for (key, _) in glyphs {
+            assert!(atlases.font(key).get(glyph_id).is_none());
+        }
     }
 
     #[test]

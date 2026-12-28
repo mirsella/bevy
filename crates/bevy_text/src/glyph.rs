@@ -45,20 +45,3 @@ pub struct GlyphAtlasInfo {
     /// Transparent/effect margin allocated around the fill rect, in physical pixels.
     pub padding: u32,
 }
-
-/// The location of a glyph in an atlas,
-/// and how it should be positioned when placed.
-///
-/// Used in [`GlyphAtlasInfo`] and [`FontAtlas`](crate::FontAtlas).
-#[derive(Debug, Clone, Copy, Reflect)]
-#[reflect(Clone)]
-pub struct GlyphAtlasLocation {
-    /// The index of the glyph in the atlas
-    pub glyph_index: usize,
-    /// The required offset (relative positioning) when placed
-    pub offset: Vec2,
-    /// True if this glyph is stored as a tintable alpha mask
-    pub is_alpha_mask: bool,
-    /// Transparent/effect margin allocated around the fill rect, in physical pixels.
-    pub padding: u32,
-}

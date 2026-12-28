@@ -188,12 +188,7 @@ fn print_counts(
         return;
     }
 
-    let num_atlases = font_atlas_set
-        .iter()
-        // Removed this filter for now as the keys no longer include the AssetIds
-        //        .filter(|(key, _)| key.0 == font_id)
-        .map(|(_, atlases)| atlases.len())
-        .sum::<usize>();
+    let num_atlases = font_atlas_set.atlases().len();
 
     let visible_texts = texts.iter().filter(|visibility| visibility.get()).count();
 

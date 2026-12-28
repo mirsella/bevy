@@ -21,9 +21,7 @@ use swash::FontRef;
 
 use crate::TextBrush;
 use crate::{
-    add_glyph_to_atlas,
     error::TextError,
-    get_glyph_atlas_info,
     parley_context::{FontCx, LayoutCx, ScaleCx},
     ComputedTextBlock, Font, FontAtlasKey, FontAtlasSet, FontHinting, FontSmoothing, FontSource,
     Justify, LetterSpacing, LineBreak, LineHeight, PositionedGlyph, TextBounds, TextEntity,
@@ -348,17 +346,14 @@ impl TextPipeline {
                     };
 
                     let mut maybe_scaler = None;
+                    let mut glyphs = font_atlas_set.font(font_atlas_key);
 
                     for glyph in glyph_run.positioned_glyphs() {
                         let Ok(glyph_id) = u16::try_from(glyph.id) else {
                             continue;
                         };
 
-                        let font_atlases = font_atlas_set.entry(font_atlas_key).or_default();
-                        let atlas_info = match get_glyph_atlas_info(
-                            font_atlases,
-                            crate::GlyphCacheKey { glyph_id },
-                        ) {
+                        let atlas_info = match glyphs.get(glyph_id) {
                             Some(info) => info,
                             None => {
                                 if maybe_scaler.is_none() {
@@ -375,15 +370,7 @@ impl TextPipeline {
                                             .build(),
                                     );
                                 }
-                                add_glyph_to_atlas(
-                                    font_atlases,
-                                    textures,
-                                    maybe_scaler.as_mut().unwrap(),
-                                    font_smoothing,
-                                    glyph_id,
-                                    text_effect_padding,
-                                    outline_width,
-                                )?
+                                glyphs.add(textures, maybe_scaler.as_mut().unwrap(), glyph_id)?
                             }
                         };
 
