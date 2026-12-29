@@ -159,8 +159,8 @@ pub fn time_system(
             *has_received_time = true;
             Some(new_time)
         }
-        // No render update came before this one, as in the background on iOS. The clock below is
-        // later than any time sent so far and earlier than any still to come.
+        // No render update came before this one, as in the background on iOS, so the clock is read
+        // below. A time sent just after that may be slightly earlier, which counts as no time passed.
         Some(Err(TryRecvError::Empty)) | None => None,
         Some(Err(TryRecvError::Disconnected)) => {
             if *has_received_time {

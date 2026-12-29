@@ -51,7 +51,8 @@ pub fn main_transparent_pass_2d(
     // NOTE: For the transparent pass we load the depth buffer. There should be no
     // need to write to it, but store is set to `true` as a workaround for issue #3776,
     // https://github.com/bevyengine/bevy/issues/3776
-    // so that wgpu does not clear the depth buffer.
+    // so that wgpu does not clear the depth buffer. A transient depth buffer, which no opaque
+    // pass wrote to, is cleared and not stored.
     // As the opaque and alpha mask passes run first, opaque meshes can occlude
     // transparent ones.
     let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));

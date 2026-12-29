@@ -260,7 +260,8 @@ pub fn prepare_srgb_ui_textures(
         let format = ui_render_target_format(view.target_format);
 
         // The camera's sprites are in its main texture before the UI is drawn, so the UI can
-        // take over the texture they were drawn into, unless the UI's drawing is kept.
+        // take over the texture they were drawn into, unless the UI's drawing is kept. That is so
+        // on OpenGL ES 2.0, where the merged output also reads both textures in one pass.
         let sprites = sprites.map(SrgbSpriteTexture::result).filter(|sprites| {
             !layers.enabled && sprites.texture.size() == size && sprites.texture.format() == format
         });
