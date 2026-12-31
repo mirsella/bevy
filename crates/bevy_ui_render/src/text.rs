@@ -35,6 +35,25 @@ pub(crate) fn calculate_text_scroll_clip(
     }
 }
 
+/// Where a text can leave ink, as the rectangle's transform and size: in its node, in its layout,
+/// which may be larger, and in the outlines and shadows a little past them.
+pub(crate) fn text_ink(
+    node: &ComputedNode,
+    layout: &TextLayoutInfo,
+    transform: &UiGlobalTransform,
+) -> (Affine2, Vec2) {
+    const EFFECTS: f32 = 8.;
+    let start = node.content_box().min;
+    let ink = node
+        .border_box()
+        .union(Rect::from_corners(start, start + layout.size))
+        .inflate(EFFECTS * layout.scale_factor);
+    (
+        Affine2::from(transform) * Affine2::from_translation(ink.center()),
+        ink.size(),
+    )
+}
+
 pub fn extract_text_cursor(
     mut entities: UiItemEntities,
     mut extracted_uinodes: ResMut<ExtractedUiNodes>,

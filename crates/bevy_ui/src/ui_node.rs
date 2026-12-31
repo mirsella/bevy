@@ -2945,6 +2945,18 @@ impl BoxShadow {
     }
 }
 
+/// What lies wholly behind this node is not drawn, nor is the part of its [`BoxShadow`] under it.
+///
+/// For large opaque nodes that open over others, such as sheets and pages. It works while the node
+/// is upright, unscaled, unclipped and opaque: by its [`BackgroundColor`], or by what
+/// [`Self::opaque_material`] says about its material.
+#[derive(Component, Copy, Clone, Debug, Default, PartialEq, Reflect)]
+#[reflect(Component, PartialEq, Default, Clone)]
+pub struct UiCover {
+    /// The node's UI material paints everything within its rounded corners opaque.
+    pub opaque_material: bool,
+}
+
 impl From<ShadowStyle> for BoxShadow {
     fn from(value: ShadowStyle) -> Self {
         Self(vec![value])

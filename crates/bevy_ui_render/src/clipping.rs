@@ -28,25 +28,36 @@ pub(crate) fn rect_is_clipped(
     })
 }
 
-/// Interior beyond rounded corners, borders and the shader's half-pixel antialiasing band.
+/// Interior beyond rounded corners, borders and the shader's half-pixel antialiasing band: the
+/// larger of the widest and the tallest rectangle that keep clear of the corners.
 pub(crate) fn rounded_inner_rect(
     size: Vec2,
     border: BorderRect,
     radius: ResolvedBorderRadius,
 ) -> Option<Rect> {
-    let inset = Vec2::splat(
-        radius
-            .top_left
-            .max(radius.top_right)
-            .max(radius.bottom_left)
-            .max(radius.bottom_right)
-            + 1.,
-    );
-    let rect = Rect {
-        min: -0.5 * size + border.min_inset + inset,
-        max: 0.5 * size - border.max_inset - inset,
+    let inner = Rect {
+        min: -0.5 * size + border.min_inset + 1.,
+        max: 0.5 * size - border.max_inset - 1.,
     };
-    (!rect.is_empty()).then_some(rect)
+    let ResolvedBorderRadius {
+        top_left,
+        top_right,
+        bottom_right,
+        bottom_left,
+    } = radius;
+    let widest = Rect {
+        min: inner.min + vec2(0., top_left.max(top_right)),
+        max: inner.max - vec2(0., bottom_left.max(bottom_right)),
+    };
+    let tallest = Rect {
+        min: inner.min + vec2(top_left.max(bottom_left), 0.),
+        max: inner.max - vec2(top_right.max(bottom_right), 0.),
+    };
+    let area = |rect: &Rect| rect.size().max(Vec2::ZERO).element_product();
+    [widest, tallest]
+        .into_iter()
+        .max_by(|a, b| area(a).total_cmp(&area(b)))
+        .filter(|rect| area(rect) > 0.)
 }
 
 /// Partition a centered rectangle around a hole, without overlapping translucent draws.

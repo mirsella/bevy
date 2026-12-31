@@ -334,7 +334,7 @@ fn extract_surfaces(
         {
             continue;
         }
-        let Some(camera) = cameras.map(camera) else {
+        let Some(camera) = cameras.map_uncovered(camera, stack, transform, node.size()) else {
             continue;
         };
         let background = background.map_or([0.; 4], |c| gamma_color(c.0.to_linear()));

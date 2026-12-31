@@ -9,6 +9,7 @@
 
 pub mod box_shadow;
 pub mod clipping;
+mod covers;
 #[cfg(feature = "gles2")]
 mod gles2;
 mod kept;
@@ -99,7 +100,9 @@ use ui_texture_slice_pipeline::UiTextureSlicerPlugin;
 
 use crate::clipping::{clip_polygon, clip_polygon_to_band, rect_without_hole, rounded_inner_rect};
 use crate::kept::{AddListableDraw, KeptBindGroup, UiLayers, Uploaded};
-use crate::text::{calculate_text_scroll_clip, extract_preedit_underlines, extract_text_cursor};
+use crate::text::{
+    calculate_text_scroll_clip, extract_preedit_underlines, extract_text_cursor, text_ink,
+};
 use crate::ui_mesh::UiMesh;
 
 pub mod prelude {
@@ -403,6 +406,7 @@ impl Plugin for UiRenderPlugin {
 #[derive(SystemParam)]
 pub struct UiCameraMap<'w, 's> {
     mapping: Query<'w, 's, RenderEntity>,
+    covers: covers::UiCovers<'w, 's>,
 }
 
 impl<'w, 's> UiCameraMap<'w, 's> {
@@ -412,6 +416,7 @@ impl<'w, 's> UiCameraMap<'w, 's> {
     pub fn get_mapper(&'w self) -> UiCameraMapper<'w, 's> {
         UiCameraMapper {
             mapping: &self.mapping,
+            covers: self.covers.collect(),
             camera_entity: Entity::PLACEHOLDER,
             render_entity: Entity::PLACEHOLDER,
         }
@@ -422,6 +427,7 @@ impl<'w, 's> UiCameraMap<'w, 's> {
 /// with caching to avoid repeated lookups for the same camera.
 pub struct UiCameraMapper<'w, 's> {
     mapping: &'w Query<'w, 's, RenderEntity>,
+    covers: Vec<covers::Cover>,
     /// Cached camera entity from the last successful `map` call.
     camera_entity: Entity,
     /// Cached camera entity from the last successful `map` call.
@@ -439,6 +445,28 @@ impl<'w, 's> UiCameraMapper<'w, 's> {
         }
 
         Some(self.render_entity)
+    }
+
+    /// Like [`Self::map`], but also none where a [`UiCover`](bevy_ui::UiCover) in front hides all of the given
+    /// rectangle, which has its center at the origin of `transform`.
+    pub fn map_uncovered(
+        &mut self,
+        computed_target: &ComputedUiTargetCamera,
+        stack_index: &ComputedStackIndex,
+        transform: impl Into<Affine2>,
+        size: Vec2,
+    ) -> Option<Entity> {
+        if !self.covers.is_empty() {
+            let (camera, transform) = (computed_target.get()?, transform.into());
+            if self
+                .covers
+                .iter()
+                .any(|cover| cover.hides(camera, stack_index, transform, size))
+            {
+                return None;
+            }
+        }
+        self.map(computed_target)
     }
 
     /// Returns the cached camera entity from the last successful `map` call.
@@ -578,7 +606,8 @@ pub fn extract_uinode_outer_colors(
         {
             continue;
         }
-        let Some(camera) = camera_mapper.map(camera) else {
+        let Some(camera) = camera_mapper.map_uncovered(camera, stack, transform, node.size())
+        else {
             continue;
         };
         extracted_uinodes.uinodes.push(ExtractedUiNode {
@@ -653,7 +682,9 @@ pub fn extract_uinode_images(
             continue;
         }
 
-        let Some(extracted_camera_entity) = camera_mapper.map(camera) else {
+        let Some(extracted_camera_entity) =
+            camera_mapper.map_uncovered(camera, stack_index, transform, uinode.size())
+        else {
             continue;
         };
 
@@ -772,7 +803,9 @@ pub fn extract_uinode_outlines(
         if clipping::rect_is_clipped(maybe_clip, transform.into(), outline_size) {
             continue;
         }
-        let Some(extracted_camera_entity) = camera_mapper.map(camera) else {
+        let Some(extracted_camera_entity) =
+            camera_mapper.map_uncovered(camera, stack_index, transform, outline_size)
+        else {
             continue;
         };
         extracted_uinodes.uinodes.push(ExtractedUiNode {
@@ -1006,7 +1039,9 @@ pub fn extract_viewport_nodes(
             continue;
         }
 
-        let Some(extracted_camera_entity) = camera_mapper.map(camera) else {
+        let Some(extracted_camera_entity) =
+            camera_mapper.map_uncovered(camera, stack_index, transform, uinode.size())
+        else {
             continue;
         };
         let Some(camera_entity) = viewport_node.camera else {
@@ -1107,7 +1142,12 @@ pub fn extract_text_sections(
             continue;
         }
 
-        let Some(extracted_camera_entity) = camera_mapper.map(camera) else {
+        let (ink_transform, ink_size) = text_ink(uinode, &text_layout_info, global_transform);
+        let Some(extracted_camera_entity) =
+            camera_mapper.map_uncovered(camera, stack_index, ink_transform, ink_size)
+        else {
+            // Whole again as soon as nothing covers it.
+            groups.keep_cached(entity);
             continue;
         };
 
@@ -1600,7 +1640,10 @@ pub fn extract_text_shadows(
             continue;
         };
 
-        let Some(extracted_camera_entity) = camera_mapper.map(target) else {
+        let (ink_transform, ink_size) = text_ink(uinode, text_layout_info, global_transform);
+        let Some(extracted_camera_entity) =
+            camera_mapper.map_uncovered(target, stack_index, ink_transform, ink_size)
+        else {
             continue;
         };
 
@@ -1727,7 +1770,10 @@ pub fn extract_text_decorations(
             continue;
         }
 
-        let Some(extracted_camera_entity) = camera_mapper.map(camera) else {
+        let (ink_transform, ink_size) = text_ink(uinode, text_layout_info, global_transform);
+        let Some(extracted_camera_entity) =
+            camera_mapper.map_uncovered(camera, stack_index, ink_transform, ink_size)
+        else {
             continue;
         };
 

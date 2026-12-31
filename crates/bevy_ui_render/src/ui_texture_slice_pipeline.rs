@@ -330,7 +330,9 @@ pub fn extract_ui_texture_slices(
             _ => continue,
         };
 
-        let Some(extracted_camera_entity) = camera_mapper.map(camera) else {
+        let Some(extracted_camera_entity) =
+            camera_mapper.map_uncovered(camera, stack_index, transform, uinode.size())
+        else {
             continue;
         };
 

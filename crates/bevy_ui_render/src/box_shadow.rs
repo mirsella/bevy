@@ -3,7 +3,8 @@
 use core::hash::Hash;
 
 use crate::{
-    clipping::{rect_without_hole, rounded_inner_rect},
+    clipping::rect_without_hole,
+    covers::opaque_rect,
     kept::{AddListableDraw, UiLayers},
     ui_mesh::{DrawUiMesh, UiMesh},
 };
@@ -26,8 +27,8 @@ use bevy_render::{GpuResourceAppExt, RenderApp, RenderStartup};
 use bevy_shader::{Shader, ShaderDefVal};
 use bevy_ui::{
     BackgroundColor, BoxShadow, CalculatedClip, ComputedNode, ComputedStackIndex,
-    ComputedUiRenderTargetInfo, ComputedUiTargetCamera, ResolvedBorderRadius, UiGlobalTransform,
-    Val,
+    ComputedUiRenderTargetInfo, ComputedUiTargetCamera, ResolvedBorderRadius, UiCover,
+    UiGlobalTransform, Val,
 };
 use bevy_utils::default;
 use bytemuck::{Pod, Zeroable};
@@ -192,6 +193,7 @@ pub fn extract_shadows(
             &InheritedVisibility,
             &BoxShadow,
             Option<&BackgroundColor>,
+            Option<&UiCover>,
             Option<&CalculatedClip>,
             &ComputedUiTargetCamera,
             &ComputedUiRenderTargetInfo,
@@ -209,6 +211,7 @@ pub fn extract_shadows(
         visibility,
         box_shadow,
         background,
+        cover,
         clip,
         camera,
         target,
@@ -219,13 +222,9 @@ pub fn extract_shadows(
             continue;
         }
 
-        let Some(extracted_camera_entity) = mapping.map(camera) else {
-            continue;
-        };
-
         let ui_physical_viewport_size = target.physical_size().as_vec2();
         let scale_factor = target.scale_factor();
-        let opaque_rect = opaque_background_rect(uinode, background);
+        let opaque_rect = opaque_rect(uinode, background, cover);
 
         for drop_shadow in box_shadow.iter() {
             if drop_shadow.color.is_fully_transparent() {
@@ -258,6 +257,11 @@ pub fn extract_shadows(
             if crate::clipping::rect_is_clipped(clip, transform, bounds) {
                 continue;
             }
+            let Some(extracted_camera_entity) =
+                mapping.map_uncovered(camera, stack_index, transform, bounds)
+            else {
+                continue;
+            };
 
             let radius = ResolvedBorderRadius {
                 top_left: uinode.border_radius.top_left * spread_ratio,
@@ -285,18 +289,6 @@ pub fn extract_shadows(
             });
         }
     }
-}
-
-/// The background covers only the inside of the border. Stay clear of rounded corners and
-/// the half-pixel antialiasing band in `background_coverage`, including during transforms.
-fn opaque_background_rect(
-    node: &ComputedNode,
-    background: Option<&BackgroundColor>,
-) -> Option<Rect> {
-    if !background.is_some_and(|background| background.is_fully_opaque()) {
-        return None;
-    }
-    rounded_inner_rect(node.size(), node.border(), node.border_radius())
 }
 
 #[expect(
@@ -444,24 +436,23 @@ mod tests {
     use bevy_color::Color;
 
     #[test]
-    fn only_fully_opaque_backgrounds_occlude_shadows() {
+    fn only_fully_opaque_nodes_occlude_shadows() {
         let node = ComputedNode {
             size: vec2(200., 100.),
             ..default()
         };
-        assert!(opaque_background_rect(&node, None).is_none());
+        assert!(opaque_rect(&node, None, None).is_none());
         for alpha in [0., 0.5, 0.999] {
-            assert!(opaque_background_rect(
-                &node,
-                Some(&BackgroundColor(Color::srgba(1., 1., 1., alpha)))
-            )
-            .is_none());
+            let background = BackgroundColor(Color::srgba(1., 1., 1., alpha));
+            assert!(opaque_rect(&node, Some(&background), Some(&UiCover::default())).is_none());
         }
         let white = BackgroundColor(Color::WHITE);
-        assert_eq!(
-            opaque_background_rect(&node, Some(&white)),
-            Some(Rect::new(-99., -49., 99., 49.))
-        );
+        let inside = Some(Rect::new(-99., -49., 99., 49.));
+        assert_eq!(opaque_rect(&node, Some(&white), None), inside);
+        let opaque_material = UiCover {
+            opaque_material: true,
+        };
+        assert_eq!(opaque_rect(&node, None, Some(&opaque_material)), inside);
 
         let mut rounded = node;
         rounded.border.min_inset = vec2(20., 2.);
@@ -473,10 +464,29 @@ mod tests {
             bottom_right: 4.,
         };
         assert_eq!(
-            opaque_background_rect(&rounded, Some(&white)),
-            Some(Rect::new(-64., -32., 81., 26.))
+            opaque_rect(&rounded, Some(&white), None),
+            Some(Rect::new(-64., -47., 87., 41.))
         );
-        rounded.border_radius.top_left = 50.;
-        assert!(opaque_background_rect(&rounded, Some(&white)).is_none());
+        // Corners at one end only, as a sheet's, leave the full width below them.
+        rounded.border_radius = ResolvedBorderRadius {
+            top_left: 24.,
+            top_right: 24.,
+            ..ResolvedBorderRadius::ZERO
+        };
+        assert_eq!(
+            opaque_rect(&rounded, Some(&white), None),
+            Some(Rect::new(-79., -23., 96., 41.))
+        );
+        // A material paints the border too.
+        assert_eq!(
+            opaque_rect(&rounded, None, Some(&opaque_material)),
+            Some(Rect::new(-75., -49., 75., 49.))
+        );
+        rounded.border_radius = ResolvedBorderRadius {
+            top_left: 200.,
+            bottom_right: 200.,
+            ..ResolvedBorderRadius::ZERO
+        };
+        assert!(opaque_rect(&rounded, Some(&white), None).is_none());
     }
 }
