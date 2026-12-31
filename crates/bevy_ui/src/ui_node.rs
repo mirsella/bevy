@@ -3021,6 +3021,18 @@ impl Default for LayoutConfig {
     }
 }
 
+/// Lays out what is inside a node on its own, so a change in there reaches the layout around
+/// the node only through the node's height.
+///
+/// Meant for the rows of long lists, where filling one would otherwise lay out the whole list
+/// again. Such a node has children rather than a measured content, takes its width from its
+/// parent, and has no percentages in its height, padding or border, nor a height outside its
+/// lowest and highest one. To its children its height is only definite if it has a fixed one.
+/// What overflows it does not count towards the scroll range of an ancestor.
+#[derive(Component, Copy, Clone, Debug, Default, PartialEq, Reflect)]
+#[reflect(Component, Debug, PartialEq, Default, Clone)]
+pub struct LayoutBoundary;
+
 /// Indicates that this root [`Node`] entity should be rendered to a specific camera.
 ///
 /// UI then will be laid out respecting the camera's viewport and scale factor, and

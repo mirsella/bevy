@@ -1,6 +1,6 @@
 use core::fmt::Write;
 
-use taffy::{NodeId, TraversePartialTree};
+use taffy::NodeId;
 
 use bevy_ecs::prelude::Entity;
 use bevy_platform::collections::HashMap;
@@ -47,7 +47,14 @@ fn print_node(
     let layout = tree.layout(node).unwrap();
     let style = tree.style(node).unwrap();
 
-    let num_children = tree.child_count(node);
+    let taffy_node = ui_surface.entity_to_taffy[&entity];
+    let children = if node == taffy_node.id {
+        tree.children(taffy_node.parent_of_children())
+    } else {
+        tree.children(node)
+    }
+    .unwrap();
+    let num_children = children.len();
 
     let display_variant = match (num_children, style.display) {
         (_, taffy::style::Display::None) => "NONE",
@@ -78,7 +85,7 @@ fn print_node(
     let new_string = lines_string + bar;
 
     // Recurse into children
-    for (index, child_node) in tree.children(node).unwrap().iter().enumerate() {
+    for (index, child_node) in children.iter().enumerate() {
         let has_sibling = index < num_children - 1;
         let child_entity = taffy_to_entity.get(child_node).unwrap();
         print_node(

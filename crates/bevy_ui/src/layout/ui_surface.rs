@@ -13,8 +13,8 @@ use bevy_math::{UVec2, Vec2};
 use bevy_utils::default;
 
 use crate::{
-    layout::convert, widget::TextMeasure, LayoutContext, LayoutError, Measure, MeasureArgs, Node,
-    NodeMeasure,
+    layout::convert, widget::TextMeasure, FixedMeasure, LayoutContext, LayoutError, Measure,
+    MeasureArgs, Node, NodeMeasure,
 };
 use bevy_text::FontCx;
 
@@ -22,8 +22,17 @@ use bevy_text::FontCx;
 pub struct LayoutNode {
     // Implicit "viewport" node if this `LayoutNode` corresponds to a root UI node entity
     pub(super) viewport: Option<ViewportNode>,
+    // The root of its own tree that holds the children of a `LayoutBoundary`
+    contents: Option<taffy::NodeId>,
     // The id of the node in the taffy tree
     pub(super) id: taffy::NodeId,
+}
+
+impl LayoutNode {
+    /// The node that has the children.
+    pub(super) fn parent_of_children(&self) -> taffy::NodeId {
+        self.contents.unwrap_or(self.id)
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -37,6 +46,7 @@ impl From<taffy::NodeId> for LayoutNode {
     fn from(value: taffy::NodeId) -> Self {
         LayoutNode {
             viewport: None,
+            contents: None,
             id: value,
         }
     }
@@ -69,6 +79,8 @@ impl<T> DerefMut for UiTree<T> {
 pub struct UiSurface {
     pub(super) entity_to_taffy: EntityHashMap<LayoutNode>,
     pub(super) taffy: UiTree<NodeMeasure>,
+    /// The width the contents of each boundary were last solved at, and the height they gave it.
+    boundaries: EntityHashMap<Vec2>,
     taffy_children_scratch: Vec<taffy::NodeId>,
 }
 
@@ -90,10 +102,14 @@ impl fmt::Debug for UiSurface {
 
 impl Default for UiSurface {
     fn default() -> Self {
-        let taffy: UiTree<NodeMeasure> = UiTree(TaffyTree::new());
+        let mut taffy: UiTree<NodeMeasure> = UiTree(TaffyTree::new());
+        // Rounding goes by the position in the whole tree, which the contents of a boundary do
+        // not know. `get_layout` does it, for the nodes whose geometry is updated.
+        taffy.disable_rounding();
         Self {
             entity_to_taffy: Default::default(),
             taffy,
+            boundaries: Default::default(),
             taffy_children_scratch: Vec::new(),
         }
     }
@@ -109,9 +125,17 @@ impl UiSurface {
         node: &Node,
         new_node_context: Option<NodeMeasure>,
     ) {
-        let taffy = &mut self.taffy;
         let style = convert::from_node(node, layout_context);
+        self.upsert_style(entity, style, new_node_context);
+    }
 
+    fn upsert_style(
+        &mut self,
+        entity: Entity,
+        style: taffy::Style,
+        new_node_context: Option<NodeMeasure>,
+    ) {
+        let taffy = &mut self.taffy;
         match self.entity_to_taffy.entry(entity) {
             Entry::Occupied(entry) => {
                 let taffy_node = *entry.get();
@@ -136,6 +160,72 @@ impl UiSurface {
         }
     }
 
+    /// Like [`Self::upsert_node`], for a node with a [`LayoutBoundary`](crate::LayoutBoundary).
+    /// Around it stands a leaf as tall as its contents came out.
+    pub fn upsert_boundary(&mut self, layout_context: &LayoutContext, entity: Entity, node: &Node) {
+        let style = convert::from_node(node, layout_context);
+        let auto = taffy::style_helpers::auto;
+        let contents_style = taffy::Style {
+            position: taffy::Position::Relative,
+            inset: taffy::Rect::auto(),
+            margin: taffy::Rect::zero(),
+            size: taffy::Size {
+                width: taffy::style_helpers::percent(1.0_f32),
+                height: style.size.height,
+            },
+            min_size: taffy::Size {
+                width: auto(),
+                height: style.min_size.height,
+            },
+            max_size: taffy::Size {
+                width: auto(),
+                height: style.max_size.height,
+            },
+            ..style.clone()
+        };
+        let expected_height = style.min_size.height.into_option().unwrap_or(0.);
+        let mut leaf_style = style;
+        leaf_style.min_size.height = auto();
+        leaf_style.max_size.height = auto();
+        self.upsert_style(entity, leaf_style, None);
+
+        let taffy_node = self.entity_to_taffy.get_mut(&entity).unwrap();
+        if let Some(contents) = taffy_node.contents {
+            if self.taffy.style(contents).unwrap() != &contents_style {
+                self.taffy.set_style(contents, contents_style).unwrap();
+            }
+            return;
+        }
+        let children = self.taffy.children(taffy_node.id).unwrap();
+        let contents = self.taffy.new_leaf(contents_style).unwrap();
+        self.taffy.set_children(contents, &children).unwrap();
+        taffy_node.contents = Some(contents);
+        let (id, size) = (taffy_node.id, Vec2::new(0., expected_height));
+        self.boundaries.insert(entity, size);
+        self.set_boundary_height(id, expected_height);
+    }
+
+    fn set_boundary_height(&mut self, id: taffy::NodeId, height: f32) {
+        let size = Vec2::new(0., height);
+        self.taffy
+            .set_node_context(id, Some(NodeMeasure::Fixed(FixedMeasure { size })))
+            .unwrap();
+    }
+
+    /// Makes a boundary an ordinary node again, whose style the caller has yet to update.
+    pub fn remove_boundary(&mut self, entity: Entity) {
+        let Some(taffy_node) = self.entity_to_taffy.get_mut(&entity) else {
+            return;
+        };
+        if let Some(contents) = taffy_node.contents.take() {
+            let children = self.taffy.children(contents).unwrap();
+            self.taffy.set_children(taffy_node.id, &children).unwrap();
+            self.taffy.set_node_context(taffy_node.id, None).unwrap();
+            self.taffy.remove(contents).unwrap();
+            self.boundaries.remove(&entity);
+        }
+    }
+
     /// Update the `MeasureFunc` of the taffy node corresponding to the given [`Entity`] if the node exists.
     pub fn update_node_context(&mut self, entity: Entity, context: NodeMeasure) -> Option<()> {
         let taffy_node = self.entity_to_taffy.get(&entity)?;
@@ -157,24 +247,26 @@ impl UiSurface {
             }
         }
 
-        let taffy_node = self.entity_to_taffy.get(&entity).unwrap();
+        let parent = self.entity_to_taffy[&entity].parent_of_children();
         // Keep root demotion bookkeeping above, even when the child list matches.
         if self
             .taffy
-            .child_ids(taffy_node.id)
+            .child_ids(parent)
             .eq(self.taffy_children_scratch.iter().copied())
         {
             return;
         }
         self.taffy
-            .set_children(taffy_node.id, &self.taffy_children_scratch)
+            .set_children(parent, &self.taffy_children_scratch)
             .unwrap();
     }
 
     /// Removes children from the entity's taffy node if it exists. Does nothing otherwise.
     pub fn try_remove_children(&mut self, entity: Entity) {
         if let Some(taffy_node) = self.entity_to_taffy.get(&entity) {
-            self.taffy.set_children(taffy_node.id, &[]).unwrap();
+            self.taffy
+                .set_children(taffy_node.parent_of_children(), &[])
+                .unwrap();
         }
     }
 
@@ -255,9 +347,68 @@ impl UiSurface {
             height: taffy::style::AvailableSpace::Definite(render_target_resolution.y as f32),
         };
 
+        viewport.computed_resolution = Some(render_target_resolution);
+        self.solve(
+            implicit_viewport_node,
+            available_space,
+            buffer_query,
+            font_system,
+        );
+        true
+    }
+
+    /// Solves the contents of the boundaries where something changed, or where the layout around
+    /// a boundary gave it another width. A new height needs that layout solved again.
+    /// Adds the solved boundaries to `solved`, and returns whether there were any.
+    pub(super) fn compute_boundaries(
+        &mut self,
+        buffer_query: &mut bevy_ecs::prelude::Query<&mut bevy_text::ComputedTextBlock>,
+        font_system: &mut FontCx,
+        solved: &mut Vec<Entity>,
+    ) -> bool {
+        let first = solved.len();
+        solved.extend(self.boundaries.iter().filter_map(|(entity, last)| {
+            let taffy_node = &self.entity_to_taffy[entity];
+            let width = self.taffy.unrounded_layout(taffy_node.id).size.width;
+            let changed =
+                last.x != width || self.taffy.dirty(taffy_node.parent_of_children()).unwrap();
+            // It has no width while it is hidden, or where nothing lays it out.
+            (changed && width > 0.).then_some(*entity)
+        }));
+        for entity in &solved[first..] {
+            let taffy_node = self.entity_to_taffy[entity];
+            let contents = taffy_node.parent_of_children();
+            let width = self.taffy.unrounded_layout(taffy_node.id).size.width;
+            let available_space = taffy::Size {
+                width: taffy::AvailableSpace::Definite(width),
+                height: taffy::AvailableSpace::MaxContent,
+            };
+            self.solve(contents, available_space, buffer_query, font_system);
+            let layout = self.taffy.unrounded_layout(contents);
+            let height = layout.size.height
+                - layout.padding.vertical_axis_sum()
+                - layout.border.vertical_axis_sum();
+            let last = self.boundaries.get_mut(entity).unwrap();
+            last.x = width;
+            // Heights converted to logical pixels and back are off by a rounding error.
+            if (height - last.y).abs() > 0.01 {
+                last.y = height;
+                self.set_boundary_height(taffy_node.id, height);
+            }
+        }
+        solved.len() > first
+    }
+
+    fn solve(
+        &mut self,
+        root: taffy::NodeId,
+        available_space: taffy::Size<taffy::AvailableSpace>,
+        buffer_query: &mut bevy_ecs::prelude::Query<&mut bevy_text::ComputedTextBlock>,
+        font_system: &mut FontCx,
+    ) {
         self.taffy
             .compute_layout_with_measure(
-                implicit_viewport_node,
+                root,
                 available_space,
                 |known_dimensions: taffy::Size<Option<f32>>,
                  available_space: taffy::Size<taffy::AvailableSpace>,
@@ -297,8 +448,6 @@ impl UiSurface {
                 },
             )
             .unwrap();
-        viewport.computed_resolution = Some(render_target_resolution);
-        true
     }
 
     /// Removes each entity from the internal map and then removes their associated nodes from taffy
@@ -310,6 +459,10 @@ impl UiSurface {
                     self.taffy.mark_dirty(parent).unwrap();
                 }
                 self.taffy.remove(node.id).unwrap();
+                if let Some(contents) = node.contents {
+                    self.taffy.remove(contents).unwrap();
+                    self.boundaries.remove(&entity);
+                }
                 if let Some(viewport) = node.viewport {
                     self.taffy.remove(viewport.id).unwrap();
                 }
@@ -319,31 +472,70 @@ impl UiSurface {
 
     /// Get the layout geometry for the taffy node corresponding to the ui node [`Entity`].
     /// Does not compute the layout geometry, `compute_window_layouts` should be run before using this function.
-    /// On success returns a pair consisting of the final resolved layout values after rounding
-    /// and the size of the node after layout resolution but before rounding.
+    ///
+    /// On success returns the layout twice, the second time as it was before rounding. It is
+    /// rounded if `parent_position` tells where the parent is, see [`Self::unrounded_location`].
     pub fn get_layout(
         &self,
         entity: Entity,
-        use_rounding: bool,
-    ) -> Result<(taffy::Layout, Vec2), LayoutError> {
+        parent_position: Option<Vec2>,
+    ) -> Result<(taffy::Layout, taffy::Layout), LayoutError> {
         let Some(taffy_node) = self.entity_to_taffy.get(&entity) else {
             return Err(LayoutError::InvalidHierarchy);
         };
-
-        // Keep rounding enabled on the tree: compute_layout must always produce
-        // both layouts, including when subsequent calls reuse the cached result.
-        let unrounded = self.taffy.unrounded_layout(taffy_node.id);
-        let layout = if use_rounding {
-            self.taffy
-                .layout(taffy_node.id)
-                .map_err(LayoutError::TaffyError)?
-        } else {
-            unrounded
+        let mut unrounded = *self.taffy.unrounded_layout(taffy_node.id);
+        if let Some(contents) = taffy_node.contents {
+            unrounded.content_size = self.taffy.unrounded_layout(contents).content_size;
+        }
+        let layout = match parent_position {
+            Some(position) => round_layout(unrounded, position),
+            None => unrounded,
         };
-        Ok((
-            *layout,
-            Vec2::new(unrounded.size.width, unrounded.size.height),
-        ))
+        Ok((layout, unrounded))
+    }
+
+    /// Where a node is in its parent, before rounding. The sum from the root down is the
+    /// position that rounding goes by.
+    pub(super) fn unrounded_location(&self, entity: Entity) -> Vec2 {
+        self.entity_to_taffy
+            .get(&entity)
+            .map_or(Vec2::ZERO, |taffy_node| {
+                let location = self.taffy.unrounded_layout(taffy_node.id).location;
+                Vec2::new(location.x, location.y)
+            })
+    }
+}
+
+/// Rounds a layout to whole pixels like taffy does for a whole tree, by where its edges are from
+/// the root, so that neighbors still meet.
+fn round_layout(unrounded: taffy::Layout, parent_position: Vec2) -> taffy::Layout {
+    fn round(value: f32) -> f32 {
+        (value + 0.5).floor()
+    }
+    let left = parent_position.x + unrounded.location.x;
+    let top = parent_position.y + unrounded.location.y;
+    let right = left + unrounded.size.width;
+    let bottom = top + unrounded.size.height;
+    let inset = |inset: taffy::Rect<f32>| taffy::Rect {
+        left: round(left + inset.left) - round(left),
+        right: round(right) - round(right - inset.right),
+        top: round(top + inset.top) - round(top),
+        bottom: round(bottom) - round(bottom - inset.bottom),
+    };
+    taffy::Layout {
+        location: unrounded.location.map(round),
+        size: taffy::Size {
+            width: round(right) - round(left),
+            height: round(bottom) - round(top),
+        },
+        content_size: taffy::Size {
+            width: round(left + unrounded.content_size.width) - round(left),
+            height: round(top + unrounded.content_size.height) - round(top),
+        },
+        scrollbar_size: unrounded.scrollbar_size.map(round),
+        border: inset(unrounded.border),
+        padding: inset(unrounded.padding),
+        ..unrounded
     }
 }
 
@@ -371,8 +563,8 @@ mod tests {
             .iter()
             .map(|entity| {
                 (
-                    surface.get_layout(*entity, true).unwrap(),
-                    surface.get_layout(*entity, false).unwrap(),
+                    surface.get_layout(*entity, Some(Vec2::ZERO)).unwrap(),
+                    surface.get_layout(*entity, None).unwrap(),
                 )
             })
             .collect();
@@ -388,8 +580,11 @@ mod tests {
         surface.taffy.mark_dirty(viewport).unwrap();
         compute(surface, root, resolution);
         for (entity, (rounded, unrounded)) in entities.into_iter().zip(layouts) {
-            assert_eq!(surface.get_layout(entity, true).unwrap(), rounded);
-            assert_eq!(surface.get_layout(entity, false).unwrap(), unrounded);
+            assert_eq!(
+                surface.get_layout(entity, Some(Vec2::ZERO)).unwrap(),
+                rounded
+            );
+            assert_eq!(surface.get_layout(entity, None).unwrap(), unrounded);
         }
     }
 
@@ -405,9 +600,9 @@ mod tests {
         surface.upsert_node(&LayoutContext::TEST_CONTEXT, root, &node, None);
         let resolution = UVec2::new(100, 100);
         compute(&mut surface, root, resolution);
-        let first = surface.get_layout(root, true).unwrap();
+        let first = surface.get_layout(root, Some(Vec2::ZERO)).unwrap();
         assert_eq!(first.0.size.width, 33.0);
-        assert_ne!(first.0.size.width, first.1.x);
+        assert_ne!(first.0.size.width, first.1.size.width);
         let viewport = surface.get_or_insert_taffy_viewport_node(root);
         assert!(!surface.taffy.dirty(viewport).unwrap());
 
@@ -417,22 +612,30 @@ mod tests {
         node.border_radius = crate::BorderRadius::all(crate::Val::Px(5.0));
         surface.upsert_node(&LayoutContext::TEST_CONTEXT, root, &node, None);
         assert!(!surface.taffy.dirty(viewport).unwrap());
-        let unrounded = surface.get_layout(root, false).unwrap();
+        let unrounded = surface.get_layout(root, None).unwrap();
         compute(&mut surface, root, resolution);
-        assert_eq!(surface.get_layout(root, true).unwrap(), first);
-        assert_eq!(surface.get_layout(root, false).unwrap(), unrounded);
+        assert_eq!(surface.get_layout(root, Some(Vec2::ZERO)).unwrap(), first);
+        assert_eq!(surface.get_layout(root, None).unwrap(), unrounded);
         assert_matches_fresh_layout(&mut surface, root, resolution);
 
         let resized = UVec2::new(200, 100);
         compute(&mut surface, root, resized);
-        assert_eq!(surface.get_layout(root, true).unwrap().0.size.width, 67.0);
+        assert_eq!(
+            surface
+                .get_layout(root, Some(Vec2::ZERO))
+                .unwrap()
+                .0
+                .size
+                .width,
+            67.0
+        );
         assert_matches_fresh_layout(&mut surface, root, resized);
 
         node.width = crate::Val::Px(40.25);
         surface.upsert_node(&LayoutContext::TEST_CONTEXT, root, &node, None);
         assert!(surface.taffy.dirty(viewport).unwrap());
         compute(&mut surface, root, resized);
-        assert_eq!(surface.get_layout(root, false).unwrap().0.size.width, 40.25);
+        assert_eq!(surface.get_layout(root, None).unwrap().0.size.width, 40.25);
         assert_matches_fresh_layout(&mut surface, root, resized);
 
         let scaled_context = LayoutContext {
@@ -441,7 +644,7 @@ mod tests {
         };
         surface.upsert_node(&scaled_context, root, &node, None);
         compute(&mut surface, root, resized);
-        assert_eq!(surface.get_layout(root, false).unwrap().0.size.width, 80.5);
+        assert_eq!(surface.get_layout(root, None).unwrap().0.size.width, 80.5);
         assert_matches_fresh_layout(&mut surface, root, resized);
     }
 
@@ -480,10 +683,10 @@ mod tests {
             )
             .unwrap();
         assert!(!surface.taffy.dirty(viewport).unwrap());
-        assert_eq!(surface.get_layout(root, false).unwrap().0.size.width, 100.0);
+        assert_eq!(surface.get_layout(root, None).unwrap().0.size.width, 100.0);
 
         compute(&mut surface, root, resolution);
-        assert_eq!(surface.get_layout(root, false).unwrap().0.size.width, 50.0);
+        assert_eq!(surface.get_layout(root, None).unwrap().0.size.width, 50.0);
         assert_matches_fresh_layout(&mut surface, root, resolution);
     }
 
@@ -504,7 +707,7 @@ mod tests {
         );
         surface.update_children(root, [child].into_iter());
         compute(&mut surface, root, resolution);
-        assert_eq!(surface.get_layout(root, false).unwrap().0.size.width, 10.25);
+        assert_eq!(surface.get_layout(root, None).unwrap().0.size.width, 10.25);
 
         surface
             .update_node_context(
@@ -515,12 +718,12 @@ mod tests {
             )
             .unwrap();
         compute(&mut surface, root, resolution);
-        assert_eq!(surface.get_layout(root, false).unwrap().0.size.width, 20.25);
+        assert_eq!(surface.get_layout(root, None).unwrap().0.size.width, 20.25);
         assert_matches_fresh_layout(&mut surface, root, resolution);
 
         surface.try_remove_node_context(child);
         compute(&mut surface, root, resolution);
-        assert_eq!(surface.get_layout(root, false).unwrap().0.size.width, 0.0);
+        assert_eq!(surface.get_layout(root, None).unwrap().0.size.width, 0.0);
 
         surface.upsert_node(
             &LayoutContext::TEST_CONTEXT,
@@ -531,11 +734,11 @@ mod tests {
             })),
         );
         compute(&mut surface, root, resolution);
-        assert_eq!(surface.get_layout(root, false).unwrap().0.size.width, 30.25);
+        assert_eq!(surface.get_layout(root, None).unwrap().0.size.width, 30.25);
         // Exercise removal without a preceding update_children call.
         surface.remove_entities([child]);
         compute(&mut surface, root, resolution);
-        assert_eq!(surface.get_layout(root, false).unwrap().0.size.width, 0.0);
+        assert_eq!(surface.get_layout(root, None).unwrap().0.size.width, 0.0);
         assert_matches_fresh_layout(&mut surface, root, resolution);
     }
 
@@ -566,7 +769,15 @@ mod tests {
             Some(measure(20.0)),
         );
         compute(&mut surface, root, resolution);
-        assert_eq!(surface.get_layout(root, true).unwrap().0.size.width, 20.0);
+        assert_eq!(
+            surface
+                .get_layout(root, Some(Vec2::ZERO))
+                .unwrap()
+                .0
+                .size
+                .width,
+            20.0
+        );
         surface.upsert_node(
             &LayoutContext::TEST_CONTEXT,
             root,
@@ -574,7 +785,15 @@ mod tests {
             Some(measure(40.0)),
         );
         compute(&mut surface, root, resolution);
-        assert_eq!(surface.get_layout(root, true).unwrap().0.size.width, 40.0);
+        assert_eq!(
+            surface
+                .get_layout(root, Some(Vec2::ZERO))
+                .unwrap()
+                .0
+                .size
+                .width,
+            40.0
+        );
         assert_matches_fresh_layout(&mut surface, root, resolution);
     }
 
@@ -605,14 +824,14 @@ mod tests {
         surface.update_children(b, [child].into_iter());
         compute(&mut surface, a, resolution);
         compute(&mut surface, b, resolution);
-        assert_eq!(surface.get_layout(a, false).unwrap().0.size.width, 0.0);
-        assert_eq!(surface.get_layout(b, false).unwrap().0.size.width, 10.25);
+        assert_eq!(surface.get_layout(a, None).unwrap().0.size.width, 0.0);
+        assert_eq!(surface.get_layout(b, None).unwrap().0.size.width, 10.25);
         assert_matches_fresh_layout(&mut surface, b, resolution);
 
         // Promotion must detach the child from b and invalidate b too.
         compute(&mut surface, child, resolution);
         compute(&mut surface, b, resolution);
-        assert_eq!(surface.get_layout(b, false).unwrap().0.size.width, 0.0);
+        assert_eq!(surface.get_layout(b, None).unwrap().0.size.width, 0.0);
         assert_matches_fresh_layout(&mut surface, child, resolution);
         let old_viewport = surface.get_or_insert_taffy_viewport_node(child);
 
@@ -627,7 +846,7 @@ mod tests {
             surface.get_or_insert_taffy_viewport_node(child),
             old_viewport
         );
-        assert_eq!(surface.get_layout(a, false).unwrap().0.size.width, 0.0);
+        assert_eq!(surface.get_layout(a, None).unwrap().0.size.width, 0.0);
         assert_matches_fresh_layout(&mut surface, child, resolution);
 
         surface.remove_entities([child]);
@@ -642,10 +861,7 @@ mod tests {
             None,
         );
         compute(&mut surface, child, resolution);
-        assert_eq!(
-            surface.get_layout(child, false).unwrap().0.size.width,
-            50.25
-        );
+        assert_eq!(surface.get_layout(child, None).unwrap().0.size.width, 50.25);
         assert_matches_fresh_layout(&mut surface, child, resolution);
     }
 

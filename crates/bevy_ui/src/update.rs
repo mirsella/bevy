@@ -8,12 +8,13 @@ use crate::{
 };
 
 use super::ComputedNode;
+use alloc::borrow::Cow;
 use bevy_app::Propagate;
 use bevy_camera::Camera;
 use bevy_ecs::{
-    entity::{Entity, EntityHashSet},
+    entity::{Entity, EntityHashMap, EntityHashSet},
     entity_disabling::Disabled,
-    hierarchy::{ChildOf, Children},
+    hierarchy::ChildOf,
     lifecycle::RemovedComponents,
     query::{Added, Changed, Has, Or, With},
     system::{Commands, Local, Query, Res},
@@ -32,135 +33,104 @@ type Joined = Or<(Added<Node>, Added<crate::experimental::GhostNode>)>;
 #[cfg(not(feature = "ghost_nodes"))]
 type Joined = Added<Node>;
 
+type ClipQuery<'w, 's, C> = Query<
+    'w,
+    's,
+    (
+        &'static Node,
+        &'static ComputedNode,
+        &'static UiGlobalTransform,
+        Option<C>,
+        Has<OverrideClip>,
+    ),
+>;
+
 /// Updates clipping for all nodes
 pub fn update_clipping_system(
     mut commands: Commands,
-    root_nodes: UiRootNodes,
-    mut node_query: Query<(
-        &Node,
-        &ComputedNode,
-        &UiGlobalTransform,
-        Option<&mut CalculatedClip>,
-        Has<OverrideClip>,
-    )>,
+    mut node_query: ClipQuery<&'static mut CalculatedClip>,
     ui_children: UiChildren,
-    clip_sources: Query<(
-        Entity,
-        &Node,
-        &ComputedNode,
-        &UiGlobalTransform,
-        Has<OverrideClip>,
-    )>,
-    changed_children: Query<(), (Changed<Children>, InUiTree)>,
+    changed_nodes: Query<Entity, Or<(Changed<Node>, Added<OverrideClip>)>>,
+    joined: Query<Entity, Joined>,
     in_tree: Query<(), InUiTree>,
-    joined: Query<(), Joined>,
+    mut unoverridden: RemovedComponents<OverrideClip>,
     mut orphaned: RemovedComponents<ChildOf>,
     mut unclipped: RemovedComponents<CalculatedClip>,
     mut enabled: RemovedComponents<Disabled>,
+    #[cfg(feature = "ghost_nodes")] ghosts: Query<(), With<crate::experimental::GhostNode>>,
     #[cfg(feature = "ghost_nodes")] mut unghosted: RemovedComponents<
         crate::experimental::GhostNode,
     >,
-    mut sources: Local<Vec<ClipSource>>,
-    mut moved: Local<EntityHashSet>,
+    #[cfg(feature = "ghost_nodes")] root_nodes: UiRootNodes,
+    mut sources: Local<EntityHashMap<ClipSource>>,
+    mut dirty: Local<EntityHashSet>,
 ) {
     // Most nodes only pass their parent's clip on, so the clips can only change
     // with the hierarchy or with the few nodes that clip, hide or opt out. Those
     // are compared by value because layout writes most geometry without ticks.
-    moved.clear();
-    let mut rebuild = false;
-    let mut count = 0;
-    for (entity, node, computed_node, transform, overrides) in &clip_sources {
-        let hidden = node.display == Display::None;
-        let clips = !node.overflow.is_visible();
-        if !(hidden || overrides || clips) {
-            continue;
-        }
-        let source = ClipSource {
-            entity,
-            hidden,
-            overrides,
-            clip: (clips && !hidden).then(|| {
-                (
-                    computed_node.resolve_clip_rect(node.overflow, node.overflow_clip_margin),
-                    transform.affine(),
-                )
-            }),
+    dirty.clear();
+    let enabled: Vec<_> = enabled.read().filter(|&e| in_tree.contains(e)).collect();
+    for entity in changed_nodes
+        .iter()
+        .chain(unoverridden.read())
+        .chain(enabled.iter().copied())
+    {
+        sources.entry(entity).or_default();
+    }
+    sources.retain(|&entity, last| {
+        let Ok((node, computed_node, transform, _, overrides)) = node_query.get(entity) else {
+            return false;
         };
-        match sources.get_mut(count) {
-            Some(last) if *last == source => {}
-            Some(last) => {
-                if last.differs_only_in_geometry(&source) {
-                    moved.insert(entity);
-                } else {
-                    rebuild = true;
-                }
-                *last = source;
-            }
-            None => {
-                rebuild = true;
-                sources.push(source);
-            }
+        let source = ClipSource::new(node, computed_node, transform, overrides);
+        if *last != source {
+            dirty.insert(entity);
+            *last = source;
         }
-        count += 1;
-    }
-    if count < sources.len() {
-        sources.truncate(count);
-        rebuild = true;
-    }
-    // `count` drains every reader so that none holds a removal for a later frame.
-    let left = orphaned
-        .read()
-        .chain(unclipped.read())
-        .chain(enabled.read())
-        .filter(|&e| in_tree.contains(e))
-        .count();
-    // An entity that stops being a ghost may have left the tree altogether.
+        source != ClipSource::default()
+    });
+
+    // Reads every message, so that none stays unread until a later frame.
+    let left = orphaned.read().chain(unclipped.read());
+    dirty.extend(left.filter(|&e| in_tree.contains(e)));
+    dirty.extend(ui_children.iter_changed().chain(&joined).chain(enabled));
+
+    // A ghost has no clip to pass on, and can put its children under another node.
     #[cfg(feature = "ghost_nodes")]
-    let left = left + unghosted.read().count();
-    let joined_or_left = left > 0 || !changed_children.is_empty() || !joined.is_empty();
-    if !(rebuild || joined_or_left) {
-        // Every node has its clip already, so only what is inside a moved one can change.
-        for &entity in moved.iter() {
-            let mut parent = ui_children.get_parent(entity);
-            while let Some(ancestor) = parent
-                && !moved.contains(&ancestor)
-            {
-                parent = ui_children.get_parent(ancestor);
-            }
-            // The walk from a moved ancestor covers this node.
-            if parent.is_some() {
-                continue;
-            }
-            let inherited_clip = node_query
-                .get(entity)
-                .ok()
-                .and_then(|(_, _, _, clip, _)| clip.cloned());
-            update_clipping(
-                &mut commands,
-                &ui_children,
-                &mut node_query,
-                entity,
-                inherited_clip.as_ref(),
-            );
-        }
-        return;
+    if unghosted.read().count() > 0 || dirty.iter().any(|&entity| ghosts.contains(entity)) {
+        dirty.clear();
+        dirty.extend(root_nodes.iter());
     }
 
-    for root_node in root_nodes.iter() {
+    for &entity in dirty.iter() {
+        let parent = ui_children.get_parent(entity);
+        // The walk from a dirty ancestor covers this node.
+        if core::iter::successors(parent, |&above| ui_children.get_parent(above))
+            .any(|above| dirty.contains(&above) && node_query.contains(above))
+        {
+            continue;
+        }
+        let mut inherited_clip = None;
+        if let Some(parent) = parent {
+            // Nodes below another entity are not in the tree.
+            let Ok((node, computed_node, transform, clip, _)) = node_query.get(parent) else {
+                continue;
+            };
+            inherited_clip =
+                children_clip(node, computed_node, transform, clip).map(Cow::into_owned);
+        }
         update_clipping(
             &mut commands,
             &ui_children,
             &mut node_query,
-            root_node,
-            None,
+            entity,
+            inherited_clip.as_ref(),
         );
     }
 }
 
-/// A node that decides what its descendants are clipped to.
-#[derive(Clone, Copy, PartialEq)]
+/// What a node decides about the clip of its descendants. By default it passes its own on.
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct ClipSource {
-    entity: Entity,
     hidden: bool,
     overrides: bool,
     /// The clip rectangle and where the node is, if it is shown and clips.
@@ -168,25 +138,52 @@ pub struct ClipSource {
 }
 
 impl ClipSource {
-    /// Such a node has inherited its own clip already.
-    fn differs_only_in_geometry(&self, other: &Self) -> bool {
-        self.entity == other.entity
-            && self.hidden == other.hidden
-            && self.overrides == other.overrides
-            && self.clip.is_some() == other.clip.is_some()
+    fn new(
+        node: &Node,
+        computed_node: &ComputedNode,
+        transform: &UiGlobalTransform,
+        overrides: bool,
+    ) -> Self {
+        let hidden = node.display == Display::None;
+        Self {
+            hidden,
+            overrides,
+            clip: (!hidden && !node.overflow.is_visible()).then(|| {
+                (
+                    computed_node.resolve_clip_rect(node.overflow, node.overflow_clip_margin),
+                    transform.affine(),
+                )
+            }),
+        }
     }
+}
+
+/// The clip a node passes on to its children, given its own.
+fn children_clip<'a>(
+    node: &Node,
+    computed_node: &ComputedNode,
+    transform: &UiGlobalTransform,
+    clip: Option<&'a CalculatedClip>,
+) -> Option<Cow<'a, CalculatedClip>> {
+    if clip.is_some_and(CalculatedClip::is_fully_clipped) || node.overflow.is_visible() {
+        // The node doesn't clip
+        return clip.map(Cow::Borrowed);
+    }
+    let Some(clip_from_world) = transform.try_inverse() else {
+        return Some(Cow::Owned(CalculatedClip::FullyClipped));
+    };
+    let mut clip = clip.cloned().unwrap_or_default();
+    clip.push_rect(
+        computed_node.resolve_clip_rect(node.overflow, node.overflow_clip_margin),
+        clip_from_world,
+    );
+    Some(Cow::Owned(clip))
 }
 
 fn update_clipping(
     commands: &mut Commands,
     ui_children: &UiChildren,
-    node_query: &mut Query<(
-        &Node,
-        &ComputedNode,
-        &UiGlobalTransform,
-        Option<&mut CalculatedClip>,
-        Has<OverrideClip>,
-    )>,
+    node_query: &mut ClipQuery<&'static mut CalculatedClip>,
     entity: Entity,
     maybe_inherited_clip: Option<&CalculatedClip>,
 ) {
@@ -222,28 +219,16 @@ fn update_clipping(
         commands.entity(entity).try_insert(inherited_clip.clone());
     }
 
-    // Borrow unchanged inheritance through visible nodes. Only a clipping node
-    // needs an owned list to append its rectangle; siblings share that list.
-    let owned_children_clip;
-    let children_clip = if maybe_inherited_clip.is_some_and(CalculatedClip::is_fully_clipped)
-        || node.overflow.is_visible()
-    {
-        // The current node doesn't clip, propagate the optional inherited clipping rect to any children
-        maybe_inherited_clip
-    } else if let Some(clip_from_world) = transform.try_inverse() {
-        let mut clip = maybe_inherited_clip.cloned().unwrap_or_default();
-        clip.push_rect(
-            computed_node.resolve_clip_rect(node.overflow, node.overflow_clip_margin),
-            clip_from_world,
-        );
-        owned_children_clip = clip;
-        Some(&owned_children_clip)
-    } else {
-        Some(&fully_clipped)
-    };
-
+    // Only a clipping node needs an owned list to append its rectangle; siblings share it.
+    let children_clip = children_clip(node, computed_node, transform, maybe_inherited_clip);
     for child in ui_children.iter_ui_children(entity) {
-        update_clipping(commands, ui_children, node_query, child, children_clip);
+        update_clipping(
+            commands,
+            ui_children,
+            node_query,
+            child,
+            children_clip.as_deref(),
+        );
     }
 }
 

@@ -3,24 +3,25 @@ use crate::experimental::GhostNode;
 use crate::{
     experimental::{UiChildren, UiRootNodes},
     ui_transform::{UiGlobalTransform, UiTransform},
-    ComputedNode, ComputedUiRenderTargetInfo, ContentSize, Display, IgnoreScroll, LayoutConfig,
-    Node, Outline, OverflowAxis, ScrollPosition,
+    ComputedNode, ComputedUiRenderTargetInfo, ContentSize, Display, IgnoreScroll, LayoutBoundary,
+    LayoutConfig, Node, Outline, OverflowAxis, ScrollPosition,
 };
-#[cfg(feature = "ghost_nodes")]
-use bevy_ecs::entity::EntityHashSet;
 use bevy_ecs::{
     change_detection::{DetectChanges, DetectChangesMut},
-    entity::{Entity, EntityHashMap},
+    entity::{Entity, EntityHashMap, EntityHashSet},
     hierarchy::Children,
     lifecycle::RemovedComponents,
-    query::{Added, Changed, Or, With},
+    query::{Added, Changed, Has, Or, With},
     system::{Local, ParamSet, Query, ResMut},
     world::Ref,
 };
 
+use bevy_log::error_once;
 use bevy_math::{Affine2, Vec2};
 use bevy_platform::collections::hash_map::Entry;
 use bevy_sprite::BorderRect;
+use bevy_utils::default;
+use core::iter;
 use thiserror::Error;
 use ui_surface::UiSurface;
 
@@ -80,6 +81,9 @@ std::thread_local! {
     static GEOMETRY_VISITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
+/// Boundaries inside boundaries take one more pass a level.
+const MAX_LAYOUT_PASSES: usize = 16;
+
 /// Why the geometry pass visits a node.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Dirty {
@@ -132,14 +136,24 @@ pub fn ui_layout_system(
     ui_root_node_query: UiRootNodes,
     ui_children: UiChildren,
     mut changed_nodes: Query<
-        (Entity, &Node, &mut ContentSize, &ComputedUiRenderTargetInfo),
+        (
+            Entity,
+            &Node,
+            &mut ContentSize,
+            &ComputedUiRenderTargetInfo,
+            Has<LayoutBoundary>,
+        ),
         Or<(
             Changed<Node>,
             Changed<ContentSize>,
             Changed<ComputedUiRenderTargetInfo>,
+            Added<LayoutBoundary>,
         )>,
     >,
-    node_query: Query<Ref<ComputedUiRenderTargetInfo>, (With<Node>, With<ContentSize>)>,
+    node_query: Query<
+        (&Node, Ref<ComputedUiRenderTargetInfo>, Has<LayoutBoundary>),
+        With<ContentSize>,
+    >,
     mut geometry_queries: ParamSet<(
         Query<(
             &mut ComputedNode,
@@ -168,20 +182,26 @@ pub fn ui_layout_system(
             ),
         >,
     )>,
-    added_node_query: Query<(), Added<Node>>,
+    added_node_query: Query<Entity, Added<Node>>,
     mut buffer_query: Query<&mut ComputedTextBlock>,
     mut font_system: ResMut<FontCx>,
     mut removed_children: RemovedComponents<Children>,
     mut removed_nodes: RemovedComponents<Node>,
-    #[cfg(feature = "ghost_nodes")] mut removed_ghost_nodes: RemovedComponents<GhostNode>,
-    #[cfg(feature = "ghost_nodes")] added_ghost_node_query: Query<Entity, Added<GhostNode>>,
-    #[cfg(feature = "ghost_nodes")] ghost_node_query: Query<(), With<GhostNode>>,
-    #[cfg(feature = "ghost_nodes")] mut dirty_ghost_children: Local<EntityHashSet>,
-    mut removed_geometry: (
-        RemovedComponents<LayoutConfig>,
-        RemovedComponents<Outline>,
-        RemovedComponents<ScrollPosition>,
-        RemovedComponents<IgnoreScroll>,
+    #[cfg(feature = "ghost_nodes")]
+    (mut removed_ghost_nodes, added_ghost_node_query, ghost_node_query): (
+        RemovedComponents<GhostNode>,
+        Query<Entity, Added<GhostNode>>,
+        Query<(), With<GhostNode>>,
+    ),
+    mut changed_parents: Local<EntityHashSet>,
+    (mut removed_boundaries, mut removed_geometry): (
+        RemovedComponents<LayoutBoundary>,
+        (
+            RemovedComponents<LayoutConfig>,
+            RemovedComponents<Outline>,
+            RemovedComponents<ScrollPosition>,
+            RemovedComponents<IgnoreScroll>,
+        ),
     ),
     changed_rounding: Query<Entity, Changed<LayoutConfig>>,
     mut dirty_geometry: Local<EntityHashMap<Dirty>>,
@@ -189,11 +209,15 @@ pub fn ui_layout_system(
     // Public UiSurface methods can change layout independently of component inputs.
     let surface_changed = ui_surface.is_changed();
     // Sync changed Node and ContentSize to Taffy
-    for (entity, node, mut content_size, computed_target) in &mut changed_nodes {
-        let layout_context = LayoutContext::new(
-            computed_target.scale_factor,
-            computed_target.physical_size.as_vec2(),
-        );
+    let layout_context = |target: &ComputedUiRenderTargetInfo| {
+        LayoutContext::new(target.scale_factor, target.physical_size.as_vec2())
+    };
+    for (entity, node, mut content_size, computed_target, is_boundary) in &mut changed_nodes {
+        let layout_context = layout_context(computed_target);
+        if is_boundary {
+            ui_surface.upsert_boundary(&layout_context, entity, node);
+            continue;
+        }
         if content_size.is_changed() && content_size.measure.is_none() {
             ui_surface.try_remove_node_context(entity);
         }
@@ -201,19 +225,26 @@ pub fn ui_layout_system(
         ui_surface.upsert_node(&layout_context, entity, node, measure);
     }
 
-    #[cfg(feature = "ghost_nodes")]
-    {
-        // Collect the closest non-ghost ancestors whose visible child list changed
-        // when a node became or stopped being a ghost.
-        dirty_ghost_children.clear();
-        for entity in added_ghost_node_query
-            .iter()
-            .chain(removed_ghost_nodes.read())
-        {
-            if let Some(parent) = ui_children.get_parent(entity) {
-                dirty_ghost_children.insert(parent);
-            }
+    for entity in removed_boundaries.read() {
+        if let Ok((node, target, false)) = node_query.get(entity) {
+            ui_surface.remove_boundary(entity);
+            ui_surface.upsert_node(&layout_context(&target), entity, node, None);
         }
+    }
+
+    // Nodes whose visible child list changed, by the list itself or by what a child is.
+    changed_parents.clear();
+    changed_parents.extend(ui_children.iter_changed());
+    for entity in &added_node_query {
+        changed_parents.insert(entity);
+        changed_parents.extend(ui_children.get_parent(entity));
+    }
+    #[cfg(feature = "ghost_nodes")]
+    for entity in added_ghost_node_query
+        .iter()
+        .chain(removed_ghost_nodes.read())
+    {
+        changed_parents.extend(ui_children.get_parent(entity));
     }
 
     for entity in removed_children.read() {
@@ -222,7 +253,7 @@ pub fn ui_layout_system(
         if ghost_node_query.contains(entity)
             && let Some(parent) = ui_children.get_parent(entity)
         {
-            dirty_ghost_children.insert(parent);
+            changed_parents.insert(parent);
         }
     }
 
@@ -234,60 +265,13 @@ pub fn ui_layout_system(
     );
 
     dirty_geometry.clear();
-    // Synchronize every root's hierarchy before solving any root. A node moved
+    // Synchronize every changed child list before solving any root. A node moved
     // between roots must be detached from its old parent before either solve.
-    fn update_children_recursively(
-        ui_surface: &mut UiSurface,
-        ui_children: &UiChildren,
-        added_node_query: &Query<(), Added<Node>>,
-        #[cfg(feature = "ghost_nodes")] dirty_ghost_children: &EntityHashSet,
-        dirty_geometry: &mut EntityHashMap<Dirty>,
-        entity: Entity,
-    ) {
-        let children_changed = ui_children.is_changed(entity)
-            || ui_children
-                .iter_ui_children(entity)
-                .any(|child| added_node_query.contains(child));
-        #[cfg(feature = "ghost_nodes")]
-        let children_changed = children_changed || dirty_ghost_children.contains(&entity);
-
-        if ui_surface.entity_to_taffy.contains_key(&entity)
-            && (added_node_query.contains(entity) || children_changed)
-        {
+    for &entity in changed_parents.iter() {
+        if ui_surface.entity_to_taffy.contains_key(&entity) {
             ui_surface.update_children(entity, ui_children.iter_ui_children(entity));
             // A child from elsewhere moves with its new parent, even if its layout stays the same.
-            mark_dirty(dirty_geometry, ui_children, entity, Dirty::Subtree);
-        }
-
-        for child in ui_children.iter_ui_children(entity) {
-            update_children_recursively(
-                ui_surface,
-                ui_children,
-                added_node_query,
-                #[cfg(feature = "ghost_nodes")]
-                dirty_ghost_children,
-                dirty_geometry,
-                child,
-            );
-        }
-    }
-
-    // Without any of these changes, the recursive pass can only walk the tree:
-    // none of its calls to update_children can run.
-    let hierarchy_changed = !added_node_query.is_empty() || ui_children.has_changed_children();
-    #[cfg(feature = "ghost_nodes")]
-    let hierarchy_changed = hierarchy_changed || !dirty_ghost_children.is_empty();
-    if hierarchy_changed {
-        for ui_root_entity in ui_root_node_query.iter() {
-            update_children_recursively(
-                &mut ui_surface,
-                &ui_children,
-                &added_node_query,
-                #[cfg(feature = "ghost_nodes")]
-                &dirty_ghost_children,
-                &mut dirty_geometry,
-                ui_root_entity,
-            );
+            mark_dirty(&mut dirty_geometry, &ui_children, entity, Dirty::Subtree);
         }
     }
 
@@ -305,15 +289,43 @@ pub fn ui_layout_system(
         mark_dirty(&mut dirty_geometry, &ui_children, entity, Dirty::Subtree);
     }
 
-    for ui_root_entity in ui_root_node_query.iter() {
-        let target = node_query.get(ui_root_entity).unwrap();
-
-        let layout_changed = ui_surface.compute_layout(
-            ui_root_entity,
-            target.physical_size,
+    // A boundary takes its width from the layout around it, which in turn takes the boundary's
+    // height, so both are solved until neither has anything left to solve.
+    let mut solved_roots = EntityHashSet::default();
+    let mut solved_boundaries = Vec::new();
+    let mut passes = 0;
+    loop {
+        for ui_root_entity in ui_root_node_query.iter() {
+            let (_, target, _) = node_query.get(ui_root_entity).unwrap();
+            if ui_surface.compute_layout(
+                ui_root_entity,
+                target.physical_size,
+                &mut buffer_query,
+                &mut font_system,
+            ) {
+                solved_roots.insert(ui_root_entity);
+            }
+        }
+        if !ui_surface.compute_boundaries(
             &mut buffer_query,
             &mut font_system,
-        );
+            &mut solved_boundaries,
+        ) {
+            break;
+        }
+        passes += 1;
+        if passes == MAX_LAYOUT_PASSES {
+            error_once!("a layout boundary changes the width it gets from its parent");
+            break;
+        }
+    }
+    for entity in solved_boundaries {
+        mark_dirty(&mut dirty_geometry, &ui_children, entity, Dirty::Subtree);
+    }
+
+    for ui_root_entity in ui_root_node_query.iter() {
+        let (_, target, _) = node_query.get(ui_root_entity).unwrap();
+        let layout_changed = solved_roots.contains(&ui_root_entity);
 
         update_uinode_geometry_recursive(
             ui_root_entity,
@@ -325,6 +337,8 @@ pub fn ui_layout_system(
                 Update::None
             },
             true,
+            false,
+            Some(Vec2::ZERO),
             target.physical_size.as_vec2(),
             Affine2::IDENTITY,
             &mut geometry_queries.p0(),
@@ -341,6 +355,9 @@ pub fn ui_layout_system(
         dirty_geometry: &EntityHashMap<Dirty>,
         inherited_update: Update,
         inherited_use_rounding: bool,
+        inherited_hidden: bool,
+        // Where the parent is before rounding, unless its layout is not read.
+        parent_position: Option<Vec2>,
         target_size: Vec2,
         mut inherited_transform: Affine2,
         node_update_query: &mut Query<(
@@ -387,14 +404,37 @@ pub fn ui_layout_system(
                 .map(|layout_config| layout_config.use_rounding)
                 .unwrap_or(inherited_use_rounding);
 
+            let hidden = inherited_hidden || style.display == Display::None;
+
             // A node that only moves with its ancestors keeps the rest of its geometry.
+            let mut position = None;
             if update == Update::Layout {
-                let Ok((layout, unrounded_size)) = ui_surface.get_layout(entity, use_rounding)
-                else {
+                let parent_position = parent_position.unwrap_or_else(|| {
+                    let ancestors: Vec<_> =
+                        iter::successors(ui_children.get_parent(entity), |&ancestor| {
+                            ui_children.get_parent(ancestor)
+                        })
+                        .collect();
+                    // From the root down like the whole traversal adds them up, for the same sum.
+                    ancestors.iter().rev().fold(Vec2::ZERO, |sum, &ancestor| {
+                        sum + ui_surface.unrounded_location(ancestor)
+                    })
+                });
+                let (layout, unrounded) = if hidden {
+                    // Boundaries keep the layout of what is inside them for when they show again.
+                    default()
+                } else if let Ok(layout) =
+                    ui_surface.get_layout(entity, use_rounding.then_some(parent_position))
+                {
+                    layout
+                } else {
                     return;
                 };
+                let location = Vec2::new(unrounded.location.x, unrounded.location.y);
+                position = Some(parent_position + location);
 
                 let layout_size = Vec2::new(layout.size.width, layout.size.height);
+                let unrounded_size = Vec2::new(unrounded.size.width, unrounded.size.height);
 
                 node.bypass_change_detection().layout_position =
                     Vec2::new(layout.location.x, layout.location.y);
@@ -521,6 +561,8 @@ pub fn ui_layout_system(
                     dirty_geometry,
                     children_update,
                     use_rounding,
+                    hidden,
+                    position,
                     target_size,
                     inherited_transform,
                     node_update_query,
@@ -734,6 +776,119 @@ mod tests {
     }
 
     #[test]
+    fn a_list_looks_the_same_with_and_without_boundaries() {
+        // Two lists that go through the same changes.
+        let mut app = setup_ui_test_app();
+        let world = app.world_mut();
+        let column = |height| Node {
+            flex_direction: FlexDirection::Column,
+            width: Val::Percent(33.3),
+            height,
+            ..default()
+        };
+        let lists = [false, true].map(|bounded| {
+            let view = world
+                .spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        overflow: Overflow::scroll_y(),
+                        ..column(Val::Px(301.3))
+                    },
+                    ScrollPosition::default(),
+                ))
+                .id();
+            let list = world.spawn((column(Val::Auto), ChildOf(view))).id();
+            let rows: Vec<_> = (0..12)
+                .map(|i| {
+                    let node = Node {
+                        flex_shrink: 0.,
+                        width: Val::Percent(100.),
+                        padding: UiRect::all(Val::Px((i % 3) as f32 * 2.7)),
+                        border: UiRect::vertical(Val::Px((i % 2) as f32 * 1.3)),
+                        ..column(Val::Auto)
+                    };
+                    let row = world.spawn((node, ChildOf(list))).id();
+                    if bounded {
+                        world.entity_mut(row).insert(LayoutBoundary);
+                    }
+                    row
+                })
+                .collect();
+            (view, list, rows)
+        });
+        let mut seed = 3_u32;
+        let mut random = |range: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as usize % range
+        };
+        for step in 0..600 {
+            let (row, kind) = (random(12), random(8));
+            let (a, b) = (random(90) as f32 + 0.3, random(50) as f32 * 0.7);
+            for (view, list, rows) in &lists {
+                let row = rows[row];
+                match kind {
+                    // Filled and emptied, with a lowest height while it is empty.
+                    0..=2 => {
+                        world.entity_mut(row).despawn_children();
+                        world.get_mut::<Node>(row).unwrap().min_height = Val::Auto;
+                        let card = Node {
+                            padding: UiRect::all(Val::Px(b / 5.)),
+                            border: UiRect::all(Val::Px(0.7)),
+                            flex_wrap: FlexWrap::Wrap,
+                            ..default()
+                        };
+                        let card = world.spawn((card, ChildOf(row))).id();
+                        for (width, height) in [(a, b), (130.4, a), (b, 7.4)] {
+                            let cell = Node {
+                                width: Val::Px(width),
+                                height: Val::Px(height),
+                                ..default()
+                            };
+                            world.spawn((cell, ChildOf(card)));
+                        }
+                    }
+                    3 => {
+                        world.entity_mut(row).despawn_children();
+                        world.get_mut::<Node>(row).unwrap().min_height = Val::Px(a);
+                    }
+                    4 => {
+                        let mut node = world.get_mut::<Node>(row).unwrap();
+                        node.display = match node.display {
+                            Display::None => Display::Flex,
+                            _ => Display::None,
+                        };
+                    }
+                    5 => world.get_mut::<Node>(row).unwrap().margin.top = Val::Px(b),
+                    6 => world.get_mut::<Node>(*view).unwrap().width = Val::Px(150. + a),
+                    _ => {
+                        world.get_mut::<ScrollPosition>(*view).unwrap().y = a * 5.;
+                        let mut node = world.get_mut::<Node>(*list).unwrap();
+                        node.padding.left = Val::Px(b);
+                    }
+                }
+            }
+            world.run_schedule(PostUpdate);
+            let [without, with] = [&lists[0], &lists[1]].map(|(view, ..)| {
+                fn geometry(world: &World, node: Entity, all: &mut Vec<(ComputedNode, Vec2)>) {
+                    let mut computed = *world.get::<ComputedNode>(node).unwrap();
+                    // The sums that gave it differ in their last bits.
+                    computed.unrounded_size = computed.unrounded_size.round();
+                    let transform = world.get::<UiGlobalTransform>(node).unwrap();
+                    all.push((computed, transform.translation));
+                    for &child in world.get::<Children>(node).into_iter().flatten() {
+                        geometry(world, child, all);
+                    }
+                }
+                let mut all = Vec::new();
+                geometry(world, *view, &mut all);
+                all
+            });
+            assert_eq!(without, with, "step {step}, kind {kind}");
+            world.clear_trackers();
+        }
+    }
+
+    #[test]
     fn moved_geometry_matches_full_traversal_after_random_edits() {
         let mut app = setup_ui_test_app();
         let mut seed = 1_u32;
@@ -763,7 +918,7 @@ mod tests {
             }
             for _ in 0..=random(3) {
                 let value = random(40) as f32 * 0.6;
-                let kind = random(24);
+                let kind = random(26);
                 let picked = random(nodes.len());
                 let other = nodes[random(nodes.len())];
                 let world = app.world_mut();
@@ -813,6 +968,12 @@ mod tests {
                         camera.computed.target_info.as_mut().unwrap().scale_factor =
                             [1., 1.5, 2.][random(3)];
                     }
+                    24 => {
+                        entity.insert(LayoutBoundary);
+                    }
+                    25 => {
+                        entity.remove::<LayoutBoundary>();
+                    }
                     21 | 22 if picked >= 2 => {
                         let ancestors: Vec<Entity> =
                             core::iter::successors(Some(other), |&entity| {
@@ -843,8 +1004,20 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             let incremental = geometry(&app);
-            app.world_mut().resource_mut::<UiSurface>().set_changed();
+            // The same from a surface that has yet to see the nodes and their child lists.
+            let mut surface = UiSurface::default();
+            let world = app.world_mut();
+            core::mem::swap(&mut *world.resource_mut::<UiSurface>(), &mut surface);
+            for &entity in &nodes {
+                world.get_mut::<Node>(entity).unwrap().set_changed();
+                if let Some(mut children) = world.get_mut::<Children>(entity) {
+                    children.set_changed();
+                }
+            }
             app.update();
+            *app.world_mut()
+                .resource_mut::<UiSurface>()
+                .bypass_change_detection() = surface;
             for ((entity, moved), full) in nodes.iter().zip(incremental).zip(geometry(&app)) {
                 assert_eq!(moved, full, "step {step}, node {entity}");
             }
@@ -1247,7 +1420,10 @@ mod tests {
         let ui_surface = app.world().resource::<UiSurface>();
 
         for ui_entity in [ui_root, ui_child] {
-            let layout = ui_surface.get_layout(ui_entity, true).unwrap().0;
+            let layout = ui_surface
+                .get_layout(ui_entity, Some(Vec2::ZERO))
+                .unwrap()
+                .0;
             assert_eq!(layout.size.width, TARGET_WIDTH as f32);
             assert_eq!(layout.size.height, TARGET_HEIGHT as f32);
         }
@@ -1640,7 +1816,7 @@ mod tests {
             let ui_surface = world.resource::<UiSurface>();
 
             let layout = ui_surface
-                .get_layout(ui_node_entity, true)
+                .get_layout(ui_node_entity, Some(Vec2::ZERO))
                 .expect("failed to get layout")
                 .0;
 
@@ -1744,7 +1920,10 @@ mod tests {
         let world = app.world_mut();
 
         let ui_surface = world.resource::<UiSurface>();
-        let layout = ui_surface.get_layout(ui_entity, true).unwrap().0;
+        let layout = ui_surface
+            .get_layout(ui_entity, Some(Vec2::ZERO))
+            .unwrap()
+            .0;
 
         // the node should takes its size from the fixed size measure func
         assert_eq!(layout.size.width, content_size.x);
@@ -1781,7 +1960,7 @@ mod tests {
         app.update();
         let world = app.world_mut();
         let ui_surface = world.resource::<UiSurface>();
-        let layout = ui_surface.get_layout(ui_node, true).unwrap().0;
+        let layout = ui_surface.get_layout(ui_node, Some(Vec2::ZERO)).unwrap().0;
 
         assert_eq!(layout.border.left, 2.0);
         assert_eq!(layout.border.right, 6.0);
@@ -1820,7 +1999,7 @@ mod tests {
 
         app.update();
         let ui_surface = app.world().resource::<UiSurface>();
-        let layout = ui_surface.get_layout(ui_node, true).unwrap().0;
+        let layout = ui_surface.get_layout(ui_node, Some(Vec2::ZERO)).unwrap().0;
 
         assert_eq!(layout.border.left, 2.);
         assert_eq!(layout.border.right, 1.);
@@ -1852,7 +2031,10 @@ mod tests {
 
         // a node with a content size should have taffy context
         assert!(ui_surface.taffy.get_node_context(ui_node.id).is_some());
-        let layout = ui_surface.get_layout(ui_entity, true).unwrap().0;
+        let layout = ui_surface
+            .get_layout(ui_entity, Some(Vec2::ZERO))
+            .unwrap()
+            .0;
         assert_eq!(layout.size.width, content_size.x);
         assert_eq!(layout.size.height, content_size.y);
 
@@ -1870,7 +2052,10 @@ mod tests {
         assert!(ui_surface.taffy.get_node_context(ui_node.id).is_none());
 
         // Without a content size, the node has no width or height constraints so the length of both dimensions is 0.
-        let layout = ui_surface.get_layout(ui_entity, true).unwrap().0;
+        let layout = ui_surface
+            .get_layout(ui_entity, Some(Vec2::ZERO))
+            .unwrap()
+            .0;
         assert_eq!(layout.size.width, 0.);
         assert_eq!(layout.size.height, 0.);
     }
@@ -1890,7 +2075,10 @@ mod tests {
         let ui_surface = world.resource::<UiSurface>();
         let ui_node = ui_surface.entity_to_taffy[&ui_entity];
         assert!(ui_surface.taffy.get_node_context(ui_node.id).is_some());
-        let layout = ui_surface.get_layout(ui_entity, true).unwrap().0;
+        let layout = ui_surface
+            .get_layout(ui_entity, Some(Vec2::ZERO))
+            .unwrap()
+            .0;
         assert_eq!(layout.size.width, content_size.x);
         assert_eq!(layout.size.height, content_size.y);
 
@@ -1900,7 +2088,10 @@ mod tests {
         let world = app.world_mut();
         let ui_surface = world.resource::<UiSurface>();
         assert!(ui_surface.taffy.get_node_context(ui_node.id).is_some());
-        let layout = ui_surface.get_layout(ui_entity, true).unwrap().0;
+        let layout = ui_surface
+            .get_layout(ui_entity, Some(Vec2::ZERO))
+            .unwrap()
+            .0;
         assert_eq!(layout.size.width, content_size.x);
         assert_eq!(layout.size.height, content_size.y);
 
@@ -1914,7 +2105,10 @@ mod tests {
         let world = app.world_mut();
         let ui_surface = world.resource::<UiSurface>();
         assert!(ui_surface.taffy.get_node_context(ui_node.id).is_none());
-        let layout = ui_surface.get_layout(ui_entity, true).unwrap().0;
+        let layout = ui_surface
+            .get_layout(ui_entity, Some(Vec2::ZERO))
+            .unwrap()
+            .0;
         assert_eq!(layout.size.width, 0.);
         assert_eq!(layout.size.height, 0.);
     }

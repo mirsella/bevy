@@ -7,7 +7,9 @@ use crate::{
     GlobalZIndex, Node, ZIndex,
 };
 use bevy_derive::{Deref, DerefMut};
-use bevy_ecs::{entity::EntityHashSet, prelude::*, system::SystemParam};
+use bevy_ecs::{
+    entity::EntityHashSet, entity_disabling::Disabled, prelude::*, system::SystemParam,
+};
 use bevy_reflect::std_traits::ReflectDefault;
 use bevy_reflect::Reflect;
 use core::ops::Range;
@@ -51,30 +53,21 @@ impl ChildBufferCache {
 #[doc(hidden)]
 #[derive(SystemParam)]
 pub struct UiStackChanges<'w, 's> {
-    // Unfiltered hierarchy changes include entities entering or leaving the UI.
-    changed: Query<
-        'w,
-        's,
-        (),
-        Or<(
-            Added<Node>,
-            Changed<Children>,
-            Changed<ChildOf>,
-            Changed<ZIndex>,
-            Changed<GlobalZIndex>,
-        )>,
-    >,
+    // Nodes that may be new to their parent or have another place among its children.
+    moved: Query<'w, 's, Entity, Or<(Added<Node>, Changed<ZIndex>)>>,
+    disabled: Query<'w, 's, (), (With<Node>, Added<Disabled>)>,
+    enabled: RemovedComponents<'w, 's, Disabled>,
     removed_nodes: RemovedComponents<'w, 's, Node>,
+    removed_index: RemovedComponents<'w, 's, ComputedStackIndex>,
     removed_children: RemovedComponents<'w, 's, Children>,
-    removed_parents: RemovedComponents<'w, 's, ChildOf>,
+    removed_z: RemovedComponents<'w, 's, ZIndex>,
     #[cfg(feature = "ghost_nodes")]
     added_ghosts: Query<'w, 's, (), Added<GhostNode>>,
     #[cfg(feature = "ghost_nodes")]
     removed_ghosts: RemovedComponents<'w, 's, GhostNode>,
-    removed_z: RemovedComponents<'w, 's, ZIndex>,
-    removed_global_z: RemovedComponents<'w, 's, GlobalZIndex>,
-    removed_index: RemovedComponents<'w, 's, ComputedStackIndex>,
     roots: Local<'s, Vec<(Entity, (i32, i32))>>,
+    /// The last stack, with the depth of each node below its root.
+    nodes: Local<'s, Vec<(Entity, u32)>>,
 }
 
 /// Generates the render stack for UI nodes.
@@ -82,6 +75,7 @@ pub struct UiStackChanges<'w, 's> {
 /// Create a list of root nodes from parentless entities and entities with a `GlobalZIndex` component.
 /// Then build the `UiStack` from a walk of the existing layout trees starting from each root node,
 /// filtering branches by `Without<GlobalZIndex>`so that we don't revisit nodes.
+/// While the roots stay the same, only the branches below a changed child list are walked again.
 pub fn ui_stack_system(
     mut cache: Local<ChildBufferCache>,
     mut root_nodes: Local<Vec<(Entity, (i32, i32))>>,
@@ -96,7 +90,7 @@ pub fn ui_stack_system(
     ui_children: UiChildren,
     zindex_query: Query<Option<&ZIndex>, (With<ComputedStackIndex>, Without<GlobalZIndex>)>,
     mut stack_indices: ParamSet<(
-        Query<(), Changed<ComputedStackIndex>>,
+        Query<(Entity, Ref<ComputedStackIndex>), Changed<ComputedStackIndex>>,
         Query<&mut ComputedStackIndex>,
     )>,
     mut changes: UiStackChanges,
@@ -131,66 +125,125 @@ pub fn ui_stack_system(
     // Query iteration order breaks equal-z root ties, and can change when an
     // unrelated component moves a root between archetypes. Compare the unsorted
     // candidates, rather than silently retaining a different paint/hit order.
-    let dirty = !changes.changed.is_empty()
-        || !changes.removed_nodes.is_empty()
-        || !changes.removed_children.is_empty()
-        || !changes.removed_parents.is_empty()
-        || !changes.removed_z.is_empty()
-        || !changes.removed_global_z.is_empty()
-        || !changes.removed_index.is_empty()
+    let mut everything = *changes.roots != *root_nodes
         || ui_stack.is_changed()
-        || *changes.roots != *root_nodes
-        || !stack_indices.p0().is_empty();
-    changes.removed_nodes.clear();
-    changes.removed_children.clear();
-    changes.removed_parents.clear();
-    changes.removed_z.clear();
-    changes.removed_global_z.clear();
-    changes.removed_index.clear();
+        || !changes.disabled.is_empty()
+        || !changes.enabled.is_empty();
+    changes.enabled.clear();
+    let mut unplaced = Vec::new();
+    for (entity, index) in &stack_indices.p0() {
+        // Any other change was not made here.
+        everything |= !index.is_added();
+        unplaced.push(entity);
+    }
     #[cfg(feature = "ghost_nodes")]
-    let dirty = {
-        let dirty = dirty || !changes.added_ghosts.is_empty() || !changes.removed_ghosts.is_empty();
+    let everything = {
+        let changed = !changes.added_ghosts.is_empty() || !changes.removed_ghosts.is_empty();
         changes.removed_ghosts.clear();
-        dirty
+        everything || changed
     };
-    if !dirty {
+
+    // Where in the last stack the nodes are whose children may have changed. A node that is not
+    // in there yet is below one that is, which has it as a new child.
+    let index_query = stack_indices.p1();
+    let removed_index: Vec<_> = changes.removed_index.read().collect();
+    // One that is back already lost its place.
+    let everything = everything
+        || removed_index
+            .iter()
+            .any(|&entity| index_query.contains(entity));
+    let mut stale: Vec<_> = changes
+        .moved
+        .iter()
+        .chain(changes.removed_nodes.read())
+        .chain(removed_index)
+        .chain(unplaced)
+        .chain(changes.removed_z.read())
+        .filter_map(|entity| ui_children.get_parent(entity))
+        .chain(changes.removed_children.read())
+        .chain(ui_children.iter_changed())
+        .filter_map(|entity| {
+            let index = index_query.get(entity).ok()?.0 as usize;
+            (changes.nodes.get(index)?.0 == entity).then_some(index)
+        })
+        .collect();
+    if !everything && stale.is_empty() {
         root_nodes.clear();
         return;
     }
-    changes.roots.clone_from(&root_nodes);
-    ui_stack.partition.clear();
-    ui_stack.uinodes.clear();
-    root_nodes.sort_by_key(|(_, z)| *z);
 
-    for (root_entity, _) in root_nodes.drain(..) {
-        let start = ui_stack.uinodes.len();
+    if everything {
+        changes.roots.clone_from(&root_nodes);
+        changes.nodes.clear();
+    }
+    let last = core::mem::take(&mut *changes.nodes);
+    let nodes = &mut *changes.nodes;
+    let mut walk = |entity, depth, nodes: &mut _| {
         update_uistack_recursive(
             &mut cache,
-            root_entity,
+            entity,
+            depth,
             &ui_children,
             &zindex_query,
-            &mut ui_stack.uinodes,
+            nodes,
         );
-        let end = ui_stack.uinodes.len();
-        ui_stack.partition.push(start..end);
+    };
+    if everything {
+        root_nodes.sort_by_key(|(_, z)| *z);
+        for (root_entity, _) in root_nodes.iter() {
+            walk(*root_entity, 0, nodes);
+        }
+    } else {
+        stale.sort_unstable();
+        let mut kept_from = 0;
+        for index in stale {
+            // Not if it is below the previous one, whose branch is already walked.
+            if index < kept_from {
+                continue;
+            }
+            nodes.extend_from_slice(&last[kept_from..index]);
+            let (entity, depth) = last[index];
+            walk(entity, depth, nodes);
+            let below = last[index + 1..].iter().take_while(|node| node.1 > depth);
+            kept_from = index + 1 + below.count();
+        }
+        nodes.extend_from_slice(&last[kept_from..]);
     }
+    root_nodes.clear();
 
     let mut update_query = stack_indices.p1();
-    for (i, entity) in ui_stack.uinodes.iter().enumerate() {
+    for (i, (entity, _)) in nodes.iter().enumerate() {
+        // A node in its last place still has the index of that place.
+        if last.get(i).is_some_and(|node| node.0 == *entity) {
+            continue;
+        }
         if let Ok(mut stack_index) = update_query.get_mut(*entity) {
             stack_index.set_if_neq(ComputedStackIndex(i as u32));
         }
+    }
+
+    let ui_stack = &mut *ui_stack;
+    ui_stack.uinodes.clear();
+    ui_stack
+        .uinodes
+        .extend(nodes.iter().map(|(entity, _)| *entity));
+    ui_stack.partition.clear();
+    let mut start = 0;
+    for tree in nodes.chunk_by(|_, node| node.1 > 0) {
+        ui_stack.partition.push(start..start + tree.len());
+        start += tree.len();
     }
 }
 
 fn update_uistack_recursive(
     cache: &mut ChildBufferCache,
     node_entity: Entity,
+    depth: u32,
     ui_children: &UiChildren,
     zindex_query: &Query<Option<&ZIndex>, (With<ComputedStackIndex>, Without<GlobalZIndex>)>,
-    ui_stack: &mut Vec<Entity>,
+    nodes: &mut Vec<(Entity, u32)>,
 ) {
-    ui_stack.push(node_entity);
+    nodes.push((node_entity, depth));
 
     let mut child_buffer = cache.pop();
     child_buffer.extend(
@@ -205,7 +258,14 @@ fn update_uistack_recursive(
     );
     child_buffer.sort_by_key(|k| k.1);
     for (child_entity, _) in child_buffer.drain(..) {
-        update_uistack_recursive(cache, child_entity, ui_children, zindex_query, ui_stack);
+        update_uistack_recursive(
+            cache,
+            child_entity,
+            depth + 1,
+            ui_children,
+            zindex_query,
+            nodes,
+        );
     }
     cache.push(child_buffer);
 }
@@ -229,7 +289,7 @@ mod tests {
     #[test]
     fn cached_stack_tracks_order_membership_and_removals() {
         use crate::{ComputedStackIndex, UiTransform, Val2};
-        use bevy_ecs::prelude::*;
+        use bevy_ecs::{entity_disabling::Disabled, prelude::*};
         let mut world = World::new();
         world.init_resource::<UiStack>();
         let root = world.spawn(Node::default()).id();
@@ -275,9 +335,85 @@ mod tests {
         schedule.run(&mut world);
         assert_eq!(world.resource::<UiStack>().uinodes, [root, b]);
         world.entity_mut(a).insert(ComputedStackIndex::default());
+        schedule.run(&mut world);
+        world
+            .entity_mut(a)
+            .remove::<ComputedStackIndex>()
+            .insert(ComputedStackIndex::default());
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<UiStack>().uinodes, [root, b, a]);
+        assert_eq!(world.get::<ComputedStackIndex>(a).unwrap().0, 2);
+        world.entity_mut(b).insert(Disabled);
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<UiStack>().uinodes, [root, a]);
+        world.entity_mut(b).remove::<Disabled>();
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<UiStack>().uinodes, [root, b, a]);
         world.entity_mut(b).despawn();
         schedule.run(&mut world);
         assert_eq!(world.resource::<UiStack>().uinodes, [root, a]);
+    }
+
+    #[test]
+    fn a_stack_changed_in_parts_equals_a_fresh_one() {
+        use crate::{ComputedStackIndex, UiScale};
+        use bevy_ecs::{prelude::*, system::RunSystemOnce};
+        let mut world = World::new();
+        world.init_resource::<UiStack>();
+        world.init_resource::<UiScale>();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(ui_stack_system);
+        let mut nodes: Vec<_> = (0..4).map(|_| world.spawn(Node::default()).id()).collect();
+        // A small linear congruential generator, so that a failure repeats.
+        let mut seed = 7_u32;
+        let mut random = |below: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % below
+        };
+        for step in 0..2_000 {
+            for _ in 0..=random(3) {
+                let node = nodes[random(nodes.len())];
+                match random(8) {
+                    0..=2 => nodes.push(world.spawn((Node::default(), ChildOf(node))).id()),
+                    3 => drop(world.entity_mut(node).insert(ZIndex(random(3) as i32 - 1))),
+                    4 => drop(world.entity_mut(node).remove::<ZIndex>()),
+                    5 if nodes.len() > 40 => drop(world.despawn(node)),
+                    6 => {
+                        // Not below itself.
+                        let parent = nodes[random(nodes.len())];
+                        let mut above = Some(parent);
+                        while above.is_some_and(|above| above != node) {
+                            above = world.get::<ChildOf>(above.unwrap()).map(ChildOf::parent);
+                        }
+                        if above.is_none() {
+                            world.entity_mut(node).insert(ChildOf(parent));
+                        }
+                    }
+                    7 if random(8) == 0 => {
+                        world
+                            .entity_mut(node)
+                            .insert(GlobalZIndex(random(3) as i32));
+                    }
+                    _ => drop(world.entity_mut(node).despawn_children()),
+                }
+                nodes.retain(|&node| world.get_entity(node).is_ok());
+                if nodes.is_empty() {
+                    nodes.push(world.spawn(Node::default()).id());
+                }
+            }
+            schedule.run(&mut world);
+            let stack = world.resource::<UiStack>();
+            let (uinodes, partition) = (stack.uinodes.clone(), stack.partition.clone());
+            for (i, &node) in uinodes.iter().enumerate() {
+                let index = world.get::<ComputedStackIndex>(node).unwrap().0;
+                assert_eq!(index as usize, i, "step {step}");
+            }
+            world.run_system_once(ui_stack_system).unwrap();
+            let fresh = world.resource::<UiStack>();
+            assert_eq!(fresh.uinodes, uinodes, "step {step}");
+            assert_eq!(fresh.partition, partition, "step {step}");
+            world.clear_trackers();
+        }
     }
 
     #[test]

@@ -77,9 +77,16 @@ pub struct UiChildren<'w, 's> {
 }
 
 impl UiChildren<'_, '_> {
-    /// Conservative check that includes changes outside the UI hierarchy.
-    pub(crate) fn has_changed_children(&self) -> bool {
-        !self.changed_children_query.is_empty()
+    /// Iterates the entities whose child list changed, also outside the UI hierarchy. For a
+    /// ghost in a node that is the node, which shows the ghost's children.
+    pub(crate) fn iter_changed(&self) -> impl Iterator<Item = Entity> {
+        self.changed_children_query.iter().map(|entity| {
+            #[cfg(feature = "ghost_nodes")]
+            if self.ghost_nodes_query.contains(entity) {
+                return self.get_parent(entity).unwrap_or(entity);
+            }
+            entity
+        })
     }
 }
 
