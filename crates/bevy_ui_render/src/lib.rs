@@ -448,25 +448,27 @@ impl<'w, 's> UiCameraMapper<'w, 's> {
     }
 
     /// Like [`Self::map`], but also none where a [`UiCover`](bevy_ui::UiCover) in front hides all of the given
-    /// rectangle, which has its center at the origin of `transform`.
+    /// rectangle, which has its center at the origin of `transform`. The clip leaves out the sides
+    /// of it that covers hide.
     pub fn map_uncovered(
         &mut self,
         computed_target: &ComputedUiTargetCamera,
         stack_index: &ComputedStackIndex,
+        clip: Option<&CalculatedClip>,
         transform: impl Into<Affine2>,
         size: Vec2,
-    ) -> Option<Entity> {
+    ) -> Option<(Entity, Option<CalculatedClip>)> {
+        let mut clip = clip.cloned();
         if !self.covers.is_empty() {
-            let (camera, transform) = (computed_target.get()?, transform.into());
-            if self
-                .covers
-                .iter()
-                .any(|cover| cover.hides(camera, stack_index, transform, size))
-            {
-                return None;
+            let camera = computed_target.get()?;
+            let rest =
+                covers::uncovered(&self.covers, camera, stack_index, transform.into(), size)?;
+            if rest != covers::EVERYWHERE {
+                clip.get_or_insert_default()
+                    .push_rect(rest, Affine2::IDENTITY);
             }
         }
-        self.map(computed_target)
+        Some((self.map(computed_target)?, clip))
     }
 
     /// Returns the cached camera entity from the last successful `map` call.
@@ -606,14 +608,15 @@ pub fn extract_uinode_outer_colors(
         {
             continue;
         }
-        let Some(camera) = camera_mapper.map_uncovered(camera, stack, transform, node.size())
+        let Some((camera, clip)) =
+            camera_mapper.map_uncovered(camera, stack, clip, transform, node.size())
         else {
             continue;
         };
         extracted_uinodes.uinodes.push(ExtractedUiNode {
             render_entity: entities.next(),
             z_order: stack.0 as f32 + stack_z_offsets::OUTER_COLOR,
-            clip: clip.cloned(),
+            clip,
             image: AssetId::default(),
             extracted_camera_entity: camera,
             transform: transform.into(),
@@ -682,8 +685,8 @@ pub fn extract_uinode_images(
             continue;
         }
 
-        let Some(extracted_camera_entity) =
-            camera_mapper.map_uncovered(camera, stack_index, transform, uinode.size())
+        let Some((extracted_camera_entity, clip)) =
+            camera_mapper.map_uncovered(camera, stack_index, clip, transform, uinode.size())
         else {
             continue;
         };
@@ -721,7 +724,7 @@ pub fn extract_uinode_images(
         }
 
         let image_transform = Affine2::from(*transform) * Affine2::from_translation(center);
-        if clipping::rect_is_clipped(clip, image_transform, size) {
+        if clipping::rect_is_clipped(clip.as_ref(), image_transform, size) {
             continue;
         }
 
@@ -740,7 +743,7 @@ pub fn extract_uinode_images(
         extracted_uinodes.uinodes.push(ExtractedUiNode {
             z_order: stack_index.0 as f32 + stack_z_offsets::IMAGE,
             render_entity: entities.next(),
-            clip: clip.cloned(),
+            clip,
             image: image.image.id(),
             extracted_camera_entity,
             transform: image_transform,
@@ -803,8 +806,8 @@ pub fn extract_uinode_outlines(
         if clipping::rect_is_clipped(maybe_clip, transform.into(), outline_size) {
             continue;
         }
-        let Some(extracted_camera_entity) =
-            camera_mapper.map_uncovered(camera, stack_index, transform, outline_size)
+        let Some((extracted_camera_entity, clip)) =
+            camera_mapper.map_uncovered(camera, stack_index, maybe_clip, transform, outline_size)
         else {
             continue;
         };
@@ -812,7 +815,7 @@ pub fn extract_uinode_outlines(
             z_order: stack_index.0 as f32 + stack_z_offsets::OUTLINE,
             render_entity: entities.next(),
             image,
-            clip: maybe_clip.cloned(),
+            clip,
             extracted_camera_entity,
             transform: transform.into(),
             item: ExtractedUiItem::Node {
@@ -1039,8 +1042,8 @@ pub fn extract_viewport_nodes(
             continue;
         }
 
-        let Some(extracted_camera_entity) =
-            camera_mapper.map_uncovered(camera, stack_index, transform, uinode.size())
+        let Some((extracted_camera_entity, clip)) =
+            camera_mapper.map_uncovered(camera, stack_index, clip, transform, uinode.size())
         else {
             continue;
         };
@@ -1058,7 +1061,7 @@ pub fn extract_viewport_nodes(
         extracted_uinodes.uinodes.push(ExtractedUiNode {
             z_order: stack_index.0 as f32 + stack_z_offsets::IMAGE,
             render_entity: entities.next(),
-            clip: clip.cloned(),
+            clip,
             image: image.id(),
             extracted_camera_entity,
             transform: transform.into(),
@@ -1143,8 +1146,8 @@ pub fn extract_text_sections(
         }
 
         let (ink_transform, ink_size) = text_ink(uinode, &text_layout_info, global_transform);
-        let Some(extracted_camera_entity) =
-            camera_mapper.map_uncovered(camera, stack_index, ink_transform, ink_size)
+        let Some((extracted_camera_entity, _)) =
+            camera_mapper.map_uncovered(camera, stack_index, None, ink_transform, ink_size)
         else {
             // Whole again as soon as nothing covers it.
             groups.keep_cached(entity);
@@ -1641,8 +1644,8 @@ pub fn extract_text_shadows(
         };
 
         let (ink_transform, ink_size) = text_ink(uinode, text_layout_info, global_transform);
-        let Some(extracted_camera_entity) =
-            camera_mapper.map_uncovered(target, stack_index, ink_transform, ink_size)
+        let Some((extracted_camera_entity, _)) =
+            camera_mapper.map_uncovered(target, stack_index, None, ink_transform, ink_size)
         else {
             continue;
         };
@@ -1771,8 +1774,8 @@ pub fn extract_text_decorations(
         }
 
         let (ink_transform, ink_size) = text_ink(uinode, text_layout_info, global_transform);
-        let Some(extracted_camera_entity) =
-            camera_mapper.map_uncovered(camera, stack_index, ink_transform, ink_size)
+        let Some((extracted_camera_entity, _)) =
+            camera_mapper.map_uncovered(camera, stack_index, None, ink_transform, ink_size)
         else {
             continue;
         };

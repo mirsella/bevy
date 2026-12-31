@@ -388,8 +388,8 @@ pub fn extract_ui_material_nodes<M: UiMaterial>(
             continue;
         }
 
-        let Some(extracted_camera_entity) =
-            camera_mapper.map_uncovered(camera, stack_index, transform, computed_node.size())
+        let Some((extracted_camera_entity, clip)) =
+            camera_mapper.map_uncovered(camera, stack_index, clip, transform, computed_node.size())
         else {
             continue;
         };
@@ -405,7 +405,7 @@ pub fn extract_ui_material_nodes<M: UiMaterial>(
             },
             border: computed_node.border(),
             border_radius: computed_node.border_radius().into(),
-            clip: clip.cloned(),
+            clip,
             extracted_camera_entity,
             main_entity: entity.into(),
         });

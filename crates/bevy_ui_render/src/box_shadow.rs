@@ -225,6 +225,8 @@ pub fn extract_shadows(
         let ui_physical_viewport_size = target.physical_size().as_vec2();
         let scale_factor = target.scale_factor();
         let opaque_rect = opaque_rect(uinode, background, cover);
+        // So that a sheet as wide as the window also cuts off its own shadow.
+        let behind_node = ComputedStackIndex(stack_index.0.saturating_sub(1));
 
         for drop_shadow in box_shadow.iter() {
             if drop_shadow.color.is_fully_transparent() {
@@ -257,8 +259,8 @@ pub fn extract_shadows(
             if crate::clipping::rect_is_clipped(clip, transform, bounds) {
                 continue;
             }
-            let Some(extracted_camera_entity) =
-                mapping.map_uncovered(camera, stack_index, transform, bounds)
+            let Some((extracted_camera_entity, clip)) =
+                mapping.map_uncovered(camera, &behind_node, clip, transform, bounds)
             else {
                 continue;
             };
@@ -280,7 +282,7 @@ pub fn extract_shadows(
                     min: rect.min - offset,
                     max: rect.max - offset,
                 }),
-                clip: clip.cloned(),
+                clip,
                 extracted_camera_entity,
                 radius,
                 blur_radius,

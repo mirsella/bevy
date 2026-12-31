@@ -330,8 +330,8 @@ pub fn extract_ui_texture_slices(
             _ => continue,
         };
 
-        let Some(extracted_camera_entity) =
-            camera_mapper.map_uncovered(camera, stack_index, transform, uinode.size())
+        let Some((extracted_camera_entity, clip)) =
+            camera_mapper.map_uncovered(camera, stack_index, clip, transform, uinode.size())
         else {
             continue;
         };
@@ -362,7 +362,7 @@ pub fn extract_ui_texture_slices(
                 min: Vec2::ZERO,
                 max: visual_box.size(),
             },
-            clip: clip.cloned(),
+            clip,
             image: image.image.id(),
             extracted_camera_entity,
             image_scale_mode,

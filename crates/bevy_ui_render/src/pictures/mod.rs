@@ -15,7 +15,7 @@ use bevy_ecs::{
     prelude::*,
     system::{lifetimeless::SRes, ScheduleSystem, SystemParam, SystemParamItem},
 };
-use bevy_math::{Affine2, Mat2, UVec2, Vec2, Vec4, Vec4Swizzles};
+use bevy_math::{Affine2, Mat2, Rect, UVec2, Vec2, Vec4, Vec4Swizzles};
 use bevy_mesh::VertexBufferLayout;
 use bevy_platform::collections::HashMap;
 use bevy_render::{
@@ -198,7 +198,7 @@ impl SpecializedRenderPipeline for PicturePipeline {
 /// between pixels look the same from their picture.
 #[derive(Clone, Copy)]
 pub(crate) struct Footprint {
-    /// From the picture's top-left corner to the node's.
+    /// From the picture's top-left corner to the node's. Negative if the picture holds only a part.
     offset: Vec2,
     node: Vec2,
     picture: UVec2,
@@ -223,16 +223,18 @@ impl Footprint {
     }
 
     /// For pictures that are drawn filtered: under any transform and between any pixels. One
-    /// picture then serves a node wherever it goes.
+    /// picture of a `part` of the node, from its top-left corner, then serves it wherever it goes.
     #[cfg_attr(
         not(feature = "gles2"),
         expect(dead_code, reason = "only OpenGL ES 2.0 needs it")
     )]
-    pub(crate) fn filtered(node: Vec2) -> Self {
+    pub(crate) fn filtered(node: Vec2, part: Rect) -> Self {
+        let [min, max] = [part.min, part.max].map(|at| (at * Self::STEPS).round() / Self::STEPS);
+        let min = min.floor();
         Self {
-            offset: Vec2::ZERO,
+            offset: Vec2::ZERO - min,
             node,
-            picture: node.ceil().as_uvec2(),
+            picture: (max - min).ceil().as_uvec2(),
         }
     }
 
@@ -271,6 +273,7 @@ struct Key {
     material: Option<BindGroupId>,
     uniform: Option<Vec<u8>>,
     footprint: [u32; 4],
+    picture: UVec2,
     attributes: SmallVec<[u32; 13]>,
 }
 
@@ -451,8 +454,10 @@ impl Pictures {
         let (device, cache) = (&params.device, &params.cache);
         let footprint = node.footprint;
         let size = footprint.picture;
+        // Between pixels, what fills the view takes one more each way.
+        let most = view.viewport.zw() + 1;
         if size.min_element() == 0
-            || size.element_product() > view.viewport.z * view.viewport.w
+            || size.element_product() > most.element_product()
             || size.max_element() > device.limits().max_texture_dimension_2d
         {
             return false;
@@ -467,6 +472,7 @@ impl Pictures {
             material: material.as_ref().map(BindGroup::id),
             uniform: node.uniform.as_ref().map(|uniform| uniform.bytes.clone()),
             footprint: [offset.x, offset.y, extent.x, extent.y].map(f32::to_bits),
+            picture: size,
             attributes: node
                 .attributes
                 .iter()
@@ -710,6 +716,21 @@ mod tests {
             let uv = (pixel - min) / node * place.xy() + place.zw();
             let texel = uv * footprint.picture.as_vec2();
             assert!(texel.distance(pixel - min.floor()) < 1e-3);
+        }
+    }
+
+    #[test]
+    fn a_picture_of_a_part_reads_its_own_texels() {
+        let node = Vec2::new(160., 220.);
+        let part = Rect::new(30.25, 10., 130.25, 38.);
+        let footprint = Footprint::filtered(node, part);
+        assert_eq!(footprint.picture, UVec2::new(101, 28));
+
+        let place = footprint.place();
+        for at in [part.min, part.center(), part.max] {
+            let uv = at / node * place.xy() + place.zw();
+            let texel = uv * footprint.picture.as_vec2();
+            assert!(texel.distance(at - Vec2::new(30., 10.)) < 1e-3);
         }
     }
 

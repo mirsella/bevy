@@ -334,7 +334,9 @@ fn extract_surfaces(
         {
             continue;
         }
-        let Some(camera) = cameras.map_uncovered(camera, stack, transform, node.size()) else {
+        let Some((camera, clip)) =
+            cameras.map_uncovered(camera, stack, clip, transform, node.size())
+        else {
             continue;
         };
         let background = background.map_or([0.; 4], |c| gamma_color(c.0.to_linear()));
@@ -390,7 +392,7 @@ fn extract_surfaces(
             paint,
             paint_range: paint_start..texels.len(),
             transform: transform.into(),
-            clip: clip.cloned(),
+            clip,
             camera,
             entity: entity.into(),
             render_entity: entities.next(),

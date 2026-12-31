@@ -2946,6 +2946,7 @@ impl BoxShadow {
 }
 
 /// What lies wholly behind this node is not drawn, nor is the part of its [`BoxShadow`] under it.
+/// Nodes that it reaches across end where it begins, except for texts.
 ///
 /// For large opaque nodes that open over others, such as sheets and pages. It works while the node
 /// is upright, unscaled, unclipped and opaque: by its [`BackgroundColor`], or by what
