@@ -14,7 +14,7 @@ use crate::{
 use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer, Handle};
 use bevy_camera::visibility::InheritedVisibility;
-use bevy_color::LinearRgba;
+use bevy_color::{Alpha, LinearRgba};
 use bevy_ecs::prelude::*;
 use bevy_math::{ops, Affine2, FloatOrd, Rect, Vec2};
 use bevy_platform::collections::HashMap;
@@ -290,22 +290,26 @@ fn gamma_color(color: LinearRgba) -> [f32; 4] {
 fn extract_surfaces(
     mut entities: UiItemEntities,
     mut extracted: ResMut<ExtractedSurfaces>,
-    nodes: Extract<
+    paints: Extract<
         Query<(
             Entity,
-            &ComputedNode,
-            &ComputedStackIndex,
-            &ComputedUiTargetCamera,
-            &ComputedUiRenderTargetInfo,
-            &UiGlobalTransform,
             &InheritedVisibility,
-            Option<&CalculatedClip>,
             AnyOf<(
                 &BackgroundColor,
                 &BorderColor,
                 &BackgroundGradient,
                 &BorderGradient,
             )>,
+        )>,
+    >,
+    nodes: Extract<
+        Query<(
+            &ComputedNode,
+            &ComputedStackIndex,
+            &ComputedUiTargetCamera,
+            &ComputedUiRenderTargetInfo,
+            &UiGlobalTransform,
+            Option<&CalculatedClip>,
         )>,
     >,
     cameras: Extract<UiCameraMap>,
@@ -316,22 +320,21 @@ fn extract_surfaces(
         nodes: surfaces,
         texels,
     } = &mut *extracted;
-    for (
-        entity,
-        node,
-        stack,
-        camera,
-        target,
-        transform,
-        visibility,
-        clip,
-        (background, border, background_gradient, border_gradient),
-    ) in &nodes
+    for (entity, visibility, (background, border, background_gradient, border_gradient)) in &paints
     {
+        // Most nodes are hidden or have no paint of their own, so the rest is looked up only for those that do.
         if !visibility.get()
-            || node.is_empty()
-            || rect_is_clipped(clip, transform.into(), node.size())
+            || background.is_none_or(|color| color.0.is_fully_transparent())
+                && border.is_none_or(BorderColor::is_fully_transparent)
+                && background_gradient.is_none_or(|gradient| gradient.0.is_empty())
+                && border_gradient.is_none_or(|gradient| gradient.0.is_empty())
         {
+            continue;
+        }
+        let Ok((node, stack, camera, target, transform, clip)) = nodes.get(entity) else {
+            continue;
+        };
+        if node.is_empty() || rect_is_clipped(clip, transform.into(), node.size()) {
             continue;
         }
         let Some((camera, clip)) =

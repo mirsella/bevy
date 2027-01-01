@@ -176,12 +176,6 @@ pub fn ui_picking(
         .collect();
 
     let mut visit = |node: NodeQueryReadOnlyItem| {
-        // Nodes spawned since the stack was built are not pickable yet.
-        let index = node.stack_index.0;
-        if ui_stack.uinodes.get(index as usize) != Some(&node.entity) {
-            return;
-        }
-
         // Nodes with Display::None have a (0., 0.) logical rect and can be ignored
         if node.node.size() == Vec2::ZERO {
             return;
@@ -193,6 +187,12 @@ pub fn ui_picking(
             .map(|inherited_visibility| inherited_visibility.get())
             != Some(true)
         {
+            return;
+        }
+
+        // Nodes spawned since the stack was built are not pickable yet.
+        let index = node.stack_index.0;
+        if ui_stack.uinodes.get(index as usize) != Some(&node.entity) {
             return;
         }
 

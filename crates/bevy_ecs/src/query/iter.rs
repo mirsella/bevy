@@ -263,6 +263,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
             may_match_rows::<F>(
                 &self.query_state.filter_state,
                 &mut self.cursor.filter,
+                table.entities(),
                 rows.clone(),
             )
         } {
@@ -3019,11 +3020,15 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
                     }
                     // SAFETY: `table` is from the world that `fetch/filter` were created for,
                     // `fetch_state`/`filter_state` are the states that `fetch/filter` were initialized with
-                    // and `rows` covers exactly the table that was just set.
+                    // and the entities and rows are all those of the table that was just set.
                     unsafe {
                         F::set_table(&mut self.filter, &query_state.filter_state, table);
-                        let rows = 0..table.entity_count();
-                        if !may_match_rows::<F>(&query_state.filter_state, &mut self.filter, rows) {
+                        if !may_match_rows::<F>(
+                            &query_state.filter_state,
+                            &mut self.filter,
+                            table.entities(),
+                            0..table.entity_count(),
+                        ) {
                             continue;
                         }
                         D::set_table(&mut self.fetch, &query_state.fetch_state, table);

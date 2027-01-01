@@ -10,6 +10,7 @@ use crate::{
 use bevy_ptr::{ThinSlicePtr, UnsafeCellDeref};
 use bevy_utils::prelude::DebugName;
 use core::{cell::UnsafeCell, marker::PhantomData, ops::Range};
+use nonmax::NonMaxU32;
 use variadics_please::all_tuples;
 
 /// Types that filter the results of a [`Query`].
@@ -129,20 +130,37 @@ pub unsafe trait QueryFilter: WorldQuery {
     }
 }
 
-/// [`QueryFilter::filter_rows`] where it can pay for itself. A few rows are cheaper to filter one
-/// by one, and most tables of a world with many archetypes hold only one or two.
+/// Whether the filter may let any of `rows` through. Asked before the data of the query is looked up
+/// in the table, which takes longer than the filter where a table holds only a few rows, like most
+/// tables of a world with many archetypes.
+///
+/// A few rows are cheaper to filter one by one than with [`QueryFilter::filter_rows`].
 ///
 /// # Safety
 ///
-/// As for [`QueryFilter::filter_rows`].
+/// As for [`QueryFilter::filter_rows`], and `entities` must be those of the current table.
 #[inline(always)]
 pub(super) unsafe fn may_match_rows<F: QueryFilter>(
     state: &F::State,
     fetch: &mut F::Fetch<'_>,
-    rows: Range<u32>,
+    entities: &[Entity],
+    mut rows: Range<u32>,
 ) -> bool {
-    // SAFETY: Upheld by the caller.
-    rows.len() < 8 || unsafe { F::filter_rows(state, fetch, rows) }
+    if F::IS_ARCHETYPAL {
+        return true;
+    }
+    if rows.len() >= 8 {
+        // SAFETY: Upheld by the caller.
+        return unsafe { F::filter_rows(state, fetch, rows) };
+    }
+    rows.any(|row| {
+        // SAFETY: The caller ensures that `row` is in range of the table, so it can't be max.
+        unsafe {
+            let entity = *entities.get_unchecked(row as usize);
+            let row = TableRow::new(NonMaxU32::new_unchecked(row));
+            F::filter_fetch(state, fetch, entity, row)
+        }
+    })
 }
 
 /// [`QueryFilter::filter_rows`] for a filter on the change ticks of a table column.

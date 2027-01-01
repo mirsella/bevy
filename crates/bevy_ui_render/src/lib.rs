@@ -471,6 +471,23 @@ impl<'w, 's> UiCameraMapper<'w, 's> {
         Some((self.map(computed_target)?, clip))
     }
 
+    /// Like [`Self::map`], but also none where the clip or covers hide all of a text's ink, given as
+    /// by [`text_ink`]. Texts are not cut.
+    fn map_text(
+        &mut self,
+        computed_target: &ComputedUiTargetCamera,
+        stack_index: &ComputedStackIndex,
+        clip: Option<&CalculatedClip>,
+        (transform, size): (Affine2, Vec2),
+    ) -> Option<Entity> {
+        if clipping::rect_is_clipped(clip, transform, size) {
+            return None;
+        }
+        let (camera, _) =
+            self.map_uncovered(computed_target, stack_index, None, transform, size)?;
+        Some(camera)
+    }
+
     /// Returns the cached camera entity from the last successful `map` call.
     pub fn current_camera(&self) -> Entity {
         self.camera_entity
@@ -681,6 +698,7 @@ pub fn extract_uinode_images(
             || image.image.id() == TRANSPARENT_IMAGE_HANDLE.id()
             || image.image_mode.uses_slices()
             || visual_box.size().cmple(Vec2::ZERO).any()
+            || clipping::rect_is_clipped(clip, transform.into(), uinode.size())
         {
             continue;
         }
@@ -724,10 +742,6 @@ pub fn extract_uinode_images(
         }
 
         let image_transform = Affine2::from(*transform) * Affine2::from_translation(center);
-        if clipping::rect_is_clipped(clip.as_ref(), image_transform, size) {
-            continue;
-        }
-
         let (rect, atlas_scaling) = match region.map(|region| region.texture).or(image.rect) {
             Some(texture) => {
                 let scaling = size / texture.size();
@@ -1145,11 +1159,11 @@ pub fn extract_text_sections(
             continue;
         }
 
-        let (ink_transform, ink_size) = text_ink(uinode, &text_layout_info, global_transform);
-        let Some((extracted_camera_entity, _)) =
-            camera_mapper.map_uncovered(camera, stack_index, None, ink_transform, ink_size)
+        let ink = text_ink(uinode, &text_layout_info, global_transform);
+        let Some(extracted_camera_entity) =
+            camera_mapper.map_text(camera, stack_index, maybe_clip, ink)
         else {
-            // Whole again as soon as nothing covers it.
+            // Whole again as soon as nothing covers or clips it.
             groups.keep_cached(entity);
             continue;
         };
@@ -1643,9 +1657,9 @@ pub fn extract_text_shadows(
             continue;
         };
 
-        let (ink_transform, ink_size) = text_ink(uinode, text_layout_info, global_transform);
-        let Some((extracted_camera_entity, _)) =
-            camera_mapper.map_uncovered(target, stack_index, None, ink_transform, ink_size)
+        let ink = text_ink(uinode, text_layout_info, global_transform);
+        let Some(extracted_camera_entity) =
+            camera_mapper.map_text(target, stack_index, maybe_clip, ink)
         else {
             continue;
         };
@@ -1773,9 +1787,9 @@ pub fn extract_text_decorations(
             continue;
         }
 
-        let (ink_transform, ink_size) = text_ink(uinode, text_layout_info, global_transform);
-        let Some((extracted_camera_entity, _)) =
-            camera_mapper.map_uncovered(camera, stack_index, None, ink_transform, ink_size)
+        let ink = text_ink(uinode, text_layout_info, global_transform);
+        let Some(extracted_camera_entity) =
+            camera_mapper.map_text(camera, stack_index, maybe_clip, ink)
         else {
             continue;
         };
