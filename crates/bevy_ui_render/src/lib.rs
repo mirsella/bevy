@@ -681,6 +681,7 @@ pub fn extract_uinode_images(
             || image.image.id() == TRANSPARENT_IMAGE_HANDLE.id()
             || image.image_mode.uses_slices()
             || visual_box.size().cmple(Vec2::ZERO).any()
+            || clipping::rect_is_clipped(clip, transform.into(), uinode.size())
         {
             continue;
         }
@@ -724,10 +725,6 @@ pub fn extract_uinode_images(
         }
 
         let image_transform = Affine2::from(*transform) * Affine2::from_translation(center);
-        if clipping::rect_is_clipped(clip.as_ref(), image_transform, size) {
-            continue;
-        }
-
         let (rect, atlas_scaling) = match region.map(|region| region.texture).or(image.rect) {
             Some(texture) => {
                 let scaling = size / texture.size();
@@ -1146,10 +1143,13 @@ pub fn extract_text_sections(
         }
 
         let (ink_transform, ink_size) = text_ink(uinode, &text_layout_info, global_transform);
-        let Some((extracted_camera_entity, _)) =
+        let seen = if clipping::rect_is_clipped(maybe_clip, ink_transform, ink_size) {
+            None
+        } else {
             camera_mapper.map_uncovered(camera, stack_index, None, ink_transform, ink_size)
-        else {
-            // Whole again as soon as nothing covers it.
+        };
+        let Some((extracted_camera_entity, _)) = seen else {
+            // Whole again as soon as nothing covers or clips it.
             groups.keep_cached(entity);
             continue;
         };
