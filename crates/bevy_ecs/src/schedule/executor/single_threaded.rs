@@ -2,7 +2,6 @@ use alloc::vec::Vec;
 use core::{ops::Range, panic::AssertUnwindSafe};
 use fixedbitset::FixedBitSet;
 
-#[cfg(feature = "trace")]
 use alloc::string::ToString as _;
 #[cfg(feature = "trace")]
 use tracing::info_span;
@@ -24,6 +23,63 @@ use crate::{change_detection::DetectChanges, HotPatchChanges};
 
 use super::__rust_begin_short_backtrace;
 
+/// Lab only: while this holds, every executor adds up how long each of its systems takes; once it no
+/// longer holds, each prints its table on its next run.
+pub static LAB_TIMES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[derive(Default)]
+struct LabTimes {
+    on: bool,
+    runs: u32,
+    total: u64,
+    rows: Vec<LabRow>,
+    last: Option<std::time::Instant>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct LabRow {
+    run: u64,
+    ran: u32,
+    skip: u64,
+    skipped: u32,
+    apply: u64,
+}
+
+impl LabTimes {
+    /// The time since the last call, in nanoseconds.
+    fn lap(&mut self) -> u64 {
+        let now = std::time::Instant::now();
+        let lap = self.last.replace(now).map_or(0, |last| (now - last).as_nanos() as u64);
+        self.total += lap;
+        lap
+    }
+
+    fn start(&mut self, schedule: &SystemSchedule) {
+        let on = LAB_TIMES.load(core::sync::atomic::Ordering::Relaxed);
+        if on != self.on {
+            self.on = on;
+            if on {
+                *self = Self { on, rows: alloc::vec![LabRow::default(); schedule.systems.len()], ..Default::default() };
+            } else {
+                let first = schedule.systems.first().map(|system| system.system.name().to_string()).unwrap_or_default();
+                log::info!("systime schedule|{:?}|{}|{}|{}|{first}", std::thread::current().name(), self.runs, self.total / 1000, self.rows.len());
+                for (row, system) in self.rows.iter().zip(&schedule.systems) {
+                    if row.run + row.skip + row.apply >= 20_000 {
+                        log::info!("systime {}|{}|{}|{}|{}|{}", system.system.name(), row.run / 1000, row.ran, row.skip / 1000, row.skipped, row.apply / 1000);
+                    }
+                }
+            }
+        }
+        if on {
+            if self.rows.len() != schedule.systems.len() {
+                self.rows = alloc::vec![LabRow::default(); schedule.systems.len()];
+            }
+            self.runs += 1;
+            self.last = Some(std::time::Instant::now());
+        }
+    }
+}
+
 /// Runs the schedule using a single thread.
 ///
 /// Useful if you're dealing with a single-threaded environment, saving your threads for
@@ -40,6 +96,7 @@ pub struct SingleThreadedExecutor {
     /// Per-system facts gathered in `init`. The run loop visits every system each time, so it
     /// reads these dense tables instead of each system's cold memory.
     plan: Plan,
+    lab: LabTimes,
 }
 
 #[derive(Default)]
@@ -133,6 +190,7 @@ impl SystemExecutor for SingleThreadedExecutor {
             .map(|r| r.last_changed())
             .unwrap_or_default();
 
+        self.lab.start(schedule);
         let mut next_set = 0;
         for system_index in 0..self.plan.systems.len() {
             let PlannedSystem {
@@ -174,6 +232,12 @@ impl SystemExecutor for SingleThreadedExecutor {
             }
 
             if !should_run {
+                if self.lab.on {
+                    let lap = self.lab.lap();
+                    let row = &mut self.lab.rows[system_index];
+                    row.skip += lap;
+                    row.skipped += 1;
+                }
                 continue;
             }
 
@@ -213,6 +277,12 @@ impl SystemExecutor for SingleThreadedExecutor {
             if has_deferred {
                 self.unapplied_systems.insert(system_index);
             }
+            if self.lab.on {
+                let lap = self.lab.lap();
+                let row = &mut self.lab.rows[system_index];
+                row.run += lap;
+                row.ran += 1;
+            }
         }
 
         if self.apply_final_deferred {
@@ -238,6 +308,7 @@ impl SingleThreadedExecutor {
                 systems: Vec::new(),
                 sets: Vec::new(),
             },
+            lab: LabTimes { on: false, runs: 0, total: 0, rows: Vec::new(), last: None },
         }
     }
 
@@ -272,6 +343,10 @@ impl SingleThreadedExecutor {
         for system_index in self.unapplied_systems.ones() {
             let system = &mut schedule.systems[system_index].system;
             system.apply_deferred(world);
+            if self.lab.on {
+                let lap = self.lab.lap();
+                self.lab.rows[system_index].apply += lap;
+            }
         }
 
         self.unapplied_systems.clear();

@@ -7,7 +7,7 @@ use bevy_utils::prelude::DebugName;
 use core::any::TypeId;
 use smallvec::SmallVec;
 
-pub use self::single_threaded::SingleThreadedExecutor;
+pub use self::single_threaded::{SingleThreadedExecutor, LAB_TIMES};
 
 #[cfg(feature = "std")]
 pub use self::multi_threaded::{MainThreadExecutor, MultiThreadedExecutor};
