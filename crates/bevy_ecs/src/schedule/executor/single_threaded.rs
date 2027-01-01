@@ -64,7 +64,9 @@ impl LabTimes {
                 let first = schedule.systems.first().map(|system| system.system.name().to_string()).unwrap_or_default();
                 log::info!("systime schedule|{:?}|{}|{}|{}|{first}", std::thread::current().name(), self.runs, self.total / 1000, self.rows.len());
                 for (row, system) in self.rows.iter().zip(&schedule.systems) {
-                    if row.run + row.skip + row.apply >= 20_000 {
+                    if row.run + row.skip + row.apply >= 1_000 * u64::from(self.runs) {
+                        // The log drops lines that come faster.
+                        std::thread::sleep(std::time::Duration::from_millis(3));
                         log::info!("systime {}|{}|{}|{}|{}|{}", system.system.name(), row.run / 1000, row.ran, row.skip / 1000, row.skipped, row.apply / 1000);
                     }
                 }
